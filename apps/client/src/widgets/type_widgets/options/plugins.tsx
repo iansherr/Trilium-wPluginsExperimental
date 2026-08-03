@@ -32,6 +32,7 @@ const PACKAGE_CHECK_UPDATES_LABEL = "packageCheckForUpdates";
 const PACKAGE_UPDATE_INTERVAL_LABEL = "packageUpdateIntervalHours";
 const PACKAGE_ALLOWED_SOURCE_HOSTS_LABEL = "packageAllowedSourceHosts";
 const PACKAGE_INCLUDE_DEPRECATED_LABEL = "packageIncludeDeprecated";
+const PACKAGE_ARCHIVED_LABEL = "packageArchived";
 const PACKAGE_ID_PATTERN = /^[a-z0-9][a-z0-9._-]*\/[a-z0-9][a-z0-9._-]*$/;
 const PACKAGE_ARTIFACT_ID_PATTERN = /^[a-z0-9][a-z0-9._-]*$/;
 const PACKAGE_SETTING_KEY_PATTERN = /^[a-zA-Z][a-zA-Z0-9._-]{0,63}$/;
@@ -164,12 +165,21 @@ interface PluginsState {
     checkForUpdates: boolean;
     updateCheckIntervalHours: number;
     includeDeprecatedPackages: boolean;
+    archivedPackages: ArchivedPackageSummary[];
     interruptedTransactionCount: number;
     updateCount: number | null;
     registryError: string | null;
     usingSavedData: boolean;
     loading: boolean;
     error: string | null;
+}
+
+export interface ArchivedPackageSummary {
+    id: string;
+    title: string;
+    version: string;
+    noteIds: string[];
+    archivedAt: string;
 }
 
 const EMPTY_STATE: PluginsState = {
@@ -184,6 +194,7 @@ const EMPTY_STATE: PluginsState = {
     checkForUpdates: false,
     updateCheckIntervalHours: 24,
     includeDeprecatedPackages: false,
+    archivedPackages: [],
     interruptedTransactionCount: 0,
     updateCount: null,
     registryError: null,
@@ -215,6 +226,7 @@ export default function PluginsSettings() {
             const checkForUpdates = settings?.getOwnedLabelValue(PACKAGE_CHECK_UPDATES_LABEL) === "true";
             const updateCheckIntervalHours = Math.max(1, Number(settings?.getOwnedLabelValue(PACKAGE_UPDATE_INTERVAL_LABEL)) || 24);
             const includeDeprecatedPackages = settings?.getOwnedLabelValue(PACKAGE_INCLUDE_DEPRECATED_LABEL) === "true";
+            const archivedPackages = parseArchivedPackages(settings?.getOwnedLabelValue(PACKAGE_ARCHIVED_LABEL));
             const artifactIdsByPackage = new Map<string, string[]>();
             const artifactNotesByPackage = new Map<string, PackageArtifactNote[]>();
             packageNotes
@@ -265,7 +277,7 @@ export default function PluginsSettings() {
                 .filter((note) => !note.isArchived)
                 .map((note) => note.getOwnedLabelValue(PACKAGE_TRANSACTION_LABEL))
                 .filter(Boolean)).size;
-            setState({ manager, settings, packages: packagesWithSettings, catalog, registryUrls, directManifestUrls, allowNetworkPackages, allowedSourceHosts, checkForUpdates, updateCheckIntervalHours, includeDeprecatedPackages, interruptedTransactionCount, updateCount, registryError, usingSavedData, loading: false, error: null });
+            setState({ manager, settings, packages: packagesWithSettings, catalog, registryUrls, directManifestUrls, allowNetworkPackages, allowedSourceHosts, checkForUpdates, updateCheckIntervalHours, includeDeprecatedPackages, archivedPackages, interruptedTransactionCount, updateCount, registryError, usingSavedData, loading: false, error: null });
         } catch (error) {
             setState({ ...EMPTY_STATE, loading: false, error: error instanceof Error ? error.message : String(error) });
         }
@@ -388,17 +400,51 @@ export default function PluginsSettings() {
             if (!packageNotes.length) throw new Error(t("plugins.uninstall_not_found"));
 
             if (!window.confirm(t("plugins.uninstall_confirm", { title: pkg.title, count: packageNotes.length }))) return;
+            if (!state.settings) throw new Error(t("plugins.recovery_unavailable"));
+            const settingsNote = state.settings;
 
             await withPackageOperation(async () => {
                 for (const note of packageNotes) {
                     await setPackageNoteEnabled(note, false);
                     await setLabel(note.noteId, "archived", "");
                 }
+                const archivedPackages = buildArchivedPackageRecords(
+                    state.archivedPackages,
+                    pkg,
+                    packageNotes.map((note) => note.noteId),
+                    new Date().toISOString()
+                );
+                await setLabel(settingsNote.noteId, PACKAGE_ARCHIVED_LABEL, serializeArchivedPackages(archivedPackages));
+                await froca.reloadNotes([settingsNote.noteId]);
                 await froca.reloadNotes(packageNotes.map((note) => note.noteId));
             });
             toast.showMessage(t("plugins.plugin_uninstalled", { title: pkg.title }));
             setConfiguredPackage("");
             setReloadRequired(true);
+            await refresh();
+        } catch (error) {
+            toast.showError(error instanceof Error ? error.message : String(error));
+        } finally {
+            setSavingPackage("");
+        }
+    }
+
+    async function restoreArchivedPackage(archived: ArchivedPackageSummary) {
+        if (!state.settings) return;
+        const restoreKey = `restore:${archived.id}`;
+        setSavingPackage(restoreKey);
+        try {
+            if (!window.confirm(t("plugins.restore_confirm", { title: archived.title, count: archived.noteIds.length }))) return;
+
+            await withPackageOperation(async () => {
+                const notes = await froca.getNotes(archived.noteIds, true);
+                if (notes.length !== archived.noteIds.length) throw new Error(t("plugins.restore_not_found"));
+                for (const note of notes) await removeOwnedAttributesByNameOrType(note, "label", "archived");
+                const remaining = removeArchivedPackageRecord(state.archivedPackages, archived.id);
+                await setLabel(state.settings!.noteId, PACKAGE_ARCHIVED_LABEL, serializeArchivedPackages(remaining));
+                await froca.reloadNotes([...archived.noteIds, state.settings!.noteId]);
+            });
+            toast.showMessage(t("plugins.package_restored", { title: archived.title }));
             await refresh();
         } catch (error) {
             toast.showError(error instanceof Error ? error.message : String(error));
@@ -475,6 +521,26 @@ export default function PluginsSettings() {
                     <p>{t("plugins.catalog_not_available")}</p>
                 )}
             </OptionsSection>
+
+            {!state.loading && <OptionsSection
+                title={t("plugins.recovery_title")}
+                description={t("plugins.recovery_description")}
+            >
+                {!state.archivedPackages.length && <NoItems icon="bx bx-archive" text={t("plugins.no_archived_packages")} />}
+                {state.archivedPackages.map((archived) => {
+                    const archivedDate = new Date(archived.archivedAt);
+                    const date = Number.isNaN(archivedDate.getTime()) ? archived.archivedAt : archivedDate.toLocaleDateString();
+                    return <OptionsRowWithButton
+                        key={`${archived.id}-${archived.archivedAt}`}
+                        label={archived.title}
+                        description={t("plugins.archived_package_description", { id: archived.id, version: archived.version, count: archived.noteIds.length, date })}
+                        icon="bx-archive"
+                        buttonText={t("plugins.restore_package")}
+                        disabled={savingPackage === `restore:${archived.id}`}
+                        onClick={() => void restoreArchivedPackage(archived)}
+                    />;
+                })}
+            </OptionsSection>}
 
             <OptionsSection
                 title={t("plugins.installed_title")}
@@ -753,6 +819,45 @@ export function parseCachedPackageManifest(value: string | null | undefined): Ca
     } catch {
         return undefined;
     }
+}
+
+export function parseArchivedPackages(value: string | null | undefined): ArchivedPackageSummary[] {
+    if (!value || value.length > MAX_CACHED_MANIFEST_LENGTH) return [];
+    try {
+        const records = JSON.parse(value);
+        if (!Array.isArray(records)) return [];
+        return records.filter((record): record is ArchivedPackageSummary => Boolean(
+            record
+            && typeof record.id === "string"
+            && typeof record.title === "string"
+            && typeof record.version === "string"
+            && typeof record.archivedAt === "string"
+            && Array.isArray(record.noteIds)
+            && record.noteIds.every((noteId: unknown) => typeof noteId === "string" && Boolean(noteId))
+        ));
+    } catch {
+        return [];
+    }
+}
+
+export function buildArchivedPackageRecords(
+    records: ArchivedPackageSummary[],
+    pkg: Pick<PackageSummary, "id" | "title" | "version">,
+    noteIds: string[],
+    archivedAt: string
+) {
+    return [
+        ...records.filter((archived) => archived.id !== pkg.id),
+        { id: pkg.id, title: pkg.title, version: pkg.version, noteIds, archivedAt }
+    ].slice(-50);
+}
+
+export function removeArchivedPackageRecord(records: ArchivedPackageSummary[], packageId: string) {
+    return records.filter((archived) => archived.id !== packageId);
+}
+
+export function serializeArchivedPackages(records: ArchivedPackageSummary[]) {
+    return JSON.stringify(records.slice(-50));
 }
 
 async function cacheInstalledManifests(packages: PackageSummary[], catalog: CatalogPackage[]) {

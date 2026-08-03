@@ -19,6 +19,7 @@ vi.mock("../../../services/i18n", () => ({
 import {
     compareVersions,
     compatibilityStatus,
+    buildArchivedPackageRecords,
     formatCompatibility,
     formatDependency,
     formatInstalledPackageDescription,
@@ -34,10 +35,13 @@ import {
     manifestStatus,
     normalizeSourceHosts,
     packageHealth,
+    parseArchivedPackages,
     parseCachedPackageManifest,
     parseRegistryUrls,
     parseSettingValue,
+    removeArchivedPackageRecord,
     serializeSetting,
+    serializeArchivedPackages,
     setPackageNoteEnabled,
     settingLabelName,
     shouldScheduleUpdateChecks
@@ -134,6 +138,11 @@ describe("plugin manager state helpers", () => {
     it("keeps native uninstall recoverable and serialized", () => {
         expect(settingsSource).toContain("async function uninstallPackage");
         expect(settingsSource).toContain('setLabel(note.noteId, "archived", "")');
+        expect(settingsSource).toContain('const PACKAGE_ARCHIVED_LABEL = "packageArchived"');
+        expect(settingsSource).toContain("serializeArchivedPackages(archivedPackages)");
+        expect(settingsSource).toContain("async function restoreArchivedPackage");
+        expect(settingsSource).toContain('removeOwnedAttributesByNameOrType(note, "label", "archived")');
+        expect(settingsSource).toContain('title={t("plugins.recovery_title")}');
         expect(settingsSource).toContain('server.post<{ token?: string }>("package-operation-lock"');
         expect(settingsSource).toContain("onUninstall");
     });
@@ -202,6 +211,62 @@ describe("plugin manager state helpers", () => {
         const cached = parseCachedPackageManifest(JSON.stringify(manifest));
         expect(cached?.id).toBe("example/plugin");
         expect(parseCachedPackageManifest("not json")).toBeUndefined();
+    });
+
+    it("only restores well-formed package recovery records", () => {
+        const valid = [{
+            id: "example/plugin",
+            title: "Example plugin",
+            version: "1.2.3",
+            noteIds: ["manifest-note"],
+            archivedAt: "2026-08-03T20:00:00.000Z"
+        }];
+        expect(parseArchivedPackages(JSON.stringify(valid))).toEqual(valid);
+        expect(parseArchivedPackages(JSON.stringify([
+            ...valid,
+            { ...valid[0], noteIds: ["", 42] },
+            { ...valid[0], archivedAt: 42 }
+        ]))).toEqual(valid);
+        expect(parseArchivedPackages("not json")).toEqual([]);
+        expect(parseArchivedPackages(JSON.stringify({ ...valid[0] }))).toEqual([]);
+    });
+
+    it("round-trips the archive lifecycle without touching other packages", () => {
+        const existing = [{
+            id: "other/plugin",
+            title: "Other plugin",
+            version: "2.0.0",
+            noteIds: ["other-note"],
+            archivedAt: "2026-08-02T20:00:00.000Z"
+        }];
+        const packageInfo = { id: "example/plugin", title: "Example plugin", version: "1.2.3" };
+        const archived = buildArchivedPackageRecords(existing, packageInfo, ["manifest-note", "artifact-note"], "2026-08-03T20:00:00.000Z");
+
+        expect(parseArchivedPackages(serializeArchivedPackages(archived))).toEqual([
+            ...existing,
+            {
+                ...packageInfo,
+                noteIds: ["manifest-note", "artifact-note"],
+                archivedAt: "2026-08-03T20:00:00.000Z"
+            }
+        ]);
+        expect(removeArchivedPackageRecord(archived, packageInfo.id)).toEqual(existing);
+        expect(removeArchivedPackageRecord(archived, "missing/plugin")).toEqual(archived);
+    });
+
+    it("keeps only the newest fifty archive records", () => {
+        const records = Array.from({ length: 50 }, (_, index) => ({
+            id: `example/plugin-${index}`,
+            title: `Plugin ${index}`,
+            version: "1.0.0",
+            noteIds: [`note-${index}`],
+            archivedAt: `2026-08-${String(index + 1).padStart(2, "0")}T20:00:00.000Z`
+        }));
+        const next = buildArchivedPackageRecords(records, { id: "example/new", title: "New plugin", version: "1.0.0" }, ["new-note"], "2026-10-01T20:00:00.000Z");
+
+        expect(next).toHaveLength(50);
+        expect(next[0].id).toBe("example/plugin-1");
+        expect(next.at(-1)?.id).toBe("example/new");
     });
 
     it("accepts cached manifests written before repository metadata was retained", () => {
