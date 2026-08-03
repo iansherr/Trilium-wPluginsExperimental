@@ -80,7 +80,11 @@ export function getIconConfig(assetPath: string): Pick<BootstrapDefinition, "ico
 }
 
 function getAppCssNoteIds() {
-    return attributes.getNotesWithLabel("appCss").map((note) => note.noteId);
+    const notes = [
+        ...attributes.getNotesWithLabel("appCss"),
+        ...attributes.getManagedNotesWithLabel("appCss")
+    ];
+    return [...new Set(notes.map((note) => note.noteId))];
 }
 
 function getThemeCssUrl(theme: string, assetPath: string, themeNote: BNote | null) {

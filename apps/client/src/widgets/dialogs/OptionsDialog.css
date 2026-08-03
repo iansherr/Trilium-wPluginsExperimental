@@ -83,3 +83,40 @@ body.mobile .modal.options-dialog .modal-header {
 .modal.options-dialog .options-page-header {
     margin-bottom: 2em;
 }
+
+/* A narrow web pane can still be a desktop client (for example, when the note
+   pane is split to roughly 22%). Keep the settings pages usable there instead
+   of reserving the desktop sidebar's full 240px beside a paper-thin page. */
+@media screen and (max-width: 700px) {
+    body.desktop .modal.options-dialog .modal-dialog {
+        max-width: calc(100vw - 16px);
+    }
+
+    .modal.options-dialog .modal-content-with-sidebar {
+        flex-direction: column !important;
+        height: 75vh;
+    }
+
+    .modal.options-dialog .modal-content-with-sidebar > .modal-sidebar {
+        flex: 0 0 auto;
+        height: 248px;
+        max-height: 248px;
+        border: 0;
+        border-bottom: 1px solid var(--main-border-color);
+    }
+
+    .modal.options-dialog .modal-sidebar .settings-navigation {
+        width: auto;
+        flex: 0 0 204px;
+        height: 204px;
+    }
+
+    .modal.options-dialog .modal-main {
+        min-height: 0;
+    }
+
+    .modal.options-dialog .modal-main > .modal-body {
+        height: auto;
+        min-height: 0;
+    }
+}

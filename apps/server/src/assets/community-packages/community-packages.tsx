@@ -10,6 +10,7 @@ import { showMessage, triggerCommand } from "trilium:api";
 import { Admonition, Button, FormGroup, FormTextBox, FormToggle, LoadingSpinner, useEffect, useState } from "trilium:preact";
 
 const DEFAULT_REGISTRY_URL = "";
+const MANAGER_PARENT_NOTE_ID = "_sd_community-packages-manager_render";
 const REGISTRY_URL_LABEL = "packageRegistryUrl";
 const REGISTRY_URLS_LABEL = "packageRegistryUrls";
 const DIRECT_MANIFEST_URLS_LABEL = "packageDirectManifestUrls";
@@ -19,6 +20,7 @@ const MANAGED_LABEL = "packageManaged";
 const OWNER_LABEL = "packageOwner";
 const VERSION_LABEL = "packageVersion";
 const ARTIFACT_LABEL = "packageArtifact";
+const MANIFEST_LABEL = "packageManifest";
 const ENABLED_LABEL = "packageEnabled";
 const PINNED_LABEL = "packagePinned";
 const TRANSACTION_LABEL = "packageTransaction";
@@ -90,6 +92,7 @@ async function endPackageOperation() {
 export default function CommunityPackages() {
     const [registryUrls, setRegistryUrls] = useState([]);
     const [directManifestUrls, setDirectManifestUrls] = useState([]);
+    const [settingsNoteId, setSettingsNoteId] = useState("");
     const [allowNetworkPackages, setAllowNetworkPackages] = useState(false);
     const [allowedSourceHosts, setAllowedSourceHosts] = useState("");
     const [checkForUpdates, setCheckForUpdates] = useState(false);
@@ -105,6 +108,7 @@ export default function CommunityPackages() {
     const [packageValues, setPackageValues] = useState({});
     const [searchQuery, setSearchQuery] = useState("");
     const [interruptedTransactions, setInterruptedTransactions] = useState([]);
+    const [reloadRequired, setReloadRequired] = useState(false);
 
     useEffect(() => {
         void initialize();
@@ -119,6 +123,7 @@ export default function CommunityPackages() {
 
     async function initialize() {
         const settings = await readSettings();
+        setSettingsNoteId(settings.noteId);
         setRegistryUrls(settings.registryUrls);
         setDirectManifestUrls(settings.directManifestUrls);
         setAllowNetworkPackages(settings.allowNetworkPackages);
@@ -132,14 +137,19 @@ export default function CommunityPackages() {
     async function refresh(urls = registryUrls, directUrls = directManifestUrls) {
         setLoading(true);
         setError("");
+        let installedPackages = {};
         try {
-            const installedPackages = await readInstalledPackages();
+            installedPackages = await readInstalledPackages();
             setInstalled(installedPackages);
             setInterruptedTransactions(await readInterruptedTransactions());
             const registrySources = urls.filter(Boolean);
             const directSources = directUrls.filter(Boolean);
+            const localCatalog = Object.values(installedPackages)
+                .map((entry) => entry.manifest)
+                .filter(Boolean);
             if (!registrySources.length && !directSources.length) {
-                setPackages([]);
+                setPackages(localCatalog);
+                setInstalled(withCatalogManifests(installedPackages, localCatalog));
                 return;
             }
 
@@ -151,7 +161,11 @@ export default function CommunityPackages() {
             const directResults = directSources.map(async (url) => {
                 const manifest = await fetchJsonSource(url);
                 if (!isManifest(manifest)) throw new Error(`${url} is not a valid plugin manifest`);
-                return [manifest];
+                // Relative artifacts in a direct manifest belong to the manifest's
+                // directory. Keep that origin with the in-memory manifest so a
+                // local/dev manifest cannot accidentally download a different
+                // artifact from its declared repository.
+                return [{ ...manifest, __sourceBaseUrl: new URL(".", url).href }];
             });
             const results = await Promise.allSettled([...registryResults, ...directResults]);
             const responses = results
@@ -164,17 +178,20 @@ export default function CommunityPackages() {
                 throw new Error(failures.join("; ") || "No plugin sources could be loaded.");
             }
             const seen = new Set();
-            const catalog = responses.flat().filter((manifest) => {
+            const catalog = [...responses.flat(), ...localCatalog].filter((manifest) => {
                 if (seen.has(manifest.id)) return false;
                 seen.add(manifest.id);
                 return true;
             });
+            await cacheInstalledManifests(installedPackages, catalog);
             setPackages(catalog);
             setInstalled(withCatalogManifests(installedPackages, catalog));
             if (failures.length) setError(`Some plugin sources could not be loaded: ${failures.join("; ")}`);
         } catch (cause) {
-            setPackages([]);
-            setError(errorMessage(cause));
+            const localCatalog = Object.values(installedPackages).map((entry) => entry.manifest).filter(Boolean);
+            setPackages(localCatalog);
+            setInstalled(withCatalogManifests(installedPackages, localCatalog));
+            setError(`Offline, using local plugin data. ${errorMessage(cause)}`);
         } finally {
             setLoading(false);
         }
@@ -197,7 +214,9 @@ export default function CommunityPackages() {
             setError(permissionErrors.join("; "));
             return;
         }
-        const sourceHostErrors = sourceHostProblems([manifest, ...dependencyResolution.packages], allowedSourceHosts);
+        const sourceHosts = await confirmSourceHostTrust([manifest, ...dependencyResolution.packages], allowedSourceHosts, settingsNoteId, setAllowedSourceHosts);
+        if (sourceHosts === null) return;
+        const sourceHostErrors = sourceHostProblems([manifest, ...dependencyResolution.packages], sourceHosts);
         if (sourceHostErrors.length) {
             setError(sourceHostErrors.join("; "));
             return;
@@ -208,7 +227,7 @@ export default function CommunityPackages() {
         setBusyPackage(manifest.id);
         setError("");
         try {
-            await installPackageSafely([...dependencyResolution.packages, manifest], allowedSourceHosts);
+            await installPackageSafely([...dependencyResolution.packages, manifest], sourceHosts);
             showMessage(`${manifest.name} installed disabled. Enable it here when ready.`);
             await refresh(registryUrls, directManifestUrls);
         } catch (cause) {
@@ -235,7 +254,9 @@ export default function CommunityPackages() {
             setError(permissionErrors.join("; "));
             return;
         }
-        const sourceHostErrors = sourceHostProblems([manifest, ...dependencyResolution.packages], allowedSourceHosts);
+        const sourceHosts = await confirmSourceHostTrust([manifest, ...dependencyResolution.packages], allowedSourceHosts, settingsNoteId, setAllowedSourceHosts);
+        if (sourceHosts === null) return;
+        const sourceHostErrors = sourceHostProblems([manifest, ...dependencyResolution.packages], sourceHosts);
         if (sourceHostErrors.length) {
             setError(sourceHostErrors.join("; "));
             return;
@@ -245,8 +266,9 @@ export default function CommunityPackages() {
         setBusyPackage(manifest.id);
         setError("");
         try {
-            await replacePackage(manifest, false, allowedSourceHosts, dependencyResolution.packages);
-            showMessage(`${manifest.name} updated disabled. Enable it here when ready.`);
+            await replacePackage(manifest, true, sourceHosts, dependencyResolution.packages);
+            showMessage(`${manifest.name} updated. Its previous enabled state was preserved.`);
+            if (installed[manifest.id]?.enabled) setReloadRequired(true);
             await refresh(registryUrls, directManifestUrls);
         } catch (cause) {
             setError(errorMessage(cause));
@@ -274,7 +296,9 @@ export default function CommunityPackages() {
             setError(permissionErrors.join("; "));
             return;
         }
-        const sourceHostErrors = sourceHostProblems([manifest, ...dependencyResolution.packages], allowedSourceHosts);
+        const sourceHosts = await confirmSourceHostTrust([manifest, ...dependencyResolution.packages], allowedSourceHosts, settingsNoteId, setAllowedSourceHosts);
+        if (sourceHosts === null) return;
+        const sourceHostErrors = sourceHostProblems([manifest, ...dependencyResolution.packages], sourceHosts);
         if (sourceHostErrors.length) {
             setError(sourceHostErrors.join("; "));
             return;
@@ -285,8 +309,9 @@ export default function CommunityPackages() {
         setBusyPackage(manifest.id);
         setError("");
         try {
-            await replacePackage(manifest, true, allowedSourceHosts, dependencyResolution.packages);
+            await replacePackage(manifest, true, sourceHosts, dependencyResolution.packages);
             showMessage(`${manifest.name} repaired.`);
+            if (entry.enabled) setReloadRequired(true);
             await refresh(registryUrls, directManifestUrls);
         } catch (cause) {
             setError(errorMessage(cause));
@@ -315,6 +340,7 @@ export default function CommunityPackages() {
         try {
             await applyEnabledState(owned, enabled);
             showMessage(`${packageId} ${enabled ? "enabled" : "disabled"}.`);
+            setReloadRequired(true);
             await refresh(registryUrls, directManifestUrls);
         } catch (cause) {
             setError(errorMessage(cause));
@@ -353,23 +379,6 @@ export default function CommunityPackages() {
                 discarded++;
             }
             showMessage(`Recovered ${promoted} staged package operation${promoted === 1 ? "" : "s"}; discarded ${discarded} incomplete operation${discarded === 1 ? "" : "s"}.`);
-            await refresh(registryUrls, directManifestUrls);
-        } catch (cause) {
-            setError(errorMessage(cause));
-        } finally {
-            await endPackageOperation();
-            setBusyPackage("");
-        }
-    }
-
-    async function setPinned(packageId, pinned) {
-        if (!(await beginPackageOperation(setError))) return;
-        setBusyPackage(packageId);
-        try {
-            const note = await api.getNote(installed[packageId].noteId);
-            if (!note) throw new Error(`Installed package note not found: ${packageId}`);
-            await replaceAttribute(note, "label", PINNED_LABEL, pinned ? "true" : "false");
-            showMessage(`${packageId} updates ${pinned ? "pinned" : "unpinned"}.`);
             await refresh(registryUrls, directManifestUrls);
         } catch (cause) {
             setError(errorMessage(cause));
@@ -429,6 +438,7 @@ export default function CommunityPackages() {
         try {
             await archiveNotes(owned);
             showMessage(`${packageId} uninstalled. Its package notes remain recoverable under Archived notes.`);
+            setReloadRequired(true);
             setConfiguredPackage("");
             await refresh(registryUrls, directManifestUrls);
         } catch (cause) {
@@ -447,18 +457,111 @@ export default function CommunityPackages() {
     const hasConfiguredSources = registryUrls.length > 0 || directManifestUrls.length > 0;
 
     function openPluginSettings() {
+        triggerCommand("closePopupEditor");
         triggerCommand("showOptions", { section: "_optionsPlugins" });
     }
 
     return (
-        <div className="options" style={{ maxWidth: "900px", padding: "1.5em" }}>
-            <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: "0.75em" }}>
-                <h1 style={{ margin: 0 }}>Plugin catalog</h1>
-                <Button text="Back to plugin settings" icon="bx-arrow-back" onClick={openPluginSettings} />
+        <div className="options community-packages-shell">
+            <style>{`
+                .community-packages-shell {
+                    width: 100%;
+                    max-width: 960px;
+                    margin: 0 auto;
+                    box-sizing: border-box;
+                    padding: clamp(0.75rem, 3vw, 1.5rem);
+                    container-type: inline-size;
+                    container-name: community-packages;
+                }
+                .community-packages-title-area {
+                    display: grid;
+                    grid-template-columns: 1fr auto 1fr;
+                    grid-template-rows: auto;
+                    align-items: center;
+                    gap: 0.75rem;
+                    margin-top: -0.625rem;
+                    margin-bottom: 0.75rem;
+                }
+                .community-packages-title {
+                    grid-column: 2;
+                    grid-row: 1;
+                    margin: 0;
+                    text-align: center;
+                }
+                .community-packages-back {
+                    grid-column: 1;
+                    grid-row: 1;
+                    justify-self: start;
+                    align-self: start;
+                    width: 40px;
+                    min-width: 40px !important;
+                    height: 34px;
+                    padding: 0;
+                    display: inline-flex;
+                    align-items: center;
+                    justify-content: center;
+                }
+                .community-packages-actions {
+                    display: flex;
+                    flex-wrap: wrap;
+                    justify-content: flex-end;
+                    gap: 0.4em;
+                }
+                @container community-packages (max-width: 700px) {
+                    .community-packages-shell {
+                        padding: 0.75rem;
+                    }
+                    .community-packages-title-area {
+                        gap: 0.5rem;
+                    }
+                    .community-packages-title {
+                        font-size: 1.45rem;
+                    }
+                    .community-packages-shell .btn {
+                        min-width: 0 !important;
+                        padding: 0.25rem 0.55rem;
+                        font-size: 0.9rem;
+                    }
+                    .community-packages-actions {
+                        justify-content: center;
+                    }
+                }
+                @container community-packages (max-width: 480px) {
+                    .community-packages-title-area {
+                        grid-template-columns: 1fr auto 1fr;
+                        grid-template-rows: auto;
+                    }
+                    .community-packages-back {
+                        grid-column: 1;
+                        grid-row: 1;
+                        justify-self: start;
+                    }
+                    .community-packages-title {
+                        grid-column: 2;
+                        grid-row: 1;
+                        font-size: 1.25rem;
+                    }
+                    .community-packages-actions {
+                        display: grid;
+                        grid-template-columns: repeat(2, minmax(0, auto));
+                        justify-content: center;
+                    }
+                }
+            `}</style>
+            <div className="community-packages-title-area">
+                <Button className="community-packages-back" text="" icon="bx-arrow-back" title="Back to plugin settings" onClick={openPluginSettings} />
+                <h1 className="community-packages-title">Plugin Catalog</h1>
             </div>
-            <p>Search and install community extensions. Installed plugins can be enabled or configured here.</p>
+            <p>Search and install community extensions. Already-installed plugins are marked here; manage their settings and lifecycle from Settings → Plugins.</p>
 
             {error && <Admonition type="warning">{error}</Admonition>}
+            {reloadRequired && (
+                <Admonition type="note">
+                    <strong>Plugin changes are ready.</strong>
+                    <p>Reload the Trilium frontend to apply styles, startup scripts, widgets, and launchers. Save any open note edits first.</p>
+                    <Button text="Reload frontend" kind="primary" size="small" onClick={() => triggerCommand("reloadFrontendApp")} />
+                </Admonition>
+            )}
             {interruptedTransactions.length > 0 && (
                 <Admonition type="warning">
                     <div>
@@ -494,7 +597,7 @@ export default function CommunityPackages() {
                 <div className="options-section-header">
                     <h4>Catalog ({catalog.length})</h4>
                 </div>
-                <p className="options-section-description">Install a plugin, or manage an installed plugin’s enabled state and package settings.</p>
+                <p className="options-section-description">Discover and install plugins. Already-installed plugins are marked here; manage their settings and lifecycle from Settings → Plugins.</p>
                 <div className="options-section-card">
                     {loading && <LoadingSpinner />}
                     {!loading && !hasConfiguredSources && <p>Configure a plugin source in Settings → Plugins.</p>}
@@ -502,63 +605,23 @@ export default function CommunityPackages() {
                     {catalog.map((manifest) => {
                         const entry = installed[manifest.id];
                         const updateAvailable = entry && isNewerVersion(manifest.version, entry.version);
-                        const status = !entry ? "Available" : entry.health === "broken" ? "Broken" : updateAvailable ? "Update available" : entry.enabled ? "Enabled" : "Installed";
+                        const status = !entry ? "Available" : updateAvailable ? "Update available" : "Installed";
                         return <div key={manifest.id}>
                             <PackageRow
                                 title={manifest.name}
                                 status={status}
-                                description={entry
-                                    ? `${isNewerVersion(manifest.version, entry.version) ? `${entry.version} → ${manifest.version}` : `v${entry.version}`} · ${entry.enabled ? "enabled" : "disabled"} · ${entry.health}${entry.healthMessage ? ` (${entry.healthMessage})` : ""}`
-                                    : `${manifest.description} · ${manifest.version}${manifestStatus(manifest) ? ` · ${manifestStatus(manifest)}` : ""}`}
+                                description={packageSummary(manifest, entry)}
                                 action={
-                                    <span style={{ display: "flex", flexWrap: "wrap", justifyContent: "flex-end", gap: "0.4em" }}>
+                                    <span className="community-packages-actions">
                                         <Button
                                             text={detailsPackage === manifest.id ? "Hide details" : "Details"}
                                             size="small"
                                             onClick={() => setDetailsPackage((current) => current === manifest.id ? "" : manifest.id)}
                                             disabled={Boolean(busyPackage)}
                                         />
-                                        {entry ? <>
-                                            {entry.health === "broken" && (
-                                                <Button
-                                                    text={busyPackage === manifest.id ? "Repairing…" : "Repair"}
-                                                    size="small"
-                                                    kind="primary"
-                                                    onClick={() => repair(entry)}
-                                                    disabled={Boolean(busyPackage)}
-                                                />
-                                            )}
-                                            {entry.health !== "broken" && isNewerVersion(manifest.version, entry.version) && (
-                                                <Button
-                                                    text={busyPackage === manifest.id ? "Updating…" : "Update"}
-                                                    size="small"
-                                                    kind="primary"
-                                                    onClick={() => update(manifest)}
-                                                    disabled={Boolean(busyPackage)}
-                                                />
-                                            )}
-                                            <Button
-                                                text={entry.enabled ? "Disable" : "Enable"}
-                                                size="small"
-                                                onClick={() => setEnabled(entry.id, !entry.enabled)}
-                                                disabled={Boolean(busyPackage)}
-                                            />
-                                            {manifest.settings?.length > 0 && (
-                                                <Button
-                                                    text="Settings"
-                                                    size="small"
-                                                    onClick={() => configurePackage(entry, manifest)}
-                                                    disabled={Boolean(busyPackage)}
-                                                />
-                                            )}
-                                            <Button
-                                                text="Uninstall"
-                                                size="small"
-                                                kind="lowProfile"
-                                                onClick={() => archivePackage(entry.id)}
-                                                disabled={Boolean(busyPackage)}
-                                            />
-                                        </> : (
+                                        {entry ? (
+                                            <Button text="Manage in Plugins" size="small" onClick={openPluginSettings} disabled={Boolean(busyPackage)} />
+                                        ) : (
                                             <Button
                                                 text={busyPackage === manifest.id ? "Installing…" : "Install"}
                                                 size="small"
@@ -607,6 +670,19 @@ function PackageRow({ title, status, description, action }) {
     );
 }
 
+function packageSummary(manifest, entry) {
+    const author = manifest.author || manifest.maintainer;
+    const authorText = author ? `By ${author}` : "";
+    if (!entry) return [manifest.description, `v${manifest.version}`, authorText].filter(Boolean).join(" · ");
+
+    const version = isNewerVersion(manifest.version, entry.version)
+        ? `${entry.version} → ${manifest.version}`
+        : `v${entry.version}`;
+    return [authorText, version, "installed"]
+        .filter(Boolean)
+        .join(" · ");
+}
+
 function PackageDetails({ manifest }) {
     const dependencyText = (manifest.dependencies || []).length
         ? manifest.dependencies.map((dependency) => `${dependency.id} ${dependency.version}${dependency.optional ? " (optional)" : ""}`).join(", ")
@@ -653,12 +729,21 @@ function manifestStatus(manifest) {
 
 async function readSettings() {
     let note = (await searchPackageNotes(`#${SETTINGS_LABEL}`))[0] || null;
+    if (!note) {
+        note = await createNote(MANAGER_PARENT_NOTE_ID, {
+            title: "Plugin Package Settings",
+            type: "text",
+            content: "Settings for the Community Packages manager.",
+            attributes: [{ type: "label", name: SETTINGS_LABEL }]
+        });
+    }
     if (note) {
         await api.reloadNotes([note.noteId]);
         note = await api.getNote(note.noteId);
     }
     const legacyUrl = note?.getOwnedLabelValue(REGISTRY_URL_LABEL) || DEFAULT_REGISTRY_URL;
     return {
+        noteId: note?.noteId || "",
         registryUrls: parseRegistryUrls(note?.getOwnedLabelValue(REGISTRY_URLS_LABEL) || legacyUrl),
         directManifestUrls: parseRegistryUrls(note?.getOwnedLabelValue(DIRECT_MANIFEST_URLS_LABEL) || ""),
         allowNetworkPackages: note?.getOwnedLabelValue("packageAllowNetwork") === "true",
@@ -667,6 +752,30 @@ async function readSettings() {
         allowedSourceHosts: normalizeSourceHosts(note?.getOwnedLabelValue(ALLOWED_SOURCE_HOSTS_LABEL) || ""),
         includeDeprecatedPackages: note?.getOwnedLabelValue(INCLUDE_DEPRECATED_LABEL) === "true"
     };
+}
+
+async function confirmSourceHostTrust(manifests, allowedSourceHosts, settingsNoteId, setAllowedSourceHosts) {
+    const missingHosts = requiredSourceHosts(manifests, allowedSourceHosts);
+    if (!missingHosts.length) return allowedSourceHosts;
+
+    const hostList = missingHosts.map((host) => `• ${host}`).join("\n");
+    const confirmed = window.confirm([
+        "Additional download hosts are required.",
+        `The package artifacts will be downloaded from:\n${hostList}`,
+        "Adding these hosts permits package downloads and updates from them. It does not grant installed plugins runtime network access.",
+        "The hosts will be saved in Settings → Plugins → Advanced → Plugin download hosts. Continue and trust these hosts?"
+    ].join("\n\n"));
+    if (!confirmed) return null;
+    if (!settingsNoteId) throw new Error("Plugin settings are not initialized. Open Settings → Plugins, save the advanced settings once, and retry.");
+
+    const mergedHosts = normalizeSourceHosts([allowedSourceHosts, ...missingHosts].filter(Boolean).join("\n"));
+    const settingsNote = await api.getNote(settingsNoteId);
+    if (!settingsNote) throw new Error("Plugin settings could not be found. Open Settings → Plugins and retry.");
+    await replaceAttribute(settingsNote, "label", ALLOWED_SOURCE_HOSTS_LABEL, mergedHosts);
+    await api.reloadNotes([settingsNote.noteId]);
+    setAllowedSourceHosts(mergedHosts);
+    showMessage(`Trusted package download host${missingHosts.length === 1 ? "" : "s"}: ${missingHosts.join(", ")}`);
+    return mergedHosts;
 }
 
 function parseRegistryUrls(value) {
@@ -700,21 +809,52 @@ async function readInstalledPackages() {
             enabled: false,
             pinned: false,
             artifactIds: [],
+            manifestNoteIds: [],
             health: "unknown",
             healthMessage: "configure a registry to check",
-            manifest: null
+            manifest: parseStoredManifest(note.getOwnedLabelValue(MANIFEST_LABEL))
         };
         if (artifactId && !entry.artifactIds.includes(artifactId)) entry.artifactIds.push(artifactId);
         if (artifactId === "manifest") {
+            if (!entry.manifestNoteIds.includes(note.noteId)) entry.manifestNoteIds.push(note.noteId);
             entry.noteId = note.noteId;
             entry.name = note.title;
             entry.version = note.getOwnedLabelValue(VERSION_LABEL) || "unknown";
             entry.enabled = note.getOwnedLabelValue(ENABLED_LABEL) === "true";
             entry.pinned = note.getOwnedLabelValue(PINNED_LABEL) === "true";
+            entry.manifest = parseStoredManifest(note.getOwnedLabelValue(MANIFEST_LABEL));
         }
         result[id] = entry;
     }
     return result;
+}
+
+function parseStoredManifest(value) {
+    if (!value) return null;
+    try {
+        const manifest = JSON.parse(value);
+        return isManifest(manifest) ? manifest : null;
+    } catch {
+        return null;
+    }
+}
+
+async function cacheInstalledManifests(installedPackages, catalog) {
+    const byId = Object.fromEntries(catalog.map((manifest) => [manifest.id, manifest]));
+    const reloadedNoteIds = [];
+    for (const entry of Object.values(installedPackages)) {
+        const manifest = byId[entry.id];
+        if (!manifest || !entry.noteId) continue;
+        const note = await api.getNote(entry.noteId);
+        if (!note || note.getOwnedLabelValue(MANIFEST_LABEL) === JSON.stringify(manifest)) continue;
+        try {
+            await replaceAttribute(note, "label", MANIFEST_LABEL, JSON.stringify(manifest));
+            reloadedNoteIds.push(note.noteId);
+        } catch {
+            // Manifest caching is best-effort; package discovery must remain usable if a note changes during refresh.
+        }
+    }
+    if (reloadedNoteIds.length) await api.reloadNotes(reloadedNoteIds);
 }
 
 function withCatalogManifests(installedPackages, catalog) {
@@ -727,6 +867,9 @@ function withCatalogManifests(installedPackages, catalog) {
 
 function packageHealth(entry, manifest) {
     if (!manifest) return { health: "unknown", healthMessage: "not in registry" };
+    if (entry.manifestNoteIds.length > 1) {
+        return { health: "broken", healthMessage: "multiple active manifests; repair to consolidate" };
+    }
     const expected = ["manifest", ...(manifest.artifacts || []).map((artifact) => artifact.id)];
     const missing = expected.filter((artifactId) => !entry.artifactIds.includes(artifactId));
     return missing.length
@@ -737,10 +880,10 @@ function packageHealth(entry, manifest) {
 async function ensureRootNote() {
     const existing = (await searchPackageNotes(`#${ROOT_LABEL}`))[0] || null;
     if (existing) {
-        await moveNoteToParent(existing, "_hidden", (branch) => branch.parentNoteId === "root");
+        await moveNoteToParent(existing, MANAGER_PARENT_NOTE_ID, (branch) => branch.parentNoteId === "root" || branch.parentNoteId === "_hidden");
         return existing;
     }
-    return createNote("_hidden", {
+    return createNote(MANAGER_PARENT_NOTE_ID, {
         title: "Community Packages",
         type: "book",
         content: "Packages installed by the Community Packages manager.",
@@ -908,7 +1051,7 @@ async function installPackage(manifest, transactionId = "", allowedSourceHosts =
     });
 
     for (const artifact of manifest.artifacts) {
-        const sourceUrl = resolveSource(manifest.repository, artifact.source);
+        const sourceUrl = resolveSource(manifest.__sourceBaseUrl || manifest.repository, artifact.source);
         const payload = await downloadArtifact(manifest, artifact, sourceUrl, allowedSourceHosts);
         await verifyArtifactIntegrity(manifest, artifact, payload);
         const source = new TextDecoder("utf-8", { fatal: true }).decode(payload);
@@ -1172,6 +1315,7 @@ function packageAttributes(manifest, artifactId = "manifest", transactionId = ""
         { type: "label", name: OWNER_LABEL, value: manifest.id },
         { type: "label", name: VERSION_LABEL, value: manifest.version },
         { type: "label", name: ARTIFACT_LABEL, value: artifactId },
+        ...(artifactId === "manifest" ? [{ type: "label", name: MANIFEST_LABEL, value: JSON.stringify(manifest) }] : []),
         ...(transactionId ? [{ type: "label", name: TRANSACTION_LABEL, value: transactionId }] : [])
     ];
 }
@@ -1330,7 +1474,7 @@ function sourceHostProblems(manifests, allowedSourceHosts) {
     for (const manifest of manifests) {
         for (const artifact of manifest.artifacts || []) {
             try {
-                const sourceUrl = resolveSource(manifest.repository, artifact.source);
+                const sourceUrl = resolveSource(manifest.__sourceBaseUrl || manifest.repository, artifact.source);
                 const problem = downloadUrlProblem(sourceUrl, allowedSourceHosts);
                 if (problem) problems.push(`${manifest.name} artifact ${artifact.id}: ${problem}`);
             } catch {
@@ -1339,6 +1483,37 @@ function sourceHostProblems(manifests, allowedSourceHosts) {
         }
     }
     return [...new Set(problems)];
+}
+
+function requiredSourceHosts(manifests, allowedSourceHosts) {
+    const allowed = parseAllowedSourceHosts(allowedSourceHosts);
+
+    const missing = new Set();
+    for (const manifest of manifests) {
+        for (const artifact of manifest.artifacts || []) {
+            try {
+                const sourceUrl = resolveSource(manifest.__sourceBaseUrl || manifest.repository, artifact.source);
+                const parsed = new URL(sourceUrl);
+                if (!isAllowedSourceHost(parsed.hostname, allowed)) missing.add(parsed.hostname.toLowerCase());
+            } catch {
+                // The existing source validation reports malformed URLs separately.
+            }
+        }
+    }
+    return [...missing].sort();
+}
+
+function parseAllowedSourceHosts(value) {
+    return String(value || "")
+        .split(/[\s,]+/)
+        .map((host) => host.trim().toLowerCase())
+        .filter(Boolean);
+}
+
+function isAllowedSourceHost(hostname, allowed) {
+    return allowed.some((entry) => entry.startsWith("*.")
+        ? hostname === entry.slice(2) || hostname.endsWith(`.${entry.slice(2)}`)
+        : hostname === entry);
 }
 
 function downloadUrlProblem(url, allowedSourceHosts, redirectFrom = "") {
@@ -1351,15 +1526,9 @@ function downloadUrlProblem(url, allowedSourceHosts, redirectFrom = "") {
     const isLocalHttp = parsed.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]", "::1"].includes(parsed.hostname);
     if (parsed.protocol !== "https:" && !isLocalHttp) return "source URL must use HTTPS (HTTP is only allowed for localhost development)";
 
-    const allowed = String(allowedSourceHosts || "")
-        .split(/[\s,]+/)
-        .map((host) => host.trim().toLowerCase())
-        .filter(Boolean);
+    const allowed = parseAllowedSourceHosts(allowedSourceHosts);
     const hostname = parsed.hostname.toLowerCase();
-    const isAllowed = (host) => allowed.some((entry) => entry.startsWith("*.")
-        ? host === entry.slice(2) || host.endsWith(`.${entry.slice(2)}`)
-        : host === entry);
-    if (allowed.length && !isAllowed(hostname)) return `downloads from ${hostname}, which is not in the source-host allowlist`;
+    if (allowed.length && !isAllowedSourceHost(hostname, allowed)) return `downloads from ${hostname}, which is not in the source-host allowlist. Add "${hostname}" under Settings → Plugins → Advanced → Plugin download hosts, click Save advanced settings, and retry. Keep any existing host needed for a local registry.`;
 
     if (redirectFrom) {
         let original;
@@ -1368,8 +1537,8 @@ function downloadUrlProblem(url, allowedSourceHosts, redirectFrom = "") {
         } catch {
             return "original source URL is invalid";
         }
-        if (original.hostname.toLowerCase() !== hostname && !isAllowed(hostname)) {
-            return `redirected from ${original.hostname} to ${hostname}; add the destination host to the source-host allowlist before continuing`;
+        if (original.hostname.toLowerCase() !== hostname && !isAllowedSourceHost(hostname, allowed)) {
+            return `redirected from ${original.hostname} to ${hostname}; add "${hostname}" under Settings → Plugins → Advanced → Plugin download hosts, click Save advanced settings, and retry. Keep any existing host needed for a local registry.`;
         }
     }
     return "";

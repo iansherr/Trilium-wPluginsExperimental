@@ -8,7 +8,9 @@ import { closeActiveDialog } from "../../../services/dialog";
 import froca from "../../../services/froca";
 import { t } from "../../../services/i18n";
 import search from "../../../services/search";
+import server from "../../../services/server";
 import toast from "../../../services/toast";
+import Admonition from "../../react/Admonition";
 import Button from "../../react/Button";
 import FormTextBox from "../../react/FormTextBox";
 import { useTriliumEvent } from "../../react/hooks";
@@ -37,6 +39,24 @@ const PACKAGE_VERSION_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 const PACKAGE_VERSION_RANGE_PATTERN = /^(?:[<>=~^]*\s*)?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 const PACKAGE_ACTIVATION_LABELS = ["widget", "appCss", "appTheme", "run", "customRequestHandler", "launcherType"];
 const cachedManifestWrites = new Map<string, string>();
+
+async function withPackageOperation<T>(operation: () => Promise<T>) {
+    const lock = await server.post<{ token?: string }>("package-operation-lock", {
+        action: "acquire",
+        name: "community-packages"
+    });
+    if (!lock?.token) throw new Error(t("plugins.operation_lock_unavailable"));
+
+    try {
+        return await operation();
+    } finally {
+        await server.post("package-operation-lock", {
+            action: "release",
+            name: "community-packages",
+            token: lock.token
+        }).catch(() => undefined);
+    }
+}
 
 export interface PackageSummary {
     id: string;
@@ -177,6 +197,7 @@ export default function PluginsSettings() {
     const [savingSettings, setSavingSettings] = useState(false);
     const [savingPackage, setSavingPackage] = useState("");
     const [configuredPackage, setConfiguredPackage] = useState("");
+    const [reloadRequired, setReloadRequired] = useState(false);
 
     const refresh = useCallback(async () => {
         try {
@@ -238,7 +259,7 @@ export default function PluginsSettings() {
             const packagesWithSettings = packages.map((pkg) => {
                 const note = packageNotes.find((candidate) => candidate.noteId === pkg.noteId);
                 const manifest = catalog.find((candidate) => candidate.id === pkg.id);
-                return { ...pkg, ...packageHealth(pkg.artifactIds, manifest), settings: note && manifest ? readPackageSettings(note, manifest) : {} };
+                return { ...pkg, cachedManifest: manifest || pkg.cachedManifest, ...packageHealth(pkg.artifactIds, manifest), settings: note && manifest ? readPackageSettings(note, manifest) : {} };
             });
             const interruptedTransactionCount = new Set(transactionNotes
                 .filter((note) => !note.isArchived)
@@ -267,14 +288,14 @@ export default function PluginsSettings() {
 
     async function openCatalog() {
         if (state.manager) {
-            await appContext.tabManager.openContextWithNote(state.manager.noteId, { activate: true, hoistedNoteId: "root" });
             closeActiveDialog();
+            await appContext.triggerCommand("openInPopup", { noteIdOrPath: state.manager.noteId });
         }
     }
 
     async function openPackageArtifact(noteId: string) {
-        await appContext.tabManager.openContextWithNote(noteId, { activate: true, hoistedNoteId: "root" });
         closeActiveDialog();
+        await appContext.triggerCommand("openInPopup", { noteIdOrPath: noteId });
     }
 
     async function saveSettings() {
@@ -347,10 +368,38 @@ export default function PluginsSettings() {
             await froca.reloadNotes(packageNotes.map((note) => note.noteId));
             toast.showMessage(t(enabled ? "plugins.plugin_enabled" : "plugins.plugin_disabled", { title: pkg.title }));
             await refresh();
-            // Startup scripts and stylesheets are discovered during bootstrap. Reloading here makes
-            // the settings toggle take effect immediately instead of leaving the package half-active
-            // until the next application restart.
-            window.location.reload();
+            // Startup scripts and stylesheets are discovered during bootstrap. Do not reload
+            // automatically: the user may have unsaved edits in another note or tab.
+            setReloadRequired(true);
+        } catch (error) {
+            toast.showError(error instanceof Error ? error.message : String(error));
+        } finally {
+            setSavingPackage("");
+        }
+    }
+
+    async function uninstallPackage(pkg: PackageSummary) {
+        setSavingPackage(pkg.id);
+        try {
+            const packageNotes = (await search.searchForNotesIncludingHidden("#packageManaged"))
+                .filter((note) => note.getOwnedLabelValue("packageOwner") === pkg.id
+                    && !note.isArchived
+                    && !note.getOwnedLabelValue(PACKAGE_TRANSACTION_LABEL));
+            if (!packageNotes.length) throw new Error(t("plugins.uninstall_not_found"));
+
+            if (!window.confirm(t("plugins.uninstall_confirm", { title: pkg.title, count: packageNotes.length }))) return;
+
+            await withPackageOperation(async () => {
+                for (const note of packageNotes) {
+                    await setPackageNoteEnabled(note, false);
+                    await setLabel(note.noteId, "archived", "");
+                }
+                await froca.reloadNotes(packageNotes.map((note) => note.noteId));
+            });
+            toast.showMessage(t("plugins.plugin_uninstalled", { title: pkg.title }));
+            setConfiguredPackage("");
+            setReloadRequired(true);
+            await refresh();
         } catch (error) {
             toast.showError(error instanceof Error ? error.message : String(error));
         } finally {
@@ -373,6 +422,17 @@ export default function PluginsSettings() {
     return (
         <>
             <OptionsPageHeader />
+
+            {reloadRequired && <Admonition type="note">
+                <strong>{t("plugins.reload_required_title")}</strong>
+                <p>{t("plugins.reload_required_description")}</p>
+                <Button
+                    text={t("plugins.reload_frontend")}
+                    kind="primary"
+                    size="small"
+                    onClick={() => appContext.triggerCommand("reloadFrontendApp")}
+                />
+            </Admonition>}
 
             <OptionsSection
                 title={t("plugins.available_title")}
@@ -420,13 +480,33 @@ export default function PluginsSettings() {
                 title={t("plugins.installed_title")}
                 description={t("plugins.installed_description")}
             >
+                {state.registryError && <Admonition type="warning">{t("plugins.update_error", { error: state.registryError })}</Admonition>}
+                {!state.loading && state.updateCount !== null && state.updateCount > 0 && (
+                    <Admonition type="note">
+                        <strong>{t("plugins.updates_available", { count: state.updateCount })}</strong>
+                        <p>{t("plugins.update_alert_description")}</p>
+                        <Button text={t("plugins.review_updates")} kind="primary" size="small" onClick={() => void openCatalog()} />
+                    </Admonition>
+                )}
                 {state.error && <p role="alert">{t("plugins.load_error", { error: state.error })}</p>}
                 {state.loading && <p>{t("plugins.loading")}</p>}
                 {!state.loading && !state.packages.length && <NoItems icon="bx bx-package" text={t("plugins.no_installed")} />}
-                {state.packages.map((pkg) => (
-                    <div key={pkg.noteId}>
+                {state.packages.map((pkg) => {
+                    const manifest = state.catalog.find((candidate) => candidate.id === pkg.id);
+                    const updateAvailable = state.updateCount !== null
+                        && !pkg.pinned
+                        && Boolean(manifest && isNewerVersion(manifest.version, pkg.version));
+                    return <div key={pkg.noteId}>
                         <OptionsRow name={`community-package-${pkg.noteId}`} label={pkg.title} description={formatInstalledPackageDescription(pkg)}>
                             <span style={{ display: "flex", flexWrap: "wrap", justifyContent: "flex-end", gap: "0.4em" }}>
+                                {updateAvailable && <Button
+                                    text={t("plugins.update")}
+                                    kind="primary"
+                                    size="micro"
+                                    disabled={savingPackage === pkg.id}
+                                    onClick={() => void openCatalog()}
+                                    title={t("plugins.review_updates")}
+                                />}
                                 <Button
                                     text={pkg.enabled ? t("plugins.disable") : t("plugins.enable")}
                                     kind={pkg.enabled ? undefined : "primary"}
@@ -446,33 +526,18 @@ export default function PluginsSettings() {
                         </OptionsRow>
                         {configuredPackage === pkg.id && <InstalledPackageDetails
                             pkg={pkg}
-                            manifest={state.catalog.find((candidate) => candidate.id === pkg.id)}
+                            manifest={manifest}
+                            updateAvailable={updateAvailable}
                             onChange={(key, value) => updatePackageSetting(pkg.id, key, value)}
                             onSave={() => void savePackageSettings(pkg)}
                             onPinChange={(pinned) => void savePackagePin(pkg, pinned)}
                             onRepair={() => void openCatalog()}
+                            onUninstall={() => void uninstallPackage(pkg)}
                             onOpenArtifact={(noteId) => void openPackageArtifact(noteId)}
                             disabled={savingPackage === pkg.id}
                         />}
-                    </div>
-                ))}
-            </OptionsSection>
-
-            <OptionsSection
-                title={t("plugins.updates_title")}
-                description={t("plugins.updates_description")}
-            >
-                {state.registryError && <p role="alert">{t("plugins.update_error", { error: state.registryError })}</p>}
-                {!state.loading && state.updateCount === null && !state.registryError && <p>{t("plugins.configure_source")}</p>}
-                {!state.loading && state.updateCount === 0 && !state.registryError && <NoItems icon="bx bx-check" text={t("plugins.up_to_date")} />}
-                {!state.loading && state.updateCount !== null && state.updateCount > 0 && (
-                    <OptionsRowWithButton
-                        label={t("plugins.updates_available", { count: state.updateCount })}
-                        description={t("plugins.review_updates_description")}
-                        buttonText={t("plugins.review_updates")}
-                        onClick={() => void openCatalog()}
-                    />
-                )}
+                    </div>;
+                })}
             </OptionsSection>
 
             <OptionsSection
@@ -752,13 +817,16 @@ export function shouldScheduleUpdateChecks(loading: boolean, checkForUpdates: bo
 }
 
 export function formatInstalledPackageDescription(pkg: PackageSummary) {
+    const healthMessage = pkg.health === "healthy" && pkg.healthMessage === "all artifacts present"
+        ? ""
+        : pkg.healthMessage ? ` (${formatHealthMessage(pkg.healthMessage)})` : "";
     return t("plugins.installed_summary", {
         id: pkg.id,
         version: pkg.version,
         state: t(pkg.enabled ? "plugins.enabled" : "plugins.disabled"),
         pinned: pkg.pinned ? ` · ${t("plugins.pinned")}` : "",
         health: t(`plugins.health_${pkg.health}`),
-        healthMessage: pkg.healthMessage ? ` (${formatHealthMessage(pkg.healthMessage)})` : "",
+        healthMessage,
         // These values are rendered as React text, not inserted into HTML. Leaving i18next's
         // HTML escaping enabled turns package IDs such as "author/name" into visible entities
         // like "author&#x2F;name" in the installed-plugin cards.
@@ -774,13 +842,24 @@ function formatHealthMessage(message: string) {
     return message;
 }
 
-function InstalledPackageDetails({ pkg, manifest, onChange, onSave, onPinChange, onRepair, onOpenArtifact, disabled }: { pkg: PackageSummary; manifest?: CatalogPackage; onChange: (key: string, value: unknown) => void; onSave: () => void; onPinChange: (pinned: boolean) => void; onRepair: () => void; onOpenArtifact: (noteId: string) => void; disabled: boolean }) {
+function InstalledPackageDetails({ pkg, manifest, updateAvailable, onChange, onSave, onPinChange, onRepair, onUninstall, onOpenArtifact, disabled }: { pkg: PackageSummary; manifest?: CatalogPackage; updateAvailable: boolean; onChange: (key: string, value: unknown) => void; onSave: () => void; onPinChange: (pinned: boolean) => void; onRepair: () => void; onUninstall: () => void; onOpenArtifact: (noteId: string) => void; disabled: boolean }) {
     const renderArtifacts = pkg.artifactNotes.filter((artifact) => artifact.type === "render");
     return (
         <div className="community-package-details">
+            {updateAvailable && manifest && <OptionsRowWithButton
+                label={t("plugins.update_available_label")}
+                description={t("plugins.update_available_description", { installed: pkg.version, available: manifest.version })}
+                buttonText={t("plugins.review_updates")}
+                buttonClassName="btn-primary"
+                disabled={disabled}
+                onClick={() => void onRepair()}
+            />}
             <OptionsRow name={`community-package-health-${pkg.noteId}`} label={t("plugins.health_label")} description={t("plugins.health_description")}>
-                <span>{t(`plugins.health_${pkg.health}`)}{pkg.healthMessage ? ` (${formatHealthMessage(pkg.healthMessage)})` : ""}</span>
+                <span>{t(`plugins.health_${pkg.health}`)}{pkg.health === "healthy" && pkg.healthMessage === "all artifacts present" ? "" : pkg.healthMessage ? ` (${formatHealthMessage(pkg.healthMessage)})` : ""}</span>
             </OptionsRow>
+            {manifest && <OptionsRow name={`community-package-author-${pkg.noteId}`} label={t("plugins.author_label")} description={t("plugins.author_description")}>
+                <span>{manifest.author || manifest.maintainer || t("plugins.no_registry_metadata")}</span>
+            </OptionsRow>}
             {renderArtifacts.map((artifact) => <OptionsRowWithButton
                 key={artifact.noteId}
                 label={t("plugins.plugin_page_label")}
@@ -797,9 +876,17 @@ function InstalledPackageDetails({ pkg, manifest, onChange, onSave, onPinChange,
                 disabled={disabled}
                 onClick={onRepair}
             />}
+            <OptionsRowWithButton
+                label={t("plugins.uninstall_label")}
+                description={t("plugins.uninstall_description")}
+                buttonText={t("plugins.uninstall")}
+                buttonClassName="btn-warning"
+                disabled={disabled}
+                onClick={onUninstall}
+            />
             {manifest ? <>
                 <OptionsRow name={`community-package-maintenance-${pkg.noteId}`} label={t("plugins.registry_status_label")} description={t("plugins.registry_status_description")}>
-                    <span>{[manifestStatus(manifest), manifest.maintainer && t("plugins.maintainer", { maintainer: manifest.maintainer }), manifest.license && t("plugins.license", { license: manifest.license })].filter(Boolean).join(" · ") || t("plugins.no_registry_metadata")}</span>
+                    <span>{[manifestStatus(manifest), manifest.license && t("plugins.license", { license: manifest.license })].filter(Boolean).join(" · ") || t("plugins.no_registry_metadata")}</span>
                 </OptionsRow>
                 <OptionsRow name={`community-package-permissions-${pkg.noteId}`} label={t("plugins.permissions_label")} description={t("plugins.permissions_description")}>
                     <span>{manifest.permissions.length ? manifest.permissions.join(", ") : t("plugins.none_declared")}</span>

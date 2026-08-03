@@ -29,7 +29,10 @@ function fullPayload(theme: string) {
 }
 
 describe("bootstrap_utils (real DB)", () => {
-    afterEach(() => cls.reset());
+    afterEach(() => {
+        vi.restoreAllMocks();
+        cls.reset();
+    });
 
     it("returns the minimal setup payload before the DB is initialized", () => {
         const items = getSharedBootstrapItems(ASSET_PATH, false);
@@ -80,6 +83,13 @@ describe("bootstrap_utils (real DB)", () => {
         expect(items.isProtectedSessionAvailable).toBe(false);
         expect(items.theme).toBe("next");
         expect(items.appCssNoteIds).toContain(appCssNoteId);
+    });
+
+    it("includes package-managed CSS discovered below the hidden subtree", () => {
+        vi.spyOn(attributes, "getNotesWithLabel").mockReturnValue([]);
+        vi.spyOn(attributes, "getManagedNotesWithLabel").mockReturnValue([{ noteId: "hidden-managed-css" } as any]);
+
+        expect(fullPayload("next").appCssNoteIds).toEqual(["hidden-managed-css"]);
     });
 
     it("maps each built-in theme to its stylesheet URL", () => {

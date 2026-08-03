@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type FNote from "../../../entities/fnote";
@@ -42,6 +44,7 @@ import {
 } from "./plugins";
 
 const integrity = `sha256-${"A".repeat(43)}=`;
+const settingsSource = readFileSync("src/widgets/type_widgets/options/plugins.tsx", "utf8");
 
 const manifest = {
     id: "example/plugin",
@@ -120,6 +123,31 @@ describe("plugin manager state helpers", () => {
         expect(shouldScheduleUpdateChecks(false, true, [], [])).toBe(false);
         expect(shouldScheduleUpdateChecks(false, true, ["https://example.com/registry.json"], [])).toBe(true);
         expect(shouldScheduleUpdateChecks(false, true, [], ["https://example.com/plugin.json"])).toBe(true);
+    });
+
+    it("requires an explicit frontend reload after activation changes", () => {
+        expect(settingsSource).not.toContain("window.location.reload()");
+        expect(settingsSource).toContain("setReloadRequired(true)");
+        expect(settingsSource).toContain('triggerCommand("reloadFrontendApp")');
+    });
+
+    it("keeps native uninstall recoverable and serialized", () => {
+        expect(settingsSource).toContain("async function uninstallPackage");
+        expect(settingsSource).toContain('setLabel(note.noteId, "archived", "")');
+        expect(settingsSource).toContain('server.post<{ token?: string }>("package-operation-lock"');
+        expect(settingsSource).toContain("onUninstall");
+    });
+
+    it("opens package surfaces without hoisting the hidden subtree", () => {
+        expect(settingsSource).toContain('triggerCommand("openInPopup", { noteIdOrPath: state.manager.noteId })');
+        expect(settingsSource).toContain('triggerCommand("openInPopup", { noteIdOrPath: noteId })');
+        expect(settingsSource).not.toContain('hoistedNoteId: "root"');
+    });
+
+    it("keeps author and health details explicit in the native manager", () => {
+        expect(settingsSource).toContain('name={`community-package-author-${pkg.noteId}`}');
+        expect(settingsSource).toContain('label={t("plugins.author_label")}');
+        expect(settingsSource).toContain('pkg.health === "healthy" && pkg.healthMessage === "all artifacts present"');
     });
 
     it("reports healthy, broken, and unknown package states", () => {

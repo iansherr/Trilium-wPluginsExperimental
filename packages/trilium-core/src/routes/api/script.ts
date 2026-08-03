@@ -56,11 +56,15 @@ function run(req: Request<{ noteId: string }>) {
 }
 
 function getBundlesWithLabel(label: string, value?: string) {
-    const notes = attributeService.getNotesWithLabel(label, value);
+    const notes = [
+        ...attributeService.getNotesWithLabel(label, value),
+        ...attributeService.getManagedNotesWithLabel(label, value)
+    ];
+    const uniqueNotes = [...new Map(notes.map((note) => [note.noteId, note])).values()];
 
     const bundles: Bundle[] = [];
 
-    for (const note of notes) {
+    for (const note of uniqueNotes) {
         const bundle = scriptService.getScriptBundleForFrontend(note);
 
         if (bundle) {

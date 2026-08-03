@@ -1,13 +1,15 @@
 import type { AttributeRow } from "@triliumnext/commons";
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 
 import becca from "../becca/becca.js";
 import { init as clsInit } from "./context.js";
 import noteService from "./notes.js";
 import attributeService from "./attributes.js";
+import searchService from "./search/services/search.js";
 
 const {
     getNotesWithLabel,
+    getManagedNotesWithLabel,
     getNoteWithLabel,
     createLabel,
     createRelation,
@@ -182,6 +184,22 @@ describe("attributes service", () => {
 
         it("returns an empty array when no note carries the label", () => {
             expect(getNotesWithLabel("yetAnotherMissingLabel")).toEqual([]);
+        });
+    });
+
+    describe("getManagedNotesWithLabel (hidden package activation)", () => {
+        it("includes hidden managed notes but excludes archived and staged transaction notes", () => {
+            const active = { noteId: "active", isArchived: false, getOwnedLabelValue: () => undefined } as any;
+            const archived = { noteId: "archived", isArchived: true, getOwnedLabelValue: () => undefined } as any;
+            const staged = { noteId: "staged", isArchived: false, getOwnedLabelValue: (name: string) => name === "packageTransaction" ? "tx-1" : undefined } as any;
+            const searchSpy = vi.spyOn(searchService, "searchNotes").mockReturnValue([active, archived, staged]);
+
+            expect(getManagedNotesWithLabel("appCss")).toEqual([active]);
+            expect(searchSpy).toHaveBeenCalledWith("#appCss #packageManaged", {
+                includeArchivedNotes: false,
+                includeHiddenNotes: true,
+                ignoreHoistedNote: true
+            });
         });
     });
 

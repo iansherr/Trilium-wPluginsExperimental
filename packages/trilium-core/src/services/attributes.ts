@@ -17,6 +17,21 @@ function getNotesWithLabel(name: string, value?: string): BNote[] {
     });
 }
 
+/**
+ * Return package-managed notes carrying an activation label, including notes
+ * stored below the hidden subtree. Hidden notes are excluded from ordinary
+ * searches by design; package activation is the one narrowly-scoped exception
+ * needed by the Community Packages manager.
+ */
+function getManagedNotesWithLabel(name: string, value?: string): BNote[] {
+    const activationQuery = attribute_formatter.formatAttrForSearch({ type: "label", name, value }, value !== undefined);
+    return searchService.searchNotes(`${activationQuery} #packageManaged`, {
+        includeArchivedNotes: false,
+        includeHiddenNotes: true,
+        ignoreHoistedNote: true
+    }).filter((note) => !note.isArchived && !note.getOwnedLabelValue("packageTransaction"));
+}
+
 // TODO: should be in search service
 function getNoteWithLabel(name: string, value?: string): BNote | null {
     // optimized version (~20 times faster) without using normal search, useful for e.g., finding date notes
@@ -103,6 +118,7 @@ function isAttributeDangerous(type: string, name: string): boolean {
 
 export default {
     getNotesWithLabel,
+    getManagedNotesWithLabel,
     getNoteWithLabel,
     createLabel,
     createRelation,

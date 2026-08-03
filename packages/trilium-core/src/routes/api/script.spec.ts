@@ -117,6 +117,16 @@ describe("Script API (core)", () => {
             expect(res.body).toEqual([{ script: "x" }]);
         });
 
+        it("returns package-managed hidden startup bundles", async () => {
+            vi.spyOn(attributeService, "getNotesWithLabel").mockReturnValue([]);
+            vi.spyOn(attributeService, "getManagedNotesWithLabel").mockReturnValue([{ noteId: "hidden-managed-startup" } as any]);
+            vi.spyOn(scriptService, "getScriptBundleForFrontend").mockReturnValue({ script: "managed" } as any);
+
+            const res = await api.get<unknown[]>("/api/script/startup");
+            expect(res.status).toBe(200);
+            expect(res.body).toEqual([{ script: "managed" }]);
+        });
+
         it("returns mobile startup bundles, filtering out empty bundles", async () => {
             vi.spyOn(attributeService, "getNotesWithLabel").mockReturnValue([
                 { noteId: "a" } as any,
