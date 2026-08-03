@@ -145,6 +145,10 @@ describe("plugin manager state helpers", () => {
         expect(settingsSource).toContain('title={t("plugins.recovery_title")}');
         expect(settingsSource).toContain('server.post<{ token?: string }>("package-operation-lock"');
         expect(settingsSource).toContain("onUninstall");
+        const guardPosition = settingsSource.indexOf('if (!state.settings) throw new Error(t("plugins.recovery_unavailable"))');
+        const mutationPosition = settingsSource.indexOf('await setPackageNoteEnabled(note, false)');
+        expect(guardPosition).toBeGreaterThan(-1);
+        expect(guardPosition).toBeLessThan(mutationPosition);
     });
 
     it("opens package surfaces without hoisting the hidden subtree", () => {

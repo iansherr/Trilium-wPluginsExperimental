@@ -65,6 +65,28 @@ describe("bundled Community Packages manager", () => {
         expect(managerSource).toMatch(/reloadFrontendApp/);
     });
 
+    it("rolls back failed updates before reporting an error", () => {
+        const start = managerSource.indexOf("async function replacePackage(");
+        const end = managerSource.indexOf("\n}\n", start);
+        const replaceSource = managerSource.slice(start, end === -1 ? undefined : end);
+        expect(replaceSource).toContain("await archiveTransactionNotes(transactionId)");
+        expect(replaceSource).toContain("await restorePackageNotes(previousNotes, previousEnabled)");
+        expect(replaceSource).toContain("The previous package was restored.");
+        expect(replaceSource).toContain("Rollback warning:");
+    });
+
+    it("archives failed installs and keeps interrupted stages recoverable", () => {
+        const start = managerSource.indexOf("async function installPackageSafely(");
+        const end = managerSource.indexOf("\n}\n", start);
+        const installSource = managerSource.slice(start, end === -1 ? undefined : end);
+        expect(installSource).toContain("await archiveTransactionNotes(transactionId)");
+        expect(installSource).toContain("Partial notes were archived.");
+        expect(managerSource).toMatch(/async function recoverInterruptedTransactions\(\)/);
+        expect(managerSource).toMatch(/const canPromote = packageIds.length > 0 && manifests.every\(Boolean\) && currentPackages.every\(\(owned\) => owned.length === 0\)/);
+        expect(managerSource).toMatch(/await archiveTransactionNotes\(transactionId\)/);
+        expect(managerSource).toMatch(/Recovered \$\{promoted\} staged package operation/);
+    });
+
     it("detects duplicate active manifests and routes them through repair", () => {
         expect(managerSource).toMatch(/manifestNoteIds: \[\]/);
         expect(managerSource).toMatch(/entry\.manifestNoteIds\.push\(note\.noteId\)/);
