@@ -80,6 +80,10 @@ The `api` global available inside **frontend** script notes (`application/javasc
             <td><pre><code class="language-application-typescript">searchForNotes(searchString: string): Promise&lt;FNote[]&gt;</code></pre><p>This is a powerful search method - you can search by attributes and their values, e.g.: "#dateModified =* MONTH AND #log". See full documentation for all options at: <a href="https://triliumnext.github.io/Docs/Wiki/search.html">https://triliumnext.github.io/Docs/Wiki/search.html</a></p></td>
         </tr>
         <tr>
+            <td><code>searchForNotesIncludingHidden</code></td>
+            <td><pre><code class="language-application-typescript">searchForNotesIncludingHidden(searchString: string): Promise&lt;FNote[]&gt;</code></pre><p>Search notes including hidden notes such as Community Packages manifests. This is intended for installed plugins that need to read their package-managed settings without exposing those notes in the normal note tree.</p></td>
+        </tr>
+        <tr>
             <td><code>searchForNote</code></td>
             <td><pre><code class="language-application-typescript">searchForNote(searchString: string): Promise&lt;FNote | null&gt;</code></pre><p>This is a powerful search method - you can search by attributes and their values, e.g.: "#dateModified =* MONTH AND #log". See full documentation for all options at: <a href="https://triliumnext.github.io/Docs/Wiki/search.html">https://triliumnext.github.io/Docs/Wiki/search.html</a></p></td>
         </tr>
