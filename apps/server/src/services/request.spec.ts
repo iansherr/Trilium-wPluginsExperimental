@@ -1,4 +1,6 @@
+import dns from "node:dns";
 import { EventEmitter } from "node:events";
+import zlib from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 type Handler = (e: any) => void;
@@ -21,6 +23,10 @@ interface FakeRequest {
     triggerError(err: any): void;
     triggerAbort(err: any): void;
     triggerResponse(response: FakeResponse): void;
+    triggerFinish(): void;
+    /** How often the provider aborted the request. */
+    aborted: number;
+    abort(): void;
 }
 
 /**
@@ -81,7 +87,12 @@ const { state, fakeHttp, fakeHttps, makeResponse, HttpProxyAgent, HttpsProxyAgen
                 },
                 triggerError: (err) => handlers["error"]?.(err),
                 triggerAbort: (err) => handlers["abort"]?.(err),
-                triggerResponse: (response) => handlers["response"]?.(response)
+                triggerResponse: (response) => handlers["response"]?.(response),
+                triggerFinish: () => handlers["finish"]?.(undefined),
+                aborted: 0,
+                abort() {
+                    req.aborted++;
+                }
             };
             state.requests.push(req);
             return req;
@@ -111,18 +122,26 @@ const { state, fakeHttp, fakeHttps, makeResponse, HttpProxyAgent, HttpsProxyAgen
         };
     });
 
+const safeFetch = vi.hoisted(() => vi.fn());
+
+vi.mock("./safe_fetch.js", async (importOriginal) => ({
+    ...await importOriginal<typeof import("./safe_fetch.js")>(),
+    safeFetch
+}));
 vi.mock("http", () => fakeHttp);
 vi.mock("https", () => fakeHttps);
 vi.mock("http-proxy-agent", () => ({ HttpProxyAgent }));
 vi.mock("https-proxy-agent", () => ({ HttpsProxyAgent }));
 vi.mock("@triliumnext/core", () => ({
     getLog: () => getLogMock,
-    sync_options: { getSyncProxy: getSyncProxyMock }
+    sync_options: { getSyncProxy: getSyncProxyMock },
+    // safe_fetch, reached through getImage's address validation, raises this one.
+    ValidationError: class ValidationError extends Error {}
 }));
 
 import type { ExecOpts } from "@triliumnext/core";
 
-import NodeRequestProvider from "./request.js";
+import NodeRequestProvider, { IMAGE_TIMEOUT_MS, MAX_IMAGE_BYTES } from "./request.js";
 
 function baseOpts(overrides: Partial<ExecOpts> = {}): any {
     return {
@@ -170,6 +189,40 @@ describe("NodeRequestProvider.exec", () => {
         expect(sent.host).toBe("sync.example.com");
         expect(sent.port).toBe("8080");
         expect(sent.headers["Content-Type"]).toBe("application/json");
+        expect(sent.cache).toBe("no-store");
+    });
+
+    it("reports the request as sent once it has been written, not when it is ended", async () => {
+        const onSent = vi.fn();
+        let ended = 0;
+        state.onEnd = () => { ended++; };
+        const result = provider.exec<{ ok: boolean }>(baseOpts({ onSent }));
+        await vi.waitFor(() => expect(ended).toBe(1));
+        const [ req ] = state.requests;
+        expect(onSent).not.toHaveBeenCalled();
+
+        req.triggerFinish();
+        expect(onSent).toHaveBeenCalledTimes(1);
+
+        const res = makeResponse(200, "OK");
+        req.triggerResponse(res);
+        res.emitData(Buffer.from('{"ok":true}'));
+        res.emitEnd();
+        await expect(result).resolves.toEqual({ ok: true });
+    });
+
+    it("sends a byte body as is, as application/octet-stream, on any page", async () => {
+        state.onEnd = (req) => {
+            const res = makeResponse(204, "No Content");
+            req.triggerResponse(res);
+            res.emitEnd();
+        };
+
+        await provider.exec(baseOpts({ method: "PUT", body: new Uint8Array([ 1, 2, 255 ]), paging: { pageIndex: 1, pageCount: 3, requestId: "r1" } }));
+
+        const [ req ] = state.requests;
+        expect(req.opts.headers["Content-Type"]).toBe("application/octet-stream");
+        expect([ ...(req.endPayload as unknown as Uint8Array) ]).toEqual([ 1, 2, 255 ]);
     });
 
     it("selects the https client based on the URL scheme", async () => {
@@ -204,7 +257,7 @@ describe("NodeRequestProvider.exec", () => {
                 method: "POST",
                 body: { a: 1 },
                 cookieJar,
-                auth: { password: "secret" },
+                auth: { password: "secret", totpToken: "123456" },
                 paging: { pageCount: 3, pageIndex: 1, requestId: "req-1" }
             })
         );
@@ -215,6 +268,7 @@ describe("NodeRequestProvider.exec", () => {
         expect(sent.headers["Cookie"]).toBe("sid=1");
         // auth header is base64 of dummy:secret
         expect(sent.headers["trilium-cred"]).toBe(Buffer.from("dummy:secret").toString("base64"));
+        expect(sent.headers["trilium-totp"]).toBe("123456");
         // body object serialized
         expect(state.requests[0].endPayload).toBe(JSON.stringify({ a: 1 }));
         // response set-cookie stored back into the jar
@@ -229,9 +283,12 @@ describe("NodeRequestProvider.exec", () => {
             res.emitEnd();
         };
 
-        await provider.exec(baseOpts({ method: "POST", body: "raw-string" }));
+        await provider.exec(baseOpts({ method: "POST", body: "raw-string", auth: { password: "secret" } }));
         expect(state.requests[0].endPayload).toBe("raw-string");
         expect(state.requests[0].opts.headers["Cookie"]).toBe("");
+        // Credentials without a TOTP token send no trilium-totp header.
+        expect(state.requests[0].opts.headers["trilium-cred"]).toBe(Buffer.from("dummy:secret").toString("base64"));
+        expect(state.requests[0].opts.headers).not.toHaveProperty("trilium-totp");
     });
 
     it("rejects on a request error", async () => {
@@ -249,6 +306,177 @@ describe("NodeRequestProvider.exec", () => {
 
         await expect(provider.exec(baseOpts())).rejects.toThrow(/failed/);
         expect(getLogMock.error).toHaveBeenCalled();
+    });
+
+    it("asks for brotli or gzip and decodes either, for JSON and for bytes", async () => {
+        const json = Buffer.from(JSON.stringify({ hello: "x".repeat(2000) }));
+        const binary = Buffer.from([ 0, 255, 1, 254 ]);
+        const answer = (encoding: string, body: Buffer) => {
+            state.onEnd = (req) => {
+                const res = makeResponse(200, "OK", { "content-encoding": encoding });
+                req.triggerResponse(res);
+                res.emitData(body);
+                res.emitEnd();
+            };
+        };
+
+        answer("br", zlib.brotliCompressSync(json));
+        expect(await provider.exec(baseOpts())).toEqual({ hello: "x".repeat(2000) });
+        expect((fakeHttp.request.mock.calls[0][0] as any).headers["Accept-Encoding"]).toBe("br, gzip");
+
+        answer("gzip", zlib.gzipSync(json));
+        expect(await provider.exec(baseOpts())).toEqual({ hello: "x".repeat(2000) });
+
+        answer("br", zlib.brotliCompressSync(binary));
+        expect([ ...await provider.exec<Uint8Array>(baseOpts({ responseType: "bytes" })) ]).toEqual([ ...binary ]);
+
+        answer("compress", json);
+        await expect(provider.exec(baseOpts())).rejects.toThrow(/Unsupported Content-Encoding 'compress'/);
+    });
+
+    it("leaves the body to a client that decodes it itself, and asks for no encoding", async () => {
+        class DecodingProvider extends NodeRequestProvider {
+            protected override decodesContentEncoding() {
+                return true;
+            }
+        }
+        state.onEnd = (req) => {
+            const res = makeResponse(200, "OK", { "content-encoding": "br" });
+            req.triggerResponse(res);
+            res.emitData(Buffer.from('{"decoded":true}'));
+            res.emitEnd();
+        };
+
+        expect(await new DecodingProvider().exec(baseOpts())).toEqual({ decoded: true });
+        expect((fakeHttp.request.mock.calls[0][0] as any).headers).not.toHaveProperty("Accept-Encoding");
+    });
+
+    it("decompresses the body on the thread pool as it arrives, and rejects a corrupt one", async () => {
+        const json = Buffer.from(JSON.stringify({ hello: "x".repeat(20_000) }));
+        const answer = (encoding: string, body: Buffer) => {
+            state.onEnd = (req) => {
+                const res = makeResponse(200, "OK", { "content-encoding": encoding });
+                req.triggerResponse(res);
+                const third = Math.ceil(body.length / 3);
+                for (let start = 0; start < body.length; start += third) {
+                    res.emitData(body.subarray(start, start + third));
+                }
+                res.emitEnd();
+            };
+        };
+        const syncDecoders = [ vi.spyOn(zlib, "brotliDecompressSync"), vi.spyOn(zlib, "gunzipSync"), vi.spyOn(zlib, "inflateSync") ];
+
+        for (const [ encoding, body ] of [ [ "br", zlib.brotliCompressSync(json) ], [ "gzip", zlib.gzipSync(json) ], [ "deflate", zlib.deflateSync(json) ] ] as const) {
+            answer(encoding, body);
+            expect(await provider.exec(baseOpts())).toEqual({ hello: "x".repeat(20_000) });
+        }
+        for (const decoder of syncDecoders) {
+            expect(decoder).not.toHaveBeenCalled();
+        }
+
+        answer("br", Buffer.from("not brotli"));
+        await expect(provider.exec(baseOpts())).rejects.toThrow(/^Request to GET http:\/\/sync\.example\.com:8080\/api\/sync failed/);
+    });
+
+    it("resolves raw bytes for 200 and null for 404 in bytes mode, and still rejects other statuses", async () => {
+        const answer = (status: number, message: string, body: Buffer) => {
+            state.onEnd = (req) => {
+                const res = makeResponse(status, message);
+                req.triggerResponse(res);
+                res.emitData(body.subarray(0, 2));
+                res.emitData(body.subarray(2));
+                res.emitEnd();
+            };
+        };
+
+        answer(200, "OK", Buffer.from([ 0, 255, 123, 34 ]));
+        const bytes = await provider.exec<Uint8Array>(baseOpts({ responseType: "bytes" }));
+        expect([ ...bytes ]).toEqual([ 0, 255, 123, 34 ]);
+
+        answer(404, "Not Found", Buffer.from("missing"));
+        expect(await provider.exec(baseOpts({ responseType: "bytes" }))).toBeNull();
+
+        answer(500, "Internal Server Error", Buffer.from('{"message":"boom"}'));
+        await expect(provider.exec(baseOpts({ responseType: "bytes" }))).rejects.toThrow(/500 Internal Server Error boom/);
+    });
+
+    it("rejects an unwanted status with a RequestStatusError that carries it", async () => {
+        state.onEnd = (req) => {
+            const res = makeResponse(502, "Bad Gateway");
+            req.triggerResponse(res);
+            res.emitData(Buffer.from('{"message":"upstream down"}'));
+            res.emitEnd();
+        };
+
+        await expect(provider.exec(baseOpts({ responseType: "bytes" }))).rejects.toMatchObject({
+            name: "RequestStatusError",
+            status: 502,
+            message: expect.stringMatching(/502 Bad Gateway upstream down/)
+        });
+    });
+
+    describe("idleTimeout", () => {
+        beforeEach(() => vi.useFakeTimers());
+        afterEach(() => vi.useRealTimers());
+
+        it("lets a body take longer than the idle timeout while data keeps arriving", async () => {
+            let res: FakeResponse | undefined;
+            state.onEnd = (req) => {
+                res = makeResponse(200, "OK");
+                req.triggerResponse(res);
+            };
+
+            const promise = provider.exec<Uint8Array>(baseOpts({ responseType: "bytes", idleTimeout: 1000 }));
+            await vi.advanceTimersByTimeAsync(0);
+            for (const byte of [ 1, 2, 3 ]) {
+                await vi.advanceTimersByTimeAsync(900);
+                res?.emitData(Buffer.from([ byte ]));
+            }
+            res?.emitEnd();
+
+            expect([ ...await promise ]).toEqual([ 1, 2, 3 ]);
+            expect(state.requests[0].aborted).toBe(0);
+        });
+
+        it("rejects with a RequestStallError and tears the request down once the body stops arriving", async () => {
+            let res: FakeResponse | undefined;
+            state.onEnd = (req) => {
+                res = makeResponse(200, "OK");
+                req.triggerResponse(res);
+            };
+
+            const promise = provider.exec(baseOpts({ responseType: "bytes", idleTimeout: 1000 }));
+            const rejection = expect(promise).rejects.toMatchObject({ name: "RequestStallError" });
+            await vi.advanceTimersByTimeAsync(500);
+            res?.emitData(Buffer.from([ 1 ]));
+            await vi.advanceTimersByTimeAsync(1001);
+
+            await rejection;
+            expect(state.requests[0].aborted).toBe(1);
+        });
+
+        it("counts the wait for the response headers as a stall too", async () => {
+            state.onEnd = () => {};
+
+            const promise = provider.exec(baseOpts({ idleTimeout: 1000 }));
+            const rejection = expect(promise).rejects.toMatchObject({ name: "RequestStallError" });
+            await vi.advanceTimersByTimeAsync(1001);
+
+            await rejection;
+            expect(state.requests[0].aborted).toBe(1);
+        });
+
+        it("destroys a stalled request that has no abort(), as Node's ClientRequest prefers", async () => {
+            const destroy = vi.fn();
+            state.onEnd = (req) => Object.assign(req, { abort: undefined, destroy });
+
+            const promise = provider.exec(baseOpts({ idleTimeout: 1000 }));
+            const rejection = expect(promise).rejects.toMatchObject({ name: "RequestStallError" });
+            await vi.advanceTimersByTimeAsync(1001);
+
+            await rejection;
+            expect(destroy).toHaveBeenCalledOnce();
+        });
     });
 
     it("rejects non-2xx responses using the JSON error message", async () => {
@@ -470,6 +698,77 @@ describe("NodeRequestProvider.getImage", () => {
         state.onEnd = null;
         fakeHttp.request.mockClear();
         getSyncProxyMock.mockReturnValue(null);
+        // Every image URL is resolved before it is fetched, so the hostnames used throughout have
+        // to resolve to something — and to something public, or the download is refused.
+        vi.spyOn(dns.promises, "lookup").mockResolvedValue([
+            { address: "93.184.216.34", family: 4 }
+        ] as unknown as dns.LookupAddress);
+    });
+
+    describe("address validation", () => {
+        /** The bytes an allowed download would have produced, so a leak would be visible. */
+        const respondWithBytes = (req: FakeRequest) => {
+            const res = makeResponse(200, "OK");
+            req.triggerResponse(res);
+            res.emitData(Buffer.from([1, 2, 3]));
+            res.emitEnd();
+        };
+
+        it("refuses an address inside the network the server itself sits on", async () => {
+            state.onEnd = respondWithBytes;
+
+            for (const imageUrl of [
+                "http://127.0.0.1/pic.png",
+                "http://169.254.169.254/latest/meta-data/iam/security-credentials/",
+                "http://10.0.0.1/pic.png",
+                "http://192.168.1.1/pic.png",
+                "http://172.16.0.1/pic.png",
+                "http://[::1]/pic.png"
+            ]) {
+                await expect(provider.getImage(imageUrl)).rejects.toThrow(/private\/internal/);
+            }
+
+            // Refused before anything is sent: the request must not be what discovers the problem.
+            expect(state.requests).toHaveLength(0);
+        });
+
+        it("refuses a hostname that resolves into that network, however public it looks", async () => {
+            vi.spyOn(dns.promises, "lookup").mockResolvedValue([
+                { address: "127.0.0.1", family: 4 }
+            ] as unknown as dns.LookupAddress);
+            state.onEnd = respondWithBytes;
+
+            await expect(provider.getImage("http://images.example.com/pic.png"))
+                .rejects.toThrow(/private\/internal/);
+            expect(state.requests).toHaveLength(0);
+        });
+
+        it("connects only to the address it validated, so a second lookup cannot redirect it", async () => {
+            state.onEnd = respondWithBytes;
+            await provider.getImage("http://images.example.com/pic.png");
+
+            // The connection resolves the hostname through this, rather than asking DNS again —
+            // which is what a rebinding answer would otherwise get to reply to.
+            const lookup = state.requests[0].opts.lookup;
+            expect(typeof lookup).toBe("function");
+
+            const resolved = await new Promise((resolve, reject) => {
+                lookup("images.example.com", { all: true }, (err: Error | null, addresses: unknown) =>
+                    err ? reject(err) : resolve(addresses));
+            });
+            expect(resolved).toEqual([{ address: "93.184.216.34", family: 4 }]);
+        });
+
+        it("refuses a URL that is not http(s), or that carries credentials", async () => {
+            state.onEnd = respondWithBytes;
+
+            await expect(provider.getImage("file:///etc/passwd")).rejects.toThrow(/http and https/);
+            await expect(provider.getImage("ftp://example.com/pic.png")).rejects.toThrow(/http and https/);
+            await expect(provider.getImage("not-a-url")).rejects.toThrow(/Invalid URL/);
+            await expect(provider.getImage("http://user:secret@example.com/pic.png"))
+                .rejects.toThrow(/credentials/);
+            expect(state.requests).toHaveLength(0);
+        });
     });
 
     it("downloads image bytes and resolves an ArrayBuffer", async () => {
@@ -509,20 +808,65 @@ describe("NodeRequestProvider.getImage", () => {
         expect(state.requests[0].opts.agent).toBeNull();
     });
 
-    it("rejects non-2xx image responses, and a late body does not override the rejection", async () => {
+    it("rejects non-2xx image responses, and cancels the rest of them", async () => {
         state.onEnd = (req) => {
             const res = makeResponse(404, "Not Found");
             req.triggerResponse(res);
-            // getImage rejects on the status code but does not `return`, so it still
-            // wires up data/end handlers. A body arriving afterwards must NOT cause a
-            // late resolve that masks the rejection.
             res.emitData(Buffer.from([1, 2, 3]));
             res.emitEnd();
         };
         await expect(provider.getImage("http://img.example.com/missing.png")).rejects.toThrow(
             /404 Not Found/
         );
+        expect(state.requests[0].aborted).toBe(1);
     });
+
+    it("cancels a picture that is larger than the limit, announced or not", async () => {
+        const half = Buffer.alloc(MAX_IMAGE_BYTES / 2);
+        const respond = (headers: Record<string, string>, chunks: Buffer[]) => (req: FakeRequest) => {
+            const res = makeResponse(200, "OK", headers);
+            req.triggerResponse(res);
+            for (const chunk of chunks) res.emitData(chunk);
+            res.emitEnd();
+        };
+
+        state.onEnd = respond({ "content-length": String(MAX_IMAGE_BYTES + 1) }, [ Buffer.from([ 1 ]) ]);
+        await expect(provider.getImage("http://img.example.com/announced.png")).rejects.toThrow(/too large/);
+        state.onEnd = respond({}, [ half, half, Buffer.from([ 1 ]) ]);
+        await expect(provider.getImage("http://img.example.com/endless.png")).rejects.toThrow(/too large/);
+        expect(state.requests.map(({ aborted }) => aborted)).toEqual([ 1, 1 ]);
+
+        state.onEnd = respond({ "content-length": String(MAX_IMAGE_BYTES) }, [ half, half ]);
+        expect((await provider.getImage("http://img.example.com/limit.png")).byteLength).toBe(MAX_IMAGE_BYTES);
+        expect(state.requests[2].aborted).toBe(0);
+    });
+
+    it("cancels a picture that takes too long, even one that keeps sending", async () => {
+        vi.useFakeTimers();
+        try {
+            const responses: FakeResponse[] = [];
+            state.onEnd = (req) => {
+                const res = makeResponse(200, "OK");
+                responses.push(res);
+                req.triggerResponse(res);
+            };
+            const rejected = expect(provider.getImage("http://img.example.com/slow.png")).rejects.toThrow(/took longer/);
+            await vi.advanceTimersByTimeAsync(IMAGE_TIMEOUT_MS - 1);
+            responses[0].emitData(Buffer.from([ 1 ]));
+            expect(state.requests[0].aborted).toBe(0);
+            await vi.advanceTimersByTimeAsync(1);
+            expect(state.requests[0].aborted).toBe(1);
+            await rejected;
+
+            const inTime = provider.getImage("http://img.example.com/quick.png");
+            await vi.advanceTimersByTimeAsync(0);
+            responses[1].emitEnd();
+            await inTime;
+            expect(vi.getTimerCount()).toBe(0);
+        } finally {
+            vi.useRealTimers();
+        }
+    }, 5_000);
 
     it("rejects on a request error", async () => {
         state.onEnd = (req) => req.triggerError(new Error("img-error"));
@@ -563,5 +907,36 @@ describe("NodeRequestProvider.getImage", () => {
 
         expect(() => response.emitError(new Error("net::ERR_CONNECTION_RESET"))).not.toThrow();
         await expect(promise).rejects.toThrow(/ERR_CONNECTION_RESET/);
+    });
+});
+
+describe("NodeRequestProvider.fetchResource", () => {
+    it("asks with the method and headers it is given", async () => {
+        const url = "https://example.com/clip.mp4";
+        const headers = { "User-Agent": "TriliumNotes" };
+        safeFetch.mockResolvedValue(new Response(null));
+
+        await new NodeRequestProvider().fetchResource(url, {
+            method: "HEAD", maxBytes: 0, headers
+        });
+
+        expect(safeFetch).toHaveBeenCalledExactlyOnceWith(url, { method: "HEAD", headers });
+    });
+});
+
+describe("NodeRequestProvider.fetchApi", () => {
+    it("allows private addresses only when asked, with no deadline and no redirects", async () => {
+        const response = new Response("{}");
+        safeFetch.mockResolvedValue(response);
+        const init = { method: "POST", body: "{}" };
+
+        const result = await new NodeRequestProvider()
+            .fetchApi("http://localhost:11434/api/chat", init, { allowPrivateNetwork: true });
+        expect(result).toBe(response);
+        expect(safeFetch).toHaveBeenLastCalledWith("http://localhost:11434/api/chat", init, {
+            allowPrivateNetwork: true,
+            timeoutMs: null,
+            maxRedirects: 0
+        });
     });
 });

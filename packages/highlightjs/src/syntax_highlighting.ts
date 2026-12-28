@@ -1,4 +1,5 @@
-import { normalizeMimeTypeForCKEditor, SupportedMimeTypes } from "@triliumnext/commons";
+import type { SupportedMimeTypes } from "@triliumnext/commons";
+import { normalizeMimeTypeForCKEditor } from "@triliumnext/commons/src/lib/mime_type.js";
 import type { LanguageFn } from "highlight.js";
 
 type MimeRecord = Record<SupportedMimeTypes, (() => Promise<{ default: LanguageFn}>) | null>;
@@ -89,13 +90,14 @@ export const byMimeType: MimeRecord = {
     "text/x-hcl": () => import("./languages/terraform.js"),
     "text/x-hxml": null,
     "text/x-idl": null,
+    "text/x-ini": () => import("highlight.js/lib/languages/ini"),
     "text/x-java": () => import("highlight.js/lib/languages/java"),
     "text/x-julia": () => import("highlight.js/lib/languages/julia"),
     "text/x-pegjs": null,
     "text/x-kotlin": () => import("highlight.js/lib/languages/kotlin"),
     "text/x-latex": () => import("highlight.js/lib/languages/latex"),
     "text/x-less": () => import("highlight.js/lib/languages/less"),
-    "text/x-literate-haskell": null,
+    "text/x-literate-haskell": () => import("highlight.js/lib/languages/haskell"),
     "text/x-livescript": () => import("highlight.js/lib/languages/livescript"),
     "text/x-lua": () => import("highlight.js/lib/languages/lua"),
     "text/x-mariadb": () => import("highlight.js/lib/languages/sql"),
@@ -113,7 +115,7 @@ export const byMimeType: MimeRecord = {
     "text/x-nsis": () => import("highlight.js/lib/languages/nsis"),
     "text/x-objectivec": () => import("highlight.js/lib/languages/objectivec"),
     "text/x-ocaml": () => import("highlight.js/lib/languages/ocaml"),
-    "text/x-octave": null,
+    "text/x-octave": () => import("highlight.js/lib/languages/matlab"),
     "text/x-oz": null,
     "text/x-pascal": () => import("highlight.js/lib/languages/delphi"),
     "text/x-perl": () => import("highlight.js/lib/languages/perl"),
@@ -127,6 +129,7 @@ export const byMimeType: MimeRecord = {
     "text/x-puppet": () => import("highlight.js/lib/languages/puppet"),
     "text/x-python": () => import("highlight.js/lib/languages/python"),
     "text/x-q": () => import("highlight.js/lib/languages/q"),
+    "text/x-regex": null,
     "text/x-rpm-changes": null,
     "text/x-rpm-spec": () => import("./languages/rpm-specfile.js"),
     "text/x-rsrc": () => import("highlight.js/lib/languages/r"),
@@ -144,12 +147,12 @@ export const byMimeType: MimeRecord = {
     "text/x-sml": () => import("highlight.js/lib/languages/sml"),
     "text/x-solr": null,
     "text/x-soy": null,
-    "text/x-spreadsheet": null,
+    "text/x-spreadsheet": () => import("highlight.js/lib/languages/excel"),
     "text/x-sql": () => import("highlight.js/lib/languages/sql"),
     "text/x-sqlite;schema=trilium": () => import("highlight.js/lib/languages/sql"),
     "text/x-sqlite": () => import("highlight.js/lib/languages/sql"),
     "text/x-squirrel": null,
-    "text/x-stex": null,
+    "text/x-stex": () => import("highlight.js/lib/languages/latex"),
     "text/x-stsrc": () => import("highlight.js/lib/languages/smalltalk"),
     "text/x-styl": () => import("highlight.js/lib/languages/stylus"),
     "text/x-swift": () => import("highlight.js/lib/languages/swift"),
@@ -160,6 +163,7 @@ export const byMimeType: MimeRecord = {
     "text/x-toml": () => import("highlight.js/lib/languages/ini"),
     "text/x-tornado": null,
     "text/x-trilium-log": null,
+    "text/x-trilium-search": null,
     "text/x-ttcn-asn": null,
     "text/x-ttcn-cfg": null,
     "text/x-ttcn": () => import("./languages/ttcn3.js"),

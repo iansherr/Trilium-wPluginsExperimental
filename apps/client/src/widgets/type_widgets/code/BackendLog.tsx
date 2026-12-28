@@ -1,16 +1,17 @@
 import "./code.css";
 
-import { MIME_TYPE_TRILIUM_LOG } from "@triliumnext/commons";
+import { MIME_TYPE_TRILIUM_LOG } from "@triliumnext/commons/src/lib/mime_type.js";
 import CodeMirror from "@triliumnext/codemirror";
 import { useEffect, useRef, useState } from "preact/hooks";
 
 import server from "../../../services/server";
 import utils from "../../../services/utils";
-import { useNote, useNoteLabelOptionalBool, useTriliumEvent } from "../../react/hooks";
+import { useTriliumEvent } from "../../react/hooks/events";
+import { useNote, useNoteLabelOptionalBool } from "../../react/hooks/note";
 import { TypeWidgetProps } from "../type_widget";
 import { CodeEditor } from "./Code";
 
-export default function BackendLog({ ntxId, parentComponent }: TypeWidgetProps) {
+export default function BackendLog({ ntxId }: TypeWidgetProps) {
     const [ content, setContent ] = useState<string>();
     const editorRef = useRef<CodeMirror>(null);
     const note = useNote("_backendLog");
@@ -47,7 +48,7 @@ export default function BackendLog({ ntxId, parentComponent }: TypeWidgetProps) 
         <div className="backend-log-editor-container">
             <CodeEditor
                 editorRef={editorRef}
-                ntxId={ntxId} parentComponent={parentComponent}
+                ntxId={ntxId}
                 content={content ?? ""}
                 mime={MIME_TYPE_TRILIUM_LOG}
                 readOnly

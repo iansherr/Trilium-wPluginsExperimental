@@ -1,7 +1,8 @@
 import { EMPTY_BLOB_ID } from "@triliumnext/commons";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import becca from "../becca/becca.js";
+import { load } from "../becca/becca_loader.js";
 import type BNote from "../becca/entities/bnote.js";
 import { NotFoundError } from "../errors.js";
 import blob from "./blob.js";
@@ -12,6 +13,7 @@ import notesService from "./notes.js";
 import { getSql } from "./sql/index.js";
 import { decodeUtf8, encodeUtf8 } from "./utils/binary.js";
 import { hash, hashedBlobId } from "./utils/index.js";
+import { registerVirtualNoteProvider, unregisterVirtualNoteProvider } from "./virtual_notes.js";
 
 const PROTECTED_KEY = encodeUtf8("0123456789abcdef"); // exactly 16 bytes
 
@@ -51,13 +53,19 @@ describe("blob", () => {
             expect(blob.calculateContentHash({ ...base, textRepresentation: "t2" })).not.toBe(blob.calculateContentHash(base));
         });
 
-        it("stringifies buffer content via toString before hashing", () => {
-            const content = encodeUtf8("buffer payload");
+        it("hashes byte content as its UTF-8 text, keeping a byte order mark", () => {
+            const hashOf = (content: string | Uint8Array) =>
+                blob.calculateContentHash({ blobId: "bb", content, textRepresentation: null });
 
-            // The implementation uses content.toString(); a Uint8Array stringifies
-            // to its comma-separated byte values, not the decoded text.
-            expect(blob.calculateContentHash({ blobId: "bb", content, textRepresentation: null }))
-                .toBe(hash(`bb|${content.toString()}`));
+            expect({
+                text: hashOf(encodeUtf8("<p>payload</p>")),
+                bom: hashOf(new Uint8Array([ 0xef, 0xbb, 0xbf, 0x41 ])),
+                invalid: hashOf(new Uint8Array([ 0x41, 0xff, 0xe2, 0x82 ]))
+            }).toEqual({
+                text: hashOf("<p>payload</p>"),
+                bom: hash("bb|﻿A"),
+                invalid: hash("bb|A��")
+            });
         });
     });
 
@@ -125,9 +133,132 @@ describe("blob", () => {
         });
     });
 
+    describe("encryptTextRepresentation", () => {
+        it("passes unprotected text through untouched", () => {
+            protectedSessionService.resetDataKey();
+            expect(blob.encryptTextRepresentation("extracted text", false)).toBe("extracted text");
+        });
+
+        it("encrypts protected text with the data key", () => {
+            protectedSessionService.setDataKey(PROTECTED_KEY);
+            try {
+                const encrypted = blob.encryptTextRepresentation("text read out of a protected image", true);
+
+                // The stored value must not contain the readable text...
+                expect(encrypted).not.toContain("protected image");
+                // ...and must decrypt back to it with the data key.
+                const decrypted = dataEncryption.decrypt(PROTECTED_KEY, encrypted);
+                expect(decrypted).toBeInstanceOf(Uint8Array);
+                expect(decodeUtf8(decrypted as Uint8Array)).toBe("text read out of a protected image");
+            } finally {
+                protectedSessionService.resetDataKey();
+            }
+        });
+
+        it("throws rather than storing protected text when no protected session is available", () => {
+            protectedSessionService.resetDataKey();
+            expect(() => blob.encryptTextRepresentation("secret", true)).toThrow(/protected session is not available/);
+        });
+    });
+
+    describe("decryptTextRepresentation", () => {
+        it("passes unprotected text through and reports absent text as empty", () => {
+            protectedSessionService.resetDataKey();
+
+            expect(blob.decryptTextRepresentation("extracted text", false)).toBe("extracted text");
+            expect(blob.decryptTextRepresentation(null, false)).toBe("");
+            expect(blob.decryptTextRepresentation(undefined, false)).toBe("");
+            expect(blob.decryptTextRepresentation("", true)).toBe("");
+        });
+
+        it("round-trips protected text through the encrypting counterpart", () => {
+            protectedSessionService.setDataKey(PROTECTED_KEY);
+            try {
+                const stored = blob.encryptTextRepresentation("text read out of a protected image", true);
+                expect(blob.decryptTextRepresentation(stored, true)).toBe("text read out of a protected image");
+            } finally {
+                protectedSessionService.resetDataKey();
+            }
+        });
+
+        it("withholds protected text when no protected session is available", () => {
+            protectedSessionService.setDataKey(PROTECTED_KEY);
+            const stored = blob.encryptTextRepresentation("secret", true);
+            protectedSessionService.resetDataKey();
+
+            // The ciphertext must never be handed back in place of the text.
+            expect(blob.decryptTextRepresentation(stored, true)).toBe("");
+        });
+
+        it("answers with nothing for text encrypted under a different key", () => {
+            const otherKey = encodeUtf8("fedcba9876543210"); // exactly 16 bytes
+            const foreign = dataEncryption.encrypt(otherKey, "written with another key");
+
+            protectedSessionService.setDataKey(PROTECTED_KEY);
+            try {
+                // Deciphers to garbage, so the checksum fails and decryptString throws.
+                expect(blob.decryptTextRepresentation(foreign, true)).toBe("");
+            } finally {
+                protectedSessionService.resetDataKey();
+            }
+        });
+
+        it("answers with nothing when the decrypted text is empty", () => {
+            protectedSessionService.setDataKey(PROTECTED_KEY);
+            const decrypt = vi.spyOn(protectedSessionService, "decryptString").mockReturnValue(null);
+            try {
+                expect(blob.decryptTextRepresentation("ciphertext", true)).toBe("");
+                expect(decrypt).toHaveBeenCalledWith("ciphertext");
+            } finally {
+                decrypt.mockRestore();
+                protectedSessionService.resetDataKey();
+            }
+        });
+
+    });
+
     describe("getBlobPojo", () => {
         it("throws NotFoundError when the entity does not exist", () => {
             expect(() => getContext().init(() => blob.getBlobPojo("notes", "doesNotExist123"))).toThrow(NotFoundError);
+        });
+
+        it("throws NotFoundError when the entity's blob row is gone", () => {
+            expect(() => getContext().init(() => {
+                const { note } = notesService.createNewNote({
+                    parentNoteId: "root",
+                    title: "blob spec orphaned note",
+                    content: "<p>blob spec content whose row is removed</p>",
+                    type: "text"
+                });
+                getSql().execute("DELETE FROM blobs WHERE blobId = ?", [ note.blobId ]);
+                return blob.getBlobPojo("notes", note.noteId);
+            })).toThrow(/Blob .* was not found/);
+        });
+
+        it("derives a virtual note's blob from its provider, nulling binary content", () => {
+            const picture = Uint8Array.from([ 0x89, 0x50, 0x4e, 0x47 ]);
+            registerVirtualNoteProvider({
+                namespace: "_vblob",
+                parentNoteId: "_hidden",
+                getSubtree: () => [
+                    { id: "_vblobText", title: "Text", type: "text" },
+                    { id: "_vblobImage", title: "Image", type: "image", mime: "image/png" }
+                ],
+                getContent: (noteId) => (noteId === "_vblobImage" ? picture : "<p>shipped</p>")
+            });
+            getContext().init(() => load());
+
+            try {
+                expect(blob.getBlobPojo("notes", "_vblobText")).toMatchObject({
+                    blobId: hashedBlobId("<p>shipped</p>"), content: "<p>shipped</p>", contentLength: 14, isStubbed: false
+                });
+                expect(blob.getBlobPojo("notes", "_vblobImage")).toMatchObject({
+                    blobId: hashedBlobId(picture), content: null, contentLength: 4
+                });
+            } finally {
+                unregisterVirtualNoteProvider("_vblob");
+                getContext().init(() => load());
+            }
         });
 
         it("returns the decoded string content of a text note's blob", () => {
@@ -252,6 +383,14 @@ describe("blob", () => {
                 });
                 return blob.getDeletedNoteBlobPojo(note.noteId);
             })).toThrow(NotFoundError);
+        });
+
+        it("throws NotFoundError when the deleted note's blob has been erased", () => {
+            expect(() => getContext().init(() => {
+                const note = createDeletedNote({ content: "<p>deleted note whose blob was erased</p>" });
+                getSql().execute("DELETE FROM blobs WHERE blobId = ?", [ note.blobId ]);
+                return blob.getDeletedNoteBlobPojo(note.noteId);
+            })).toThrow(/for deleted note .* was not found/);
         });
 
         it("throws NotFoundError for an unknown note", () => {

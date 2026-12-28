@@ -1,13 +1,9 @@
-import type { FileStream, ZipArchive, ZipEntry, ZipProvider, ZipSource } from "@triliumnext/core/src/services/zip_provider.js";
-import { strToU8, unzip, zipSync } from "fflate";
-
-/** The browser/WASM build has no filesystem, so a `path` source is unsupported here — only raw bytes. */
-function requireBuffer(source: ZipSource): Uint8Array {
-    if (!(source instanceof Uint8Array)) {
-        throw new Error("Path-based zip reading is not supported in the browser; uploads arrive as bytes.");
-    }
-    return source;
-}
+import { MAX_BLOB_CONTENT_LENGTH } from "@triliumnext/core";
+import {
+    type ByteSource, readCentralDirectory, readEntryContent, type ZipRecord
+} from "@triliumnext/core/src/services/utils/zip_records.js";
+import { entryTooLargeError, type FileStream, type ZipArchive, type ZipEntry, type ZipProvider, type ZipSource } from "@triliumnext/core/src/services/zip_provider.js";
+import { strToU8, zipSync } from "fflate";
 
 type ZipOutput = {
     send?: (body: unknown) => unknown;
@@ -62,15 +58,43 @@ class BrowserZipArchive implements ZipArchive {
 }
 
 export default class BrowserZipProvider implements ZipProvider {
+    /** The most bytes `readContent()` inflates from one entry; nothing larger can be stored as a blob. */
+    readonly #maxEntryLength: number;
+
+    constructor(maxEntryLength = MAX_BLOB_CONTENT_LENGTH) {
+        this.#maxEntryLength = maxEntryLength;
+    }
+
     async detectFilenameEncoding(source: ZipSource): Promise<string> {
-        const buffer = requireBuffer(source);
-        // fflate decodes filenames as CP437/Latin-1 (preserving raw bytes).
-        // We recover raw bytes and detect the encoding.
-        const rawSamples = await this.#collectRawFilenameSamples(buffer);
+        const { records } = await readCentralDirectory(toByteSource(source));
+        const rawSamples = collectRawFilenameSamples(records);
         if (rawSamples.length === 0) {
             return "utf-8";
         }
         return detectEncodingFromBytes(rawSamples);
+    }
+
+    /**
+     * Reads one entry at a time: the central directory first, then each entry's bytes by offset when
+     * `readContent()` asks for them. A `Blob` source is therefore never loaded whole.
+     */
+    async readZipFile(
+        source: ZipSource,
+        processEntry: (entry: ZipEntry, readContent: () => Promise<Uint8Array>) => Promise<void>,
+        filenameEncoding?: string
+    ): Promise<void> {
+        const byteSource = toByteSource(source);
+        for (const record of (await readCentralDirectory(byteSource)).records) {
+            const fileName = decodeZipFileName(record, filenameEncoding);
+            await processEntry({ fileName }, async () => {
+                // `readEntryContent()` never inflates past the declared size, so checking it bounds
+                // the allocation.
+                if (record.uncompressedSize > this.#maxEntryLength) {
+                    throw entryTooLargeError(fileName, this.#maxEntryLength);
+                }
+                return await readEntryContent(byteSource, record);
+            });
+        }
     }
 
     createZipArchive(): ZipArchive {
@@ -80,87 +104,75 @@ export default class BrowserZipProvider implements ZipProvider {
     createFileStream(_filePath: string): FileStream {
         throw new Error("File stream creation is not supported in the browser.");
     }
-
-    readZipFile(
-        source: ZipSource,
-        processEntry: (entry: ZipEntry, readContent: () => Promise<Uint8Array>) => Promise<void>,
-        filenameEncoding?: string
-    ): Promise<void> {
-        const buffer = requireBuffer(source);
-        return new Promise<void>((res, rej) => {
-            unzip(buffer, async (err, files) => {
-                if (err) { rej(err); return; }
-
-                try {
-                    for (const [fileName, data] of Object.entries(files)) {
-                        await processEntry(
-                            { fileName: decodeZipFileName(fileName, filenameEncoding) },
-                            () => Promise.resolve(data)
-                        );
-                    }
-                    res();
-                } catch (e) {
-                    rej(e);
-                }
-            });
-        });
-    }
-
-    /**
-     * Does a first pass over the ZIP to collect raw filename bytes
-     * from entries that aren't valid UTF-8.
-     */
-    #collectRawFilenameSamples(buffer: Uint8Array): Promise<Uint8Array[]> {
-        return new Promise<Uint8Array[]>((res, rej) => {
-            unzip(buffer, (err, files) => {
-                if (err) { rej(err); return; }
-
-                const samples: Uint8Array[] = [];
-                const utf8 = new TextDecoder("utf-8", { fatal: true });
-                for (const fileName of Object.keys(files)) {
-                    const bytes = recoverRawBytes(fileName);
-                    try {
-                        utf8.decode(bytes);
-                    } catch {
-                        samples.push(bytes);
-                    }
-                }
-                res(samples);
-            });
-        });
-    }
 }
 
-/** Recover original raw bytes from fflate's CP437/Latin-1 decoded string. */
-function recoverRawBytes(name: string): Uint8Array {
-    const bytes = new Uint8Array(name.length);
-    for (let i = 0; i < name.length; i++) {
-        bytes[i] = name.charCodeAt(i) & 0xff;
+/** The browser/WASM build has no filesystem, so a `path` source is unsupported here. */
+function toByteSource(source: ZipSource): ByteSource {
+    if (source instanceof Uint8Array) {
+        return {
+            size: source.byteLength,
+            read: (offset, length) => Promise.resolve(source.subarray(offset, offset + length))
+        };
     }
-    return bytes;
+    if ("blob" in source) {
+        const { blob } = source;
+        return {
+            size: blob.size,
+            read: async (offset, length) => new Uint8Array(await blob.slice(offset, offset + length).arrayBuffer())
+        };
+    }
+    throw new Error("Path-based zip reading is not supported in the browser; uploads arrive as bytes or a Blob.");
 }
 
 /**
- * fflate decodes ZIP entry filenames as CP437/Latin-1 unless the language
- * encoding flag (general purpose bit 11) is set, but many real-world archives
- * write UTF-8 or other encodings without setting that flag.
- * Recover the original raw bytes and re-decode with the detected encoding.
+ * Collects the raw name bytes of every entry whose encoding is genuinely unknown: the archive did not
+ * flag it as UTF-8 and it does not decode as UTF-8 either.
+ *
+ * A flagged entry is excluded even when its bytes look unusual. Its encoding is already declared, so it
+ * needs no rescuing, and sampling it would let one such name drag every other name in the archive
+ * through the wrong decoder.
  */
-function decodeZipFileName(name: string, encoding?: string): string {
-    const bytes = recoverRawBytes(name);
-    try {
-        return new TextDecoder(encoding || "utf-8", { fatal: true }).decode(bytes);
-    } catch {
-        if (encoding && encoding !== "utf-8") {
-            // Encoding detection was wrong for this entry, try UTF-8
-            try {
-                return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-            } catch {
-                return name;
-            }
+function collectRawFilenameSamples(records: ZipRecord[]): Uint8Array[] {
+    const utf8 = new TextDecoder("utf-8", { fatal: true });
+    const samples: Uint8Array[] = [];
+
+    for (const { rawName, isUtf8Flagged } of records) {
+        if (isUtf8Flagged) {
+            continue;
         }
-        return name;
+        try {
+            utf8.decode(rawName);
+        } catch {
+            samples.push(rawName);
+        }
     }
+
+    return samples;
+}
+
+/**
+ * Decodes an entry's name. A UTF-8-flagged name is decoded as UTF-8. An unflagged name is ambiguous,
+ * since many archivers write UTF-8 or a legacy codepage without setting the flag, so it is decoded with
+ * the detected encoding, then UTF-8, and failing both one character per byte.
+ */
+function decodeZipFileName(record: ZipRecord, encoding?: string): string {
+    if (record.isUtf8Flagged) {
+        return new TextDecoder("utf-8").decode(record.rawName);
+    }
+
+    for (const label of encoding && encoding !== "utf-8" ? [encoding, "utf-8"] : ["utf-8"]) {
+        try {
+            return new TextDecoder(label, { fatal: true }).decode(record.rawName);
+        } catch {
+            // An unknown label or bytes invalid in it: try the next one.
+        }
+    }
+
+    let name = "";
+    for (const byte of record.rawName) {
+        name += String.fromCharCode(byte);
+    }
+    return name;
 }
 
 /** Common CJK encodings to try when filenames aren't valid UTF-8. */

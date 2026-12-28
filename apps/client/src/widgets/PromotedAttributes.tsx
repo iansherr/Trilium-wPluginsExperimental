@@ -1,40 +1,26 @@
 import "./PromotedAttributes.css";
 
-import { DefinitionObject, extractAttributeDefinitionTypeAndName, UpdateAttributeResponse } from "@triliumnext/commons";
+import type { UpdateAttributeResponse } from "@triliumnext/commons";
 import clsx from "clsx";
-import { ComponentChild, TargetedEvent } from "preact";
+import { ComponentChild } from "preact";
 import { Dispatch, StateUpdater, useCallback, useEffect, useState } from "preact/hooks";
 
-import NoteContext from "../components/note_context";
 import FAttribute from "../entities/fattribute";
 import FNote from "../entities/fnote";
-import { Attribute } from "../services/attribute_parser";
 import attributes from "../services/attributes";
 import { t } from "../services/i18n";
 import server from "../services/server";
-import { randomString } from "../services/utils";
 import ws from "../services/ws";
-import LabelValueInput from "./attribute_widgets/label_value_input";
+import LabelValueInput, { useLabelValueSuggestions } from "./attribute_widgets/label_value_input";
 import MultiValueInput from "./attribute_widgets/multi_value_input";
 import RelationValuesInput from "./attribute_widgets/relation_values_input";
-import { useNoteContext, useNoteLabel, useTriliumEvent, useUniqueName } from "./react/hooks";
+import { type Cell, usePromotedAttributeData } from "./promoted_attribute_cells";
+import DateInput from "./react/DateInput";
+import FormAutocomplete from "./react/FormAutocomplete";
+import { useUniqueName } from "./react/hooks/dom";
+import { useNoteContext } from "./react/hooks/note_context";
 import NoteAutocomplete from "./react/NoteAutocomplete";
-
-interface Cell {
-    uniqueId: string;
-    definitionAttr: FAttribute;
-    definition: DefinitionObject;
-    valueAttr: Attribute;
-    valueName: string;
-    /**
-     * Every value the note holds under this name, for a definition that allows several — the whole
-     * set being edited as one field of chips rather than as a field per value. For a relation the
-     * values are the targets' noteIds, shown as the notes they name.
-     *
-     * Absent for a definition holding one value.
-     */
-    values?: string[];
-}
+import TimeInput from "./react/TimeInput";
 
 interface CellProps {
     note: FNote;
@@ -43,13 +29,20 @@ interface CellProps {
     setCells: Dispatch<StateUpdater<Cell[] | undefined>>;
 }
 
-type OnChangeEventData = TargetedEvent<HTMLInputElement | HTMLTextAreaElement, Event> | InputEvent | JQuery.TriggeredEvent<HTMLInputElement, undefined, HTMLInputElement, HTMLInputElement>;
-type OnChangeListener = (e: OnChangeEventData) => void | Promise<void>;
-
-export default function PromotedAttributes() {
+export default function PromotedAttributes({ omit }: {
+    /**
+     * Names of definitions to leave out, for a host that shows what they hold better than a field
+     * would — the geo map's marker pane leaves out the location it is already standing on.
+     *
+     * Left out of the grid only: the note keeps the attribute and every other view of it still
+     * offers the field, this being about where a value is best edited rather than whether it counts.
+     */
+    omit?: readonly string[];
+} = {}) {
     const { note, componentId, noteContext } = useNoteContext();
     const [ cells, setCells ] = usePromotedAttributeData(note, componentId, noteContext);
-    return <PromotedAttributesContent note={note} componentId={componentId} cells={cells} setCells={setCells} />;
+    const shown = omit?.length ? cells?.filter((cell) => !omit.includes(cell.valueName)) : cells;
+    return <PromotedAttributesContent note={note} componentId={componentId} cells={shown} setCells={setCells} />;
 }
 
 export function PromotedAttributesContent({ note, componentId, cells, setCells }: {
@@ -70,102 +63,6 @@ export function PromotedAttributesContent({ note, componentId, cells, setCells }
             </div>}
         </div>
     );
-}
-
-/**
- * Handles the individual cells (fields for promoted attributes, including empty ones). A definition
- * allowing several values is one cell holding the whole set — see {@link buildPromotedCells}.
- *
- * The cells are returned as a state since they can also be altered internally if needed, for example
- * to patch a value the grid itself has just written.
- */
-export function usePromotedAttributeData(note: FNote | null | undefined, componentId: string, noteContext: NoteContext | undefined): [ Cell[] | undefined, Dispatch<StateUpdater<Cell[] | undefined>> ] {
-    const [ viewType ] = useNoteLabel(note, "viewType");
-    const [ cells, setCells ] = useState<Cell[]>();
-
-    function refresh() {
-        if (!note || viewType === "table" || noteContext?.viewScope?.viewMode !== "default") {
-            setCells([]);
-            return;
-        }
-        setCells(buildPromotedCells(note));
-    }
-
-    useEffect(refresh, [ note, viewType, noteContext ]);
-    useTriliumEvent("entitiesReloaded", ({ loadResults }) => {
-        if (loadResults.getAttributeRows(componentId).find((attr) => attributes.isAffecting(attr, note))) {
-            refresh();
-        }
-    });
-
-    return [ cells, setCells ];
-}
-
-/**
- * The fields a note's promoted definitions ask for, in the order they are shown.
- *
- * One definition is one field, however many values it allows: a definition allowing several is a
- * field of chips holding the whole set — a label's values as the text they are, a relation's as the
- * notes they point at.
- *
- * A definition the note holds nothing under still gets its field, empty, so that a value can be
- * entered where there is none. For a set that is the field with no chips in it rather than a blank
- * value among them: an empty chip would stand for nothing, and pressing its remove button would
- * remove nothing.
- *
- * Exported for its own tests.
- */
-export function buildPromotedCells(note: FNote): Cell[] {
-    const promotedDefAttrs = note.getPromotedDefinitionAttributes();
-    const ownedAttributes = note.getOwnedAttributes();
-    // attrs are not resorted if position changes after the initial load
-    // promoted attrs are sorted primarily by order of definitions, but with multi-valued promoted attrs
-    // the order of attributes is important as well
-    ownedAttributes.sort((a, b) => a.position - b.position);
-
-    const cells: Cell[] = [];
-    for (const definitionAttr of promotedDefAttrs) {
-        const [ valueType, valueName ] = extractAttributeDefinitionTypeAndName(definitionAttr.name);
-        const definition = definitionAttr.getDefinition();
-        const held = ownedAttributes.filter((el) => el.name === valueName && el.type === valueType) as Attribute[];
-        const blank: Attribute = {
-            attributeId: "",
-            type: valueType,
-            name: valueName,
-            value: ""
-        };
-
-        if (definition.multiplicity === "multi") {
-            cells.push({
-                definitionAttr,
-                definition,
-                valueName,
-                // The set is written back by name rather than through any one attribute, so the field
-                // carries the definition's own blank: what it needs from an attribute is the type and
-                // the name, which every value under it shares.
-                valueAttr: blank,
-                values: held.map((attr) => attr.value).filter((value): value is string => !!value),
-                uniqueId: randomString()
-            });
-            continue;
-        }
-
-        let valueAttrs = held.length ? held : [ blank ];
-        if (definition.multiplicity === "single") {
-            valueAttrs = valueAttrs.slice(0, 1);
-        }
-
-        for (const valueAttr of valueAttrs) {
-            // if not owned, we'll force creation of a new attribute instead of updating the inherited one
-            if (valueAttr.noteId !== note.noteId) {
-                valueAttr.attributeId = "";
-            }
-
-            cells.push({ definitionAttr, definition, valueAttr, valueName, uniqueId: randomString() });
-        }
-    }
-
-    return cells;
 }
 
 function PromotedAttributeCell(props: CellProps) {
@@ -216,39 +113,67 @@ function LabelInput(props: CellProps & { inputId: string }) {
         [ cell, componentId, note, setCells ]);
 
     const createOption = useCreateSelectOption(definitionAttr, componentId, setCells);
-
-    useTextLabelAutocomplete(inputId, valueAttr, definition, (e) => {
-        if (e.currentTarget instanceof HTMLInputElement) {
-            setDraft(e.currentTarget.value);
-        }
-    });
+    const suggestValues = useLabelValueSuggestions(valueName);
 
     // React to model changes.
     useEffect(() => {
         setDraft(valueAttr.value);
     }, [ valueAttr.value ]);
 
-    const input = (
-        <LabelValueInput
+    const fieldProps = {
+        tabIndex: 200 + definitionAttr.position,
+        "data-attribute-id": valueAttr.attributeId,
+        "data-attribute-type": valueAttr.type,
+        "data-attribute-name": valueAttr.name
+    };
+    const inputProps = {
+        ...fieldProps,
+        className: "form-control promoted-attribute-input",
+        id: inputId,
+        placeholder: t("promoted_attributes.unset-field-placeholder")
+    };
+
+    /** Shows `value` at once, and the stored value again if the save fails. */
+    async function saveDraft(value: string) {
+        setDraft(value);
+        try {
+            await commit(value);
+        } catch {
+            setDraft(valueAttr.value);
+        }
+    }
+
+    if (labelType === "date" || labelType === "datetime" || labelType === "time") {
+        const pickerProps = {
+            id: inputId, value: valueDraft, inputProps: fieldProps,
+            onChange: (value: string | null) => void saveDraft(value ?? "")
+        };
+        return labelType === "time"
+            ? <TimeInput {...pickerProps} />
+            : <DateInput {...pickerProps} hasTime={labelType === "datetime"} />;
+    }
+
+    // A text value commits on blur like the other types, so a picked suggestion only fills in the
+    // draft.
+    const input = labelType === "text"
+        ? <FormAutocomplete
+            {...inputProps}
+            currentValue={valueDraft ?? ""}
+            source={suggestValues}
+            openOnFocus
+            onChange={setDraft}
+            onBlur={commit}
+        />
+        : <LabelValueInput
             labelType={labelType}
-            // The draft is what the field shows: the autocomplete writes into it as the user picks.
-            value={(labelType === "boolean" ? valueAttr.value : valueDraft) ?? ""}
+            value={valueAttr.value ?? ""}
             onCommit={commit}
             commitOn="blur"
             numberPrecision={definition.numberPrecision}
             selectOptions={definition.selectOptions}
             onCreateOption={labelType === "select" ? createOption : undefined}
-            inputProps={{
-                className: "form-control promoted-attribute-input",
-                tabIndex: 200 + definitionAttr.position,
-                id: inputId,
-                placeholder: t("promoted_attributes.unset-field-placeholder"),
-                "data-attribute-id": valueAttr.attributeId,
-                "data-attribute-type": valueAttr.type,
-                "data-attribute-name": valueAttr.name
-            }}
-        />
-    );
+            inputProps={inputProps}
+        />;
 
     if (labelType === "boolean") {
         return <>
@@ -258,7 +183,6 @@ function LabelInput(props: CellProps & { inputId: string }) {
             <label for={inputId}>{definition.promotedAlias ?? valueName}</label>
         </>;
     }
-
     return <div className="input-group">{input}</div>;
 }
 
@@ -274,6 +198,7 @@ function MultiLabelInput({ inputId, note, cell, componentId, setCells }: CellPro
     const { valueName, definition, definitionAttr, values, uniqueId } = cell;
     const labelType = definition.labelType ?? "text";
     const createOption = useCreateSelectOption(definitionAttr, componentId, setCells);
+    const suggestValues = useLabelValueSuggestions(valueName);
 
     const commit = useCallback(async (edited: string[]) => {
         await attributes.setLabelValues(note, valueName, edited, componentId);
@@ -288,6 +213,8 @@ function MultiLabelInput({ inputId, note, cell, componentId, setCells }: CellPro
             <MultiValueInput
                 labelType={labelType}
                 values={values ?? []}
+                // Matches the single-value field, which offers suggestions for `text` alone.
+                source={labelType === "text" ? suggestValues : undefined}
                 options={definition.selectOptions}
                 onCreateOption={labelType === "select" ? createOption : undefined}
                 inputId={inputId}
@@ -321,6 +248,7 @@ function RelationInput({ inputId, ...props }: CellProps & { inputId: string }) {
     return (
         <NoteAutocomplete
             id={inputId}
+            tabIndex={200 + props.cell.definitionAttr.position}
             noteId={props.cell.valueAttr.value}
             opts={{ allowCreatingNotes: true }}
             noteIdChanged={async (value) => {
@@ -356,59 +284,6 @@ function MultiRelationInput({ inputId, note, cell, componentId, setCells }: Cell
             />
         </div>
     );
-}
-
-function useTextLabelAutocomplete(inputId: string, valueAttr: Attribute, definition: DefinitionObject, onChangeListener: OnChangeListener) {
-    const [ attributeValues, setAttributeValues ] = useState<{ value: string }[] | null>(null);
-
-    // Obtain data.
-    useEffect(() => {
-        // A nameless attribute has no values to suggest, and would request `attribute-values/`, which
-        // matches no route.
-        if (definition.labelType !== "text" || !valueAttr.name) {
-            return;
-        }
-
-        server.get<string[]>(`attribute-values/${encodeURIComponent(valueAttr.name)}`).then((_attributesValues) => {
-            setAttributeValues(_attributesValues.map((attribute) => ({ value: attribute })));
-        });
-    }, [ definition.labelType, valueAttr.name ]);
-
-    // Initialize autocomplete.
-    useEffect(() => {
-        if (attributeValues?.length === 0) return;
-        const el = document.getElementById(inputId) as HTMLInputElement | null;
-        if (!el) return;
-
-        const $input = $(el);
-        $input.autocomplete(
-            {
-                appendTo: document.querySelector("body"),
-                hint: false,
-                autoselect: false,
-                openOnFocus: true,
-                minLength: 0,
-                tabAutocomplete: false
-            },
-            [
-                {
-                    displayKey: "value",
-                    source (term, cb) {
-                        term = term.toLowerCase();
-
-                        const filtered = (attributeValues ?? []).filter((attr) => attr.value.toLowerCase().includes(term));
-
-                        cb(filtered);
-                    }
-                }
-            ]
-        );
-
-        $input.off("autocomplete:selected");
-        $input.on("autocomplete:selected", onChangeListener);
-
-        return () => $input.autocomplete("destroy");
-    }, [ inputId, attributeValues, onChangeListener ]);
 }
 
 async function updateAttribute(note: FNote, cell: Cell, componentId: string, value: string | undefined, setCells: Dispatch<StateUpdater<Cell[] | undefined>>) {

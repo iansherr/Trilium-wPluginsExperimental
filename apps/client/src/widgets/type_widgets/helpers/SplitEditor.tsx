@@ -2,17 +2,23 @@ import "./SplitEditor.css";
 
 import Split from "@triliumnext/split.js";
 import { ComponentChildren } from "preact";
-import { useEffect, useRef } from "preact/hooks";
+import { useEffect, useMemo, useRef } from "preact/hooks";
 
+import type NoteContext from "../../../components/note_context";
+import type FNote from "../../../entities/fnote";
 import { t } from "../../../services/i18n";
 import { DEFAULT_GUTTER_SIZE } from "../../../services/resizer";
 import utils, { isMobile } from "../../../services/utils";
-import ActionButton, { ActionButtonProps } from "../../react/ActionButton";
+import { NoteAction } from "../../layout/NoteActionsCustom";
+import NoteContentSwitcher, { type NoteContentTemplate } from "../../layout/NoteContentSwitcher";
 import { ExtendedAdmonition } from "../../react/Admonition";
 import { Badge } from "../../react/Badge";
-import { useEffectiveReadOnly, useNoteBlob, useNoteLabel, useTriliumOption } from "../../react/hooks";
+import { ButtonGroup } from "../../react/Button";
+import { useNoteBlob, useNoteLabel } from "../../react/hooks/note";
+import { useEffectiveReadOnly, usePublishedNoteActions } from "../../react/hooks/note_context";
+import { useTriliumOption } from "../../react/hooks/options";
 import { EditableCode, EditableCodeProps, ReadOnlyCode } from "../code/Code";
-import { resolveDisplayMode } from "./split_editor_mode";
+import { DISPLAY_MODE_OPTIONS, type DisplayMode, resolveDisplayMode } from "./split_editor_mode";
 
 export interface SplitEditorProps extends EditableCodeProps {
     className?: string;
@@ -28,7 +34,12 @@ export interface SplitEditorProps extends EditableCodeProps {
     forceReadOnly?: boolean;
     /** Replaces the default CodeMirror editor pane, e.g. for note types whose content shouldn't be shown in a code editor (large `file` notes). Implies read-only; combine with {@link forceReadOnly} so the preview is still fed from the blob. */
     editorContent?: ComponentChildren;
-    extraContent?: ComponentChildren;
+    /** Content offered under an empty note, each as a button that writes it to the note. */
+    samples?: NoteContentTemplate[];
+    /** The text before the {@link samples}. */
+    samplesLabel?: string;
+    /** Keeps the display mode and orientation buttons out of the note toolbar, for an editor whose panes are not a source and its preview. */
+    withoutNoteActions?: boolean;
 }
 
 /**
@@ -46,18 +57,20 @@ export interface SplitEditorProps extends EditableCodeProps {
  * - Can display errors to the user via {@link setError}.
  * - Horizontal or vertical orientation for the editor/preview split, adjustable via the switch split orientation button floating button.
  */
-export default function SplitEditor({ note, noteContext, error, previewStale, splitOptions, previewContent, previewButtons, className, editorBefore, forceOrientation, forceReadOnly, editorContent, extraContent, ...editorProps }: SplitEditorProps) {
-    const containerRef = useRef<HTMLDivElement>(null);
+export default function SplitEditor({ note, noteContext, error, previewStale, splitOptions, previewContent, previewButtons, className, editorBefore, forceOrientation, forceReadOnly, editorContent, samples, samplesLabel, withoutNoteActions, ...editorProps }: SplitEditorProps) {
     const splitEditorOrientation = useSplitOrientation(forceOrientation);
     const [ displayMode ] = useNoteLabel(note, "displayMode");
     const readOnly = useEffectiveReadOnly(note, noteContext) || Boolean(forceReadOnly);
     const mode = resolveDisplayMode(displayMode, readOnly);
+    const { editorMounted, previewMounted } = useMountedPanes(mode);
 
-    // Lazy-mount each pane on first need, then keep it mounted so subsequent switches stay instant.
-    const editorMounted = useRef(mode !== "preview");
-    const previewMounted = useRef(mode !== "source");
-    if (mode !== "preview") editorMounted.current = true;
-    if (mode !== "source") previewMounted.current = true;
+    // A widget kept mounted for another note type, or still showing the previous note, publishes nothing.
+    const isShown = !withoutNoteActions && !!editorProps.isVisible && noteContext?.noteId === note.noteId;
+    const hasOrientation = !forceOrientation;
+    const noteActions = useMemo(() => isShown && (
+        <SplitEditorActions note={note} noteContext={noteContext} forceReadOnly={Boolean(forceReadOnly)} hasOrientation={hasOrientation} />
+    ), [ isShown, note, noteContext, forceReadOnly, hasOrientation ]);
+    usePublishedNoteActions(noteContext, "splitEditor", noteActions);
 
     // The editor only feeds content to the preview when it's an `EditableCode`. `ReadOnlyCode`
     // doesn't expose `onContentChanged`, and in preview-only mode the editor isn't mounted at all —
@@ -68,12 +81,12 @@ export default function SplitEditor({ note, noteContext, error, previewStale, sp
     useEffect(() => { onContentChangedRef.current = editorProps.onContentChanged; });
     useEffect(() => {
         if (!editorPropagatesContent && fallbackBlob) {
-            onContentChangedRef.current?.(fallbackBlob.content ?? "");
+            onContentChangedRef.current?.(fallbackBlob.content ?? "", fallbackBlob.blobId);
         }
     }, [ fallbackBlob, editorPropagatesContent ]);
 
-    const editor = editorMounted.current && (
-        <div className="note-detail-split-editor-col">
+    const editor = (
+        <>
             {editorBefore}
             <div className="note-detail-split-editor">
                 {editorContent ?? (readOnly
@@ -81,17 +94,99 @@ export default function SplitEditor({ note, noteContext, error, previewStale, sp
                     : <EditableCode
                         note={note}
                         noteContext={noteContext}
-                        lineWrapping={false}
                         updateInterval={750} debounceUpdate
-                        noBackgroundChange
                         {...editorProps}
                     />)}
             </div>
-            {extraContent}
-        </div>
+            {!!samples?.length && <NoteContentSwitcher text={samplesLabel ?? t("split_editor.samples")} note={note} templates={samples} />}
+        </>
     );
 
-    const preview = previewMounted.current && <PreviewContainer
+    return (
+        <SplitLayout
+            className={`note-detail-printable ${className ?? ""}`}
+            mode={mode}
+            orientation={splitEditorOrientation}
+            splitOptions={splitOptions}
+            editor={editor}
+            isEditorMounted={editorMounted.current}
+            isPreviewMounted={previewMounted.current}
+            error={error}
+            previewStale={previewStale}
+            previewContent={previewContent}
+            previewButtons={previewButtons}
+        />
+    );
+}
+
+/**
+ * The buttons that a split editor adds to the note toolbar: the split orientation, where the
+ * editor does not fix it, and the display mode. Rendered by the toolbar, not by the editor.
+ */
+export function SplitEditorActions({ note, noteContext, forceReadOnly, hasOrientation }: {
+    note: FNote;
+    noteContext: NoteContext | undefined;
+    forceReadOnly: boolean;
+    hasOrientation: boolean;
+}) {
+    const [ displayMode, setDisplayMode ] = useNoteLabel(note, "displayMode");
+    const readOnly = useEffectiveReadOnly(note, noteContext) || forceReadOnly;
+    const mode = resolveDisplayMode(displayMode, readOnly);
+    const [ orientation, setOrientation ] = useTriliumOption("splitEditorOrientation");
+    const upcomingOrientation = orientation === "horizontal" ? "vertical" : "horizontal";
+    const modeButtons = DISPLAY_MODE_OPTIONS.map(({ value, icon, titleKey }) => (
+        <NoteAction key={value} icon={icon} text={t(titleKey)} active={mode === value} onClick={() => setDisplayMode(value)} />
+    ));
+
+    // On mobile the toolbar is a menu and the panes are always stacked.
+    if (isMobile()) {
+        return <div className="note-actions-custom-display-mode">{modeButtons}</div>;
+    }
+
+    return (
+        <>
+            {hasOrientation && <NoteAction
+                text={upcomingOrientation === "vertical" ? t("switch_layout_button.title_vertical") : t("switch_layout_button.title_horizontal")}
+                icon={upcomingOrientation === "vertical" ? "bx bxs-dock-bottom" : "bx bxs-dock-left"}
+                onClick={() => setOrientation(upcomingOrientation)}
+                disabled={mode !== "split"}
+            />}
+            <div className="note-actions-custom-spacer" />
+            <ButtonGroup size="sm">{modeButtons}</ButtonGroup>
+            <div className="note-actions-custom-spacer" />
+        </>
+    );
+}
+
+export interface SplitLayoutProps {
+    className?: string;
+    mode: DisplayMode;
+    orientation: "horizontal" | "vertical";
+    splitOptions?: Split.Options;
+    /** The content of the editor pane. */
+    editor: ComponentChildren;
+    /** Whether each pane is mounted, see {@link useMountedPanes}. */
+    isEditorMounted: boolean;
+    isPreviewMounted: boolean;
+    error?: string | null;
+    /** When the preview still shows a previous successful render despite the current {@link error}. */
+    previewStale?: boolean;
+    previewContent: ComponentChildren;
+    previewButtons?: ComponentChildren;
+}
+
+/**
+ * The editor and preview panes of a split editor, laid out for `mode`, and the render error over
+ * the preview. The panes stay mounted across modes, which only toggle a CSS class.
+ */
+export function SplitLayout({ className, mode, orientation, splitOptions, editor, isEditorMounted, isPreviewMounted, error, previewStale, previewContent, previewButtons }: SplitLayoutProps) {
+    const containerRef = useRef<HTMLDivElement>(null);
+
+    const editorCol = isEditorMounted && (
+        <div className="note-detail-split-editor-col">{editor}</div>
+    );
+
+    const previewCol = isPreviewMounted && <PreviewContainer
         error={error}
         previewStale={previewStale}
         previewContent={previewContent}
@@ -105,25 +200,37 @@ export default function SplitEditor({ note, noteContext, error, previewStale, sp
         const splitInstance = Split(elements, {
             rtl: glob.isRtl,
             sizes: [ 50, 50 ],
-            direction: splitEditorOrientation,
+            direction: orientation,
             gutterSize: DEFAULT_GUTTER_SIZE,
             ...splitOptions
         });
 
         return () => splitInstance.destroy();
-    }, [ splitEditorOrientation, mode ]);
+    }, [ orientation, mode ]);
 
     const layoutClass = mode === "source" ? "split-source-only"
         : mode === "preview" ? "split-read-only"
-            : `split-${splitEditorOrientation}`;
+            : `split-${orientation}`;
 
     return (
-        <div ref={containerRef} className={`note-detail-split note-detail-printable ${layoutClass} ${className ?? ""}`}>
-            {splitEditorOrientation === "horizontal"
-                ? <>{editor}{preview}</>
-                : <>{preview}{editor}</>}
+        <div ref={containerRef} className={`note-detail-split ${layoutClass} ${className ?? ""}`}>
+            {orientation === "horizontal"
+                ? <>{editorCol}{previewCol}</>
+                : <>{previewCol}{editorCol}</>}
         </div>
     );
+}
+
+/**
+ * Which panes of a split editor are mounted: each from the first `mode` that shows it, so that
+ * switching back stays instant.
+ */
+export function useMountedPanes(mode: DisplayMode) {
+    const editorMounted = useRef(mode !== "preview");
+    const previewMounted = useRef(mode !== "source");
+    if (mode !== "preview") editorMounted.current = true;
+    if (mode !== "source") previewMounted.current = true;
+    return { editorMounted, previewMounted };
 }
 
 function PreviewContainer({ error, previewStale, previewContent, previewButtons }: {
@@ -157,9 +264,9 @@ function PreviewContainer({ error, previewStale, previewContent, previewButtons 
                     text={t("split_editor.last_valid_render")}
                 />
             )}
-            <div className="btn-group btn-group-sm map-type-switcher content-floating-buttons preview-buttons bottom-right" role="group">
-                {previewButtons}
-            </div>
+            {/* Placed by whoever supplies them: they stand on a group that brings its own surface
+                and pins itself to a corner of the pane (see the SVG section of SplitEditor.css). */}
+            {previewButtons}
         </div>
     );
 }
@@ -180,15 +287,6 @@ function splitPreviewError(error: string): { summary: string; details?: string }
         summary: trimmed.slice(0, newlineIndex).trim(),
         details: trimmed.slice(newlineIndex + 1).trim() || undefined
     };
-}
-
-export function PreviewButton(props: Omit<ActionButtonProps, "titlePosition">) {
-    return <ActionButton
-        {...props}
-        className="tn-tool-button"
-        noIconActionClass
-        titlePosition="top"
-    />;
 }
 
 function useSplitOrientation(forceOrientation?: "horizontal" | "vertical") {

@@ -1,9 +1,10 @@
 import { SHELL_OPEN_EXTERNAL_PROTOCOLS } from "@triliumnext/commons";
-import { getLog, utils as coreUtils } from "@triliumnext/core";
+import { getBackup, getLog, utils as coreUtils } from "@triliumnext/core";
 import dataDirs from "@triliumnext/server/src/services/data_dir.js";
-import { execFile } from "child_process";
+import { execFile, spawn } from "child_process";
 import electron from "electron";
 import fs from "fs";
+import { t } from "i18next";
 import path from "path";
 import url from "url";
 
@@ -40,7 +41,8 @@ function isUnderOrEquals(resolved: string, root: string): boolean {
 
 /**
  * Validates a path for the "open-custom" IPC channel (renderer asks the main
- * process to invoke Windows' "Open With…" dialog or the Linux mimeopen flow).
+ * process to invoke Windows' "Open With…" dialog, the desktop portal's chooser on Linux, or an
+ * application picker on macOS).
  * The legit caller always passes a path freshly written by saveToTmpDir, so
  * the path must live under that dir and the file must exist on disk.
  */
@@ -63,25 +65,35 @@ export function validateOpenCustomPath(filePath: unknown, tmpDir: string): strin
 
 //#endregion
 
-//#region open-path — sandbox to Trilium's data dir ∪ tmp dir + existence check
+//#region open-path — sandbox to Trilium's data dir ∪ tmp dir ∪ backup dir + existence check
 
 /**
  * Validates a path for the "open-path" IPC channel (Open Note Externally,
- * Open Attachment Externally, and the "open data directory" link in the
- * About dialog). The legit callers only ever pass server-generated paths
- * either inside the tmp dir or equal to the data dir itself.
+ * Open Attachment Externally, and the "open data directory" / "open backup
+ * directory" links in the About dialog and the backup settings), and for the
+ * "show-item-in-folder" channel, which reveals a file rather than opening it.
+ * The legit callers only ever pass server-generated paths either inside the tmp
+ * dir or equal to one of the directories themselves.
+ *
+ * Beyond the data and tmp directories, each caller names the roots its own case
+ * needs: the backup directory, which the user may have moved elsewhere, and the
+ * database file, which `TRILIUM_DOCUMENT_PATH` may likewise put outside the
+ * data directory. Those come from the app's own configuration rather than from
+ * the renderer, so the sandbox still bounds the caller. A root may be a file, in
+ * which case only that exact path passes.
  *
  * UNC paths are blocked implicitly — they cannot normalise to a descendant
- * of the data/tmp dirs, so the sandbox check rejects them. This closes the
+ * of those roots, so the sandbox check rejects them. This closes the
  * NTLM-hash-leak vector that affects file:// and smb:// URLs.
  */
-export function validateOpenPath(input: unknown, dataDir: string, tmpDir: string): string {
+export function validateOpenPath(input: unknown, dataDir: string, tmpDir: string, ...extraRoots: (string | null | undefined)[]): string {
     if (typeof input !== "string" || input.length === 0 || input.includes("\0")) {
         throw new Error("open-path: invalid filePath");
     }
 
+    const roots = [dataDir, tmpDir, ...extraRoots];
     const resolved = path.resolve(input);
-    if (!isUnderOrEquals(resolved, dataDir) && !isUnderOrEquals(resolved, tmpDir)) {
+    if (!roots.some((root) => root && isUnderOrEquals(resolved, root))) {
         throw new Error(`open-path: refusing path outside data dir: ${resolved}`);
     }
 
@@ -165,6 +177,115 @@ export function validateOpenFileUrl(input: unknown): string {
 
 //#endregion
 
+//#region executables — refused by open-path, confirmed by open-file-url
+
+/**
+ * Extensions the OS runs, or hands to an interpreter, when the file is opened with its default
+ * verb. Windows ones count on every platform because Wine registers handlers for them.
+ */
+const EXECUTABLE_EXTENSIONS = new Set([
+    // Windows
+    ".exe", ".com", ".bat", ".cmd", ".ps1", ".psm1", ".psd1", ".ps1xml", ".vbs", ".vbe", ".js",
+    ".jse", ".wsf", ".wsh", ".wsc", ".sct", ".hta", ".msc", ".msi", ".msp", ".mst", ".msix",
+    ".msixbundle", ".appx", ".appxbundle", ".appinstaller", ".scr", ".pif", ".cpl", ".lnk", ".url",
+    ".website", ".reg", ".inf", ".scf", ".chm", ".jar", ".application", ".appref-ms", ".gadget",
+    ".diagcab", ".settingcontent-ms", ".library-ms", ".search-ms", ".xll", ".xbap",
+    // macOS
+    ".app", ".command", ".tool", ".terminal", ".pkg", ".mpkg", ".workflow", ".action", ".scpt",
+    ".scptd", ".applescript", ".fileloc", ".inetloc", ".webloc",
+    // Linux
+    ".desktop", ".flatpakref"
+]);
+
+/**
+ * True when opening `filePath` with its default verb would run it: its extension is one of
+ * `EXECUTABLE_EXTENSIONS` or, on Windows, one listed in `PATHEXT`.
+ */
+export function hasExecutableExtension(filePath: string): boolean {
+    const extension = path.extname(filePath).toLowerCase();
+    if (!extension) {
+        return false;
+    }
+
+    if (EXECUTABLE_EXTENSIONS.has(extension)) {
+        return true;
+    }
+
+    const pathExt = process.platform === "win32" ? process.env.PATHEXT : undefined;
+    return !!pathExt && pathExt.toLowerCase().split(";").includes(extension);
+}
+
+/**
+ * True when opening `filePath` would run it: {@link hasExecutableExtension}, or, outside Windows,
+ * a regular file with an execute bit set, which macOS's `open` runs in Terminal.
+ *
+ * `open-path` checks the extension only, because a data directory on a FAT or NTFS mount marks
+ * every file executable and would refuse every attachment.
+ */
+export function isExecutablePath(filePath: string): boolean {
+    if (hasExecutableExtension(filePath)) {
+        return true;
+    }
+
+    if (process.platform === "win32") {
+        return false;
+    }
+
+    try {
+        const stat = fs.statSync(filePath);
+        return stat.isFile() && (stat.mode & 0o111) !== 0;
+    } catch {
+        return false;
+    }
+}
+
+/** Set while a confirmation is shown, so a script cannot stack dialogs to wear the user down. */
+let confirmingExecutable = false;
+
+/**
+ * Opens `filePath` only after the user confirms it in a native dialog, which the renderer can
+ * neither answer nor suppress. The dialog defaults to Cancel, and a canceled open reports no error.
+ */
+async function confirmAndOpenExecutable(filePath: string, window: electron.BrowserWindow | null): Promise<string> {
+    if (confirmingExecutable) {
+        return "open-file-url: a confirmation is already open";
+    }
+
+    confirmingExecutable = true;
+    try {
+        const options: electron.MessageBoxOptions = {
+            type: "warning",
+            buttons: [ t("open-executable-dialog.cancel"), t("open-executable-dialog.open") ],
+            defaultId: 0,
+            cancelId: 0,
+            noLink: true,
+            title: t("open-executable-dialog.title"),
+            message: t("open-executable-dialog.message", { name: path.basename(filePath) }),
+            detail: t("open-executable-dialog.detail", { path: filePath })
+        };
+        const { response } = window
+            ? await electron.dialog.showMessageBox(window, options)
+            : await electron.dialog.showMessageBox(options);
+
+        return response === 1 ? await openFileUrlPath(filePath) : "";
+    } finally {
+        confirmingExecutable = false;
+    }
+}
+
+/** Opens a path from a `file:` link, resolving to an empty string or to the reason it failed. */
+function openFileUrlPath(filePath: string): Promise<string> {
+    if (shouldOpenViaProtocolHandler(filePath)) {
+        return electron.shell.openExternal(url.pathToFileURL(filePath).href)
+            .then(() => "")
+            .catch((e) => coreUtils.safeExtractMessageAndStackFromError(e)[0]);
+    }
+
+    return electron.shell.openPath(filePath);
+}
+
+//#endregion
+
 //#region download-url — same-origin lock
 
 /**
@@ -242,7 +363,11 @@ export function setupShellHandlers() {
 
     electron.ipcMain.handle("open-path", (_event, filePath: string) => {
         try {
-            const resolved = validateOpenPath(filePath, dataDirs.TRILIUM_DATA_DIR, dataDirs.TMP_DIR);
+            const resolved = validateOpenPath(filePath, dataDirs.TRILIUM_DATA_DIR, dataDirs.TMP_DIR,
+                ...getConfiguredOpenRoots());
+            if (hasExecutableExtension(resolved)) {
+                throw new Error(`open-path: refusing to open an executable file: ${resolved}`);
+            }
             return electron.shell.openPath(resolved);
         } catch (e) {
             getLog().error(`open-path failed: ${coreUtils.safeExtractMessageAndStackFromError(e)}`);
@@ -250,10 +375,27 @@ export function setupShellHandlers() {
         }
     });
 
-    electron.ipcMain.handle("open-file-url", (_event, fileUrl: string) => {
+    // Nothing is returned: `showItemInFolder` reports nothing back, and a refused path is a
+    // main-process log line rather than an answer the renderer could act on.
+    electron.ipcMain.on("show-item-in-folder", (_event, filePath: string) => {
+        try {
+            const resolved = validateOpenPath(filePath, dataDirs.TRILIUM_DATA_DIR, dataDirs.TMP_DIR,
+                ...getConfiguredOpenRoots(), dataDirs.DOCUMENT_PATH);
+            electron.shell.showItemInFolder(resolved);
+        } catch (e) {
+            getLog().error(`show-item-in-folder failed: ${coreUtils.safeExtractMessageAndStackFromError(e)}`);
+        }
+    });
+
+    electron.ipcMain.handle("open-file-url", (event, fileUrl: string) => {
         try {
             const filePath = validateOpenFileUrl(fileUrl);
-            return electron.shell.openPath(filePath);
+
+            if (isExecutablePath(filePath)) {
+                return confirmAndOpenExecutable(filePath, electron.BrowserWindow.fromWebContents(event.sender));
+            }
+
+            return openFileUrlPath(filePath);
         } catch (e) {
             getLog().error(`open-file-url failed: ${coreUtils.safeExtractMessageAndStackFromError(e)}`);
             return coreUtils.safeExtractMessageAndStackFromError(e);
@@ -269,62 +411,170 @@ export function setupShellHandlers() {
         }
     });
 
-    electron.ipcMain.on("open-custom", (_event, filePath: string) => {
+    electron.ipcMain.handle("open-custom", async (event, filePath: string) => {
         // Defense in depth: validate the path is one the server itself wrote into
         // Trilium's tmp dir via /api/.../save-to-tmp-dir, and that it exists.
         // Without this, a compromised renderer (e.g. via XSS) could ask us to
-        // launch arbitrary local files. The try/catch is essential — the
-        // validator throws on hostile input, and an unhandled throw inside an
-        // ipcMain.on handler would crash the main process.
+        // launch arbitrary local files.
         try {
             const resolved = validateOpenCustomPath(filePath, dataDirs.TMP_DIR);
 
-            const platform = process.platform;
-
-            if (platform === "linux") {
-                const terminals = ["x-terminal-emulator", "gnome-terminal", "konsole", "xterm", "xfce4-terminal", "mate-terminal", "rxvt", "terminator", "terminology"];
-
-                // The terminal's `-e` argument is reparsed by the terminal's own shell,
-                // so the path must be POSIX single-quoted before interpolation.
-                const sqQuote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
-                const innerCommand = `mimeopen -d ${sqQuote(resolved)}`;
-
-                const tryTerminal = (index: number) => {
-                    if (index >= terminals.length) {
-                        getLog().error("open-custom: no terminal emulator found");
-                        electron.shell.openPath(resolved);
-                        return;
-                    }
-                    const terminal = terminals[index];
-                    execFile(terminal, ["-e", innerCommand], (err) => {
-                        if (err) {
-                            getLog().info(`open-custom: ${terminal} failed: ${err.message}`);
-                            tryTerminal(index + 1);
-                        }
-                    });
-                };
-                tryTerminal(0);
-            } else if (platform === "win32") {
-                const winPath = resolved.replace(/\//g, "\\");
-                // OpenAs_RunDLL doesn't strip surrounding quotes from its arg, so we
-                // must NOT let Node quote the path on our behalf. windowsVerbatimArguments
-                // is safe here: CreateProcess passes the command line to rundll32 without
-                // any shell interpretation (so `&` is inert), and the path is validated
-                // above to live inside dataDirs.TMP_DIR with a sanitize-filename'd basename
-                // (so it cannot contain quotes or other rundll32-confusing characters).
-                execFile("rundll32.exe", ["shell32.dll,OpenAs_RunDLL", winPath], { windowsVerbatimArguments: true }, (err) => {
-                    if (err) {
-                        getLog().error(`open-custom: rundll32 failed: ${err.message}`);
-                        electron.shell.openPath(resolved);
-                    }
-                });
-            } else {
-                electron.shell.openPath(resolved);
+            switch (process.platform) {
+                case "linux":
+                    return await openWithPortalChooser(resolved);
+                case "win32":
+                    return await openWithWindowsDialog(resolved);
+                case "darwin":
+                    return await openWithApplicationPicker(resolved, electron.BrowserWindow.fromWebContents(event.sender));
+                default:
+                    getLog().error(`open-custom: no application chooser on ${process.platform}`);
+                    return false;
             }
         } catch (e) {
             getLog().error(`open-custom failed: ${coreUtils.safeExtractMessageAndStackFromError(e)}`);
+            return false;
         }
     });
+}
+
+/**
+ * Shows the application chooser of the desktop portal (`org.freedesktop.portal.OpenURI.OpenFile`),
+ * which also works inside the Flatpak sandbox. The file travels as a descriptor on fd 3 of
+ * `gdbus`, referenced by the `@h 3` handle. Resolves `false` if `gdbus` is missing or the call
+ * fails (no portal on the session bus); a chooser the user cancels still resolves `true`.
+ */
+function openWithPortalChooser(resolved: string): Promise<boolean> {
+    // The portal reads the access mode off the descriptor, so `writable` needs it opened read-write.
+    const fd = fs.openSync(resolved, "r+");
+    return new Promise((resolve) => {
+        let stderr = "";
+        let settled = false;
+        // A failed spawn can emit both `error` and `close`; the first one settles.
+        const finish = (opened: boolean) => {
+            if (settled) {
+                return;
+            }
+            settled = true;
+            fs.closeSync(fd);
+            resolve(opened);
+        };
+
+        const child = spawn("gdbus", [
+            "call", "--session",
+            "--dest", "org.freedesktop.portal.Desktop",
+            "--object-path", "/org/freedesktop/portal/desktop",
+            "--method", "org.freedesktop.portal.OpenURI.OpenFile",
+            "", "@h 3", "{'ask': <true>, 'writable': <true>}"
+        ], { stdio: [ "ignore", "ignore", "pipe", fd ] });
+
+        child.stderr?.on("data", (chunk) => { stderr += chunk; });
+        child.once("error", (err) => {
+            getLog().error(`open-custom: gdbus failed: ${err.message}`);
+            finish(false);
+        });
+        child.once("close", (code) => {
+            if (code !== 0) {
+                getLog().error(`open-custom: portal call failed (exit ${code}): ${stderr.trim()}`);
+            }
+            finish(code === 0);
+        });
+    });
+}
+
+/** Shows the Windows "Open with" dialog; resolves `false` if `rundll32` fails. */
+function openWithWindowsDialog(resolved: string): Promise<boolean> {
+    const winPath = resolved.replace(/\//g, "\\");
+    return new Promise((resolve) => {
+        // OpenAs_RunDLL doesn't strip surrounding quotes from its arg, so we
+        // must NOT let Node quote the path on our behalf. windowsVerbatimArguments
+        // is safe here: CreateProcess passes the command line to rundll32 without
+        // any shell interpretation (so `&` is inert), and the path is validated
+        // to live inside dataDirs.TMP_DIR with a sanitize-filename'd basename
+        // (so it cannot contain quotes or other rundll32-confusing characters).
+        execFile("rundll32.exe", ["shell32.dll,OpenAs_RunDLL", winPath], { windowsVerbatimArguments: true }, (err) => {
+            if (err) {
+                getLog().error(`open-custom: rundll32 failed: ${err.message}`);
+            }
+            resolve(!err);
+        });
+    });
+}
+
+/**
+ * Lets the user pick an application from `/Applications` and opens the file in it with `open -a`,
+ * as Finder's "Open With > Other…" does: macOS has no chooser an app can show for a file. A canceled
+ * picker resolves `true`, like a canceled chooser on Linux; a failed `open` resolves `false`.
+ */
+async function openWithApplicationPicker(resolved: string, window: Electron.BrowserWindow | null): Promise<boolean> {
+    const options: Electron.OpenDialogOptions = {
+        message: t("open_custom.choose_application"),
+        defaultPath: "/Applications",
+        properties: [ "openFile" ],
+        filters: [ { name: t("open_custom.applications_filter"), extensions: [ "app" ] } ]
+    };
+    const { canceled, filePaths } = window
+        ? await electron.dialog.showOpenDialog(window, options)
+        : await electron.dialog.showOpenDialog(options);
+    const appPath = canceled ? undefined : filePaths[0];
+    if (!appPath) {
+        return true;
+    }
+
+    return new Promise((resolve) => {
+        execFile("open", [ "-a", appPath, resolved ], (err) => {
+            if (err) {
+                getLog().error(`open-custom: open -a failed: ${err.message}`);
+            }
+            resolve(!err);
+        });
+    });
+}
+
+/**
+ * True when Windows must dispatch a directory through the `file:` protocol handler rather
+ * than `shell.openPath`.
+ *
+ * `shell.openPath` sends a directory to Chromium's `OpenFolderViaShell`, which hardcodes the
+ * `explore` verb — Explorer's own. A third-party file manager registers the default verb
+ * instead, so `explore` never reaches it and the folder always opens in Explorer.
+ * `shell.openExternal` invokes `open` on the URL, letting the shell resolve the handler the
+ * user actually configured. Files already take the default verb, so they keep `openPath`.
+ *
+ * Non-ASCII paths keep `openPath` too: `openExternal` percent-encodes the URL as UTF-8 and
+ * Windows decodes those escapes with the ANSI codepage, so the path arrives mangled. Such a
+ * directory opens in Explorer, which is what it did before this branch existed.
+ */
+function shouldOpenViaProtocolHandler(filePath: string): boolean {
+    if (process.platform !== "win32" || /[\u0080-\uffff]/.test(filePath)) {
+        return false;
+    }
+
+    try {
+        return fs.statSync(filePath).isDirectory();
+    } catch {
+        return false;
+    }
+}
+
+/**
+ * The roots `open-path` and `show-item-in-folder` accept besides the data and tmp directories:
+ * directories the user can configure outside the data directory.
+ */
+export function getConfiguredOpenRoots() {
+    return [ getConfiguredBackupDir(), dataDirs.RESOURCES_DIR ];
+}
+
+/**
+ * The directory backups currently go to, which the user may have moved outside the data directory.
+ * Read from the backup service rather than accepted from the renderer, so it stays the app's own
+ * notion of where backups live. Null before core is initialized, leaving the other roots to apply.
+ */
+function getConfiguredBackupDir(): string | null {
+    try {
+        return getBackup().getBackupFolderPath();
+    } catch {
+        return null;
+    }
 }
 
 //#endregion

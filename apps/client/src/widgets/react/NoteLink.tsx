@@ -1,10 +1,16 @@
+import "./NoteLink.css";
+
+import type { HighlightedTokenInfo } from "@triliumnext/commons";
 import clsx from "clsx";
 import { HTMLAttributes } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 
 import link, { calculateHash, ViewScope } from "../../services/link";
 import tree from "../../services/tree";
-import { useImperativeSearchHighlighlighting, useNote, useNoteColorClass, useNoteIcon, useNoteLabelBoolean, useNoteTitle, useTriliumEvent } from "./hooks";
+import { useTriliumEvent } from "./hooks/events";
+import { useNote, useNoteColorClass, useNoteIcon, useNoteLabelBoolean } from "./hooks/note";
+import { useNoteTitle } from "./hooks/tree";
+import { useImperativeSearchHighlighlighting } from "./hooks/highlight";
 import Icon from "./Icon";
 
 interface NoteLinkOpts {
@@ -16,7 +22,7 @@ interface NoteLinkOpts {
     style?: Record<string, string | number>;
     noPreview?: boolean;
     noTnLink?: boolean;
-    highlightedTokens?: string[] | null | undefined;
+    highlightedTokens?: (string | HighlightedTokenInfo)[] | null | undefined;
     // Override the text of the link, otherwise the note title is used.
     title?: string;
     /** Inline text appended right after the link title (before the note path). */
@@ -91,22 +97,29 @@ export default function NoteLink({ className, containerClassName, notePath, show
     return <span className={containerClassName} ref={ref} />;
 }
 
-interface NewNoteLinkProps extends Pick<HTMLAttributes<HTMLAnchorElement>, "onContextMenu"> {
+interface NewNoteLinkProps extends Pick<HTMLAttributes<HTMLAnchorElement>, "onContextMenu" | "onClick" | "onDblClick"> {
     className?: string;
     notePath: string;
     viewScope?: ViewScope;
     noContextMenu?: boolean;
     showNoteIcon?: boolean;
+    /** Shows only the note's icon, with the title as its tooltip and accessible name. */
+    iconOnly?: boolean;
     noPreview?: boolean;
+    /** Opens the note in quick edit on a left click, and in a new tab on a middle click. */
+    openInPopup?: boolean;
 }
 
-export function NewNoteLink({ notePath, viewScope, noContextMenu, showNoteIcon, noPreview, ...linkProps }: NewNoteLinkProps) {
+export function NewNoteLink({
+    notePath, viewScope, noContextMenu, showNoteIcon, iconOnly, noPreview, openInPopup,
+    ...linkProps
+}: NewNoteLinkProps) {
 
     const { noteId, parentNoteId } = tree.getNoteIdAndParentIdFromUrl(notePath);
     const note = useNote(noteId);
 
     const title = useNoteTitle(noteId, parentNoteId);
-    const icon = useNoteIcon(showNoteIcon ? note : null);
+    const icon = useNoteIcon(showNoteIcon || iconOnly ? note : null);
     const colorClass = useNoteColorClass(note);
     const [ archived ] = useNoteLabelBoolean(note, "archived");
 
@@ -116,12 +129,14 @@ export function NewNoteLink({ notePath, viewScope, noContextMenu, showNoteIcon, 
                 "no-tooltip-preview": noPreview,
                 archived
             })}
-            href={calculateHash({ notePath, viewScope })}
+            href={calculateHash({ notePath, viewScope, openInPopup })}
             data-no-context-menu={noContextMenu}
+            title={iconOnly ? title : undefined}
+            aria-label={iconOnly ? title : undefined}
             {...linkProps}
         >
-            {icon && <><Icon icon={icon} />&nbsp;</>}
-            {title}
+            {icon && <Icon icon={icon} className="note-link-icon" />}
+            {!iconOnly && title}
         </a>
     );
 }

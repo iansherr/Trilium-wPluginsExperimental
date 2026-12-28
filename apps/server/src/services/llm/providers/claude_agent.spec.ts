@@ -1,19 +1,26 @@
 import type { LlmStreamChunk } from "@triliumnext/commons";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import type { ClaudeSession } from "./claude_session_pool.js";
+
 const queryMock = vi.hoisted(() => vi.fn());
 const errorLogMock = vi.hoisted(() => vi.fn());
+const infoLogMock = vi.hoisted(() => vi.fn());
+/** Streaming-input-only Query controls the session pool drives. */
+const setModelMock = vi.hoisted(() => vi.fn());
+const closeMock = vi.hoisted(() => vi.fn());
 
 vi.mock("@anthropic-ai/claude-agent-sdk", () => ({
     query: queryMock
 }));
 
 vi.mock("@triliumnext/core", () => ({
-    getLog: () => ({ info: vi.fn(), error: errorLogMock }),
-    // buildSystemPrompt (reached via composeSystemPrompt) reads the workspace
-    // task states; no custom states in this unit test.
-    task_states: { getTaskStates: () => [] }
+    getLog: () => ({ info: infoLogMock, error: errorLogMock })
 }));
+
+// buildSystemPrompt (reached via composeSystemPrompt) reads the workspace task
+// states; no custom states in this unit test.
+vi.mock("@triliumnext/core/src/services/task_states.js", () => ({ getTaskStates: () => [] }));
 
 // In-process MCP: the provider hands the agent Trilium's own MCP server
 // instance; stub the factory so tests don't build the real tool registry.
@@ -29,7 +36,11 @@ vi.mock("../../data_dir.js", async () => {
 vi.mock("../../port.js", () => ({ default: 8080 }));
 
 const buildNoteHintMock = vi.hoisted(() => vi.fn((noteId: string): string | null => `NOTE_META(${noteId})`));
-vi.mock("../note_hint.js", () => ({ buildNoteHint: buildNoteHintMock }));
+vi.mock("@triliumnext/core/src/services/llm/note_hint.js", () => ({ buildNoteHint: buildNoteHintMock }));
+
+// The stored selection names the models a chat can use; no provider is configured here.
+const getSelectedModelMock = vi.hoisted(() => vi.fn((_providerId: string | undefined, _modelId: string): { id: string; name: string } | undefined => undefined));
+vi.mock("@triliumnext/core/src/services/llm/index.js", () => ({ getSelectedModel: getSelectedModelMock }));
 
 // BYO binary resolution shells out to the user's `claude`; stub it so tests
 // don't depend on a real install. Resolves a path by default; can be made to
@@ -40,39 +51,92 @@ vi.mock("./claude_binary.js", () => ({ resolveClaudeBinaryPath: resolveClaudeBin
 // Attachment resolution reads bytes out of Becca, which the core mock above
 // omits — stub it so the multimodal tests drive block construction directly.
 const resolveAttachmentPartMock = vi.hoisted(() => vi.fn());
-vi.mock("../attachment_content.js", () => ({ resolveAttachmentPart: resolveAttachmentPartMock }));
+vi.mock("@triliumnext/core/src/services/llm/attachment_content.js", async (importOriginal) => ({
+    ...await importOriginal<typeof import("@triliumnext/core/src/services/llm/attachment_content.js")>(),
+    resolveAttachmentPart: resolveAttachmentPartMock
+}));
+
+// Names under `.test` resolve here instead of through DNS.
+vi.mock("dns/promises", () => ({
+    lookup: vi.fn(async (host: string) => [ { address: host === "public.test" ? "93.184.215.14" : "192.168.1.1" } ])
+}));
 
 // The Windows `.cmd` shim delegates to child_process.spawn; the provider never
 // spawns otherwise, so mocking the whole module is safe.
 const spawnMock = vi.hoisted(() => vi.fn());
-vi.mock("child_process", () => ({ spawn: spawnMock }));
+vi.mock("child_process", () => ({ spawn: spawnMock, execFile: vi.fn() }));
 
-const { buildSeededPrompt, buildSubscriptionModelList, ClaudeAgentProvider, hashTranscript, resetAgentCwdForTests, resetSubscriptionModelCacheForTests } = await import("./claude_agent.js");
+// Records the sessions the provider keeps warm, so a test can reach one.
+vi.mock("./claude_session_pool.js", async (importOriginal) => {
+    const actual = await importOriginal<typeof import("./claude_session_pool.js")>();
+    return { ...actual, rememberSession: vi.fn(actual.rememberSession) };
+});
 
-/** Drain the query prompt into the single user message it streams (multimodal path). */
-async function drainPrompt(prompt: unknown): Promise<{ role: string; content: unknown[] }> {
-    const iterator = (prompt as AsyncIterable<unknown>)?.[Symbol.asyncIterator];
-    if (typeof prompt === "string" || typeof iterator !== "function") {
-        throw new Error("expected a streamed multimodal prompt, got a plain string");
+const { buildSeededPrompt, buildSubscriptionModelList, ClaudeAgentProvider, hashTranscript, resetAgentCwdForTests, resetSubscriptionModelCacheForTests, TITLE_TIMEOUT_MS } = await import("./claude_agent.js");
+const { MAX_WARM_SESSIONS, Pushable, releaseSession, rememberSession: rememberWarmSession, resetClaudeSessionPoolForTests } = await import("./claude_session_pool.js");
+const { buildTitlePrompt, MAX_TITLES_PER_SESSION } = await import("./transcript.js");
+const { TOOL_CALL_DECLINED_REASON, ToolApprovals } = await import("@triliumnext/core/src/services/llm/tool_approval.js");
+type PushablePrompt = { pending: readonly { message: { role: string; content: unknown[] } }[] };
+
+/**
+ * Every turn now feeds the session's streaming input, so the `prompt` option is
+ * always a Pushable and the turn's own message is what was pushed onto it.
+ */
+function pushedMessages(prompt: unknown): { message: { role: string; content: unknown[] } }[] {
+    const pending = (prompt as PushablePrompt)?.pending;
+    if (!Array.isArray(pending)) {
+        throw new Error("expected the prompt to be a streaming-input Pushable");
     }
-    const messages: { message: { role: string; content: unknown[] } }[] = [];
-    for await (const message of prompt as AsyncIterable<{ message: { role: string; content: unknown[] } }>) {
-        messages.push(message);
-    }
+    return [...pending];
+}
+
+/** The single user message a turn streamed (multimodal path). */
+function drainPrompt(prompt: unknown): { role: string; content: unknown[] } {
+    const messages = pushedMessages(prompt);
     expect(messages).toHaveLength(1);
     return messages[0].message;
 }
 
+/** The plain text a turn pushed, for the non-multimodal path. */
+function promptText(prompt: unknown): string {
+    return drainPrompt(prompt).content
+        .map(block => (block && typeof block === "object" && "text" in block ? String(block.text) : ""))
+        .join("");
+}
+
+/**
+ * One long-lived query stream serving several turns, as a warm session does:
+ * the provider consumes up to each turn's `result` and resumes from there on
+ * the next turn instead of starting a new query.
+ */
+function scriptAgentSession(turns: unknown[][]) {
+    queryMock.mockImplementation(() => makeQuery(turns.flat()));
+}
+
 /** Make query() replay the given SDK messages and record its invocation. */
 function scriptAgent(messages: unknown[]) {
-    queryMock.mockImplementation(() => (async function* () {
+    queryMock.mockImplementation(() => makeQuery(messages));
+}
+
+/**
+ * A stand-in for the SDK's Query: an async generator plus the control methods
+ * that only exist in streaming input mode, which the pool drives.
+ */
+function makeQuery(messages: unknown[]) {
+    const generator = (async function* () {
         for (const message of messages) {
             yield message;
         }
-    })());
+    })();
+    return Object.assign(generator, { setModel: setModelMock, close: closeMock });
 }
 
+/** The reply chunks of a turn, without the status that precedes a cold start (see {@link collectAll}). */
 async function collect(iterable: AsyncIterable<LlmStreamChunk>): Promise<LlmStreamChunk[]> {
+    return (await collectAll(iterable)).filter(chunk => chunk.type !== "status");
+}
+
+async function collectAll(iterable: AsyncIterable<LlmStreamChunk>): Promise<LlmStreamChunk[]> {
     const chunks: LlmStreamChunk[] = [];
     for await (const chunk of iterable) {
         chunks.push(chunk);
@@ -107,6 +171,70 @@ describe("ClaudeAgentProvider.chatChunks", () => {
         errorLogMock.mockReset();
         createMcpServerMock.mockClear(); // clear calls, keep the instance impl
         resolveAttachmentPartMock.mockReset();
+        // Sessions outlive a turn now, so each test must start from a cold
+        // pool. Reset it *before* clearing the mocks: tearing down a leftover
+        // session calls close() and would otherwise count against this test.
+        resetClaudeSessionPoolForTests();
+        setModelMock.mockClear();
+        closeMock.mockClear();
+    });
+
+    it("titles every session it opens, so Claude Code generates no title of its own", async () => {
+        scriptAgent([successResult()]);
+        const provider = new ClaudeAgentProvider();
+        await collect(provider.chatChunks([{ role: "user", content: "hi" }], {}));
+        scriptTitleAgent(async () => [titleResult("Title")]);
+        await provider.generateTitle("hi");
+
+        expect(queryMock).toHaveBeenCalledTimes(2);
+        for (const [{ options }] of queryMock.mock.calls) {
+            expect(options.title).toEqual(expect.stringMatching(/\S/));
+        }
+    });
+
+    it("names Claude Code's web tools the way the other providers name theirs", async () => {
+        const webCall = (id: string, name: string, input: Record<string, unknown>) => [
+            {
+                type: "stream_event",
+                parent_tool_use_id: null,
+                session_id: "sess-1",
+                event: { type: "content_block_start", index: 0, content_block: { type: "tool_use", id, name } }
+            },
+            {
+                type: "assistant",
+                parent_tool_use_id: null,
+                session_id: "sess-1",
+                message: { content: [{ type: "tool_use", id, name, input }] }
+            },
+            {
+                type: "user",
+                parent_tool_use_id: null,
+                session_id: "sess-1",
+                message: { content: [{ type: "tool_result", tool_use_id: id, content: "found" }] }
+            }
+        ];
+        scriptAgent([
+            { type: "system", subtype: "init", session_id: "sess-1" },
+            ...webCall("toolu_s", "WebSearch", { query: "trilium" }),
+            ...webCall("toolu_f", "WebFetch", { url: "https://triliumnotes.org", prompt: "Summarize" }),
+            successResult()
+        ]);
+
+        const provider = new ClaudeAgentProvider();
+        const chunks = await collect(provider.chatChunks([{ role: "user", content: "hi" }], { enableWebSearch: true }));
+
+        expect(chunks.filter(c => c.type.startsWith("tool_")).map(c => [c.type, "toolName" in c ? c.toolName : undefined])).toEqual([
+            ["tool_input_start", "web_search"],
+            ["tool_use", "web_search"],
+            ["tool_result", "web_search"],
+            ["tool_input_start", "read_web_page"],
+            ["tool_use", "read_web_page"],
+            ["tool_result", "read_web_page"]
+        ]);
+        expect(chunks).toContainEqual({
+            type: "tool_use", toolCallId: "toolu_f", toolName: "read_web_page",
+            toolInput: { url: "https://triliumnotes.org", prompt: "Summarize" }
+        });
     });
 
     it("maps stream events, tool calls, results, and usage to chunks in order", async () => {
@@ -170,7 +298,7 @@ describe("ClaudeAgentProvider.chatChunks", () => {
                 type: "usage",
                 // No cost even though the SDK result carries total_cost_usd: usage is
                 // covered by the subscription, so a per-turn dollar figure isn't shown.
-                usage: { promptTokens: 100, completionTokens: 40, totalTokens: 140, model: "Claude Sonnet 5", provider: "claude-agent" }
+                usage: { promptTokens: 100, completionTokens: 40, totalTokens: 140, provider: "claude-agent" }
             },
             { type: "done" }
         ]);
@@ -178,17 +306,33 @@ describe("ClaudeAgentProvider.chatChunks", () => {
 
     it("reports the friendly model name in usage, falling back to the raw ID for unknown models", async () => {
         const provider = new ClaudeAgentProvider();
-        const usageModel = async (config: { model?: string }) => {
+        const usageModel = async (config: { providerId?: string; model?: string }) => {
             scriptAgent([successResult()]);
             const chunks = await collect(provider.chatChunks([{ role: "user", content: "hi" }], config));
             const usage = chunks.find(c => c.type === "usage");
             return usage?.type === "usage" ? usage.usage.model : undefined;
         };
+        getSelectedModelMock.mockImplementation((providerId, modelId) =>
+            providerId === "claude-1" && modelId === "claude-opus-4-8[1m]" ? { id: modelId, name: "Opus 4.8 (1M context)" } : undefined);
 
-        // A known model ID is mapped to its display name (the chat pane renders it verbatim).
-        expect(await usageModel({ model: "claude-fable-5" })).toBe("Claude Fable 5");
-        // An unrecognized ID passes through unchanged rather than becoming undefined.
-        expect(await usageModel({ model: "some-unknown-model" })).toBe("some-unknown-model");
+        try {
+            // The stored selection names the model (the chat pane renders it verbatim).
+            expect(await usageModel({ providerId: "claude-1", model: "claude-opus-4-8[1m]" })).toBe("Opus 4.8 (1M context)");
+            // An ID no selection names passes through unchanged rather than becoming undefined.
+            expect(await usageModel({ providerId: "claude-1", model: "some-unknown-model" })).toBe("some-unknown-model");
+        } finally {
+            getSelectedModelMock.mockReset();
+        }
+    });
+
+    it("leaves the model to Claude Code when the chat names none, or names the default", async () => {
+        const provider = new ClaudeAgentProvider();
+        for (const config of [{}, { model: "default" }]) {
+            queryMock.mockClear();
+            scriptAgent([successResult()]);
+            await collect(provider.chatChunks([{ role: "user", content: "hi" }], config));
+            expect(queryMock.mock.calls[0][0].options.model).toBeUndefined();
+        }
     });
 
     it("ignores subagent traffic (non-null parent_tool_use_id)", async () => {
@@ -203,30 +347,108 @@ describe("ClaudeAgentProvider.chatChunks", () => {
         expect(chunks.filter(c => c.type === "text")).toEqual([]);
     });
 
-    it("starts a fresh session with the plain prompt and resumes it when the transcript matches", async () => {
+    it("keeps one warm session across turns, pushing the next message onto its streaming input", async () => {
         const provider = new ClaudeAgentProvider();
         const config = { chatNoteId: "note-resume" };
 
-        // Turn 1 — no history, no mapping: plain prompt, no resume.
-        scriptAgent([textDelta("first reply"), successResult("sess-A")]);
-        await collect(provider.chatChunks([{ role: "user", content: "first question" }], config));
+        scriptAgentSession([
+            [textDelta("first reply"), successResult("sess-A")],
+            [textDelta("second reply"), successResult("sess-A")]
+        ]);
+
+        // Turn 1 — no history, no mapping: plain prompt, no resume. Starting the
+        // subprocess is announced before anything else.
+        const first = await collectAll(provider.chatChunks([{ role: "user", content: "first question" }], config));
+        expect(first[0]).toEqual({ type: "status", status: "starting_agent" });
 
         expect(queryMock).toHaveBeenCalledTimes(1);
-        const firstCall = queryMock.mock.calls[0][0];
-        expect(firstCall.prompt).toBe("first question");
-        expect(firstCall.options.resume).toBeUndefined();
+        const call = queryMock.mock.calls[0][0];
+        expect(call.options.resume).toBeUndefined();
 
-        // Turn 2 — transcript = turn 1 + streamed reply: resume with only the new message.
-        scriptAgent([textDelta("second reply"), successResult("sess-A")]);
-        await collect(provider.chatChunks([
+        // Turn 2 — the transcript still matches, so the live subprocess is
+        // reused: no second query(), just another message on the same input.
+        const second = await collectAll(provider.chatChunks([
             { role: "user", content: "first question" },
             { role: "assistant", content: "first reply" },
             { role: "user", content: "second question" }
         ], config));
 
-        const secondCall = queryMock.mock.calls[1][0];
-        expect(secondCall.prompt).toBe("second question");
-        expect(secondCall.options.resume).toBe("sess-A");
+        expect(queryMock).toHaveBeenCalledTimes(1);
+        expect(second).toContainEqual({ type: "text", content: "second reply" });
+        expect(second.some(chunk => chunk.type === "status")).toBe(false);
+        const pushed = pushedMessages(call.prompt).map(m => (m.message.content[0] as { text: string }).text);
+        expect(pushed).toEqual(["first question", "second question"]);
+    });
+
+    it("lets Claude Code fetch a page on the public internet only", async () => {
+        scriptAgent([ successResult() ]);
+        await collect(new ClaudeAgentProvider().chatChunks([ { role: "user", content: "hi" } ], { enableWebSearch: true }));
+
+        const [ matcher ] = queryMock.mock.calls[0][0].options.hooks?.PreToolUse ?? [];
+        expect(matcher?.matcher).toBe("WebFetch");
+        const decide = async (tool_input: unknown, hook_event_name = "PreToolUse") => {
+            const answer = await matcher.hooks[0]({ hook_event_name, tool_name: "WebFetch", tool_input }, "toolu_f", { signal: new AbortController().signal });
+            return answer.hookSpecificOutput?.permissionDecision;
+        };
+        expect(await decide({ url: "https://public.test/page" })).toBeUndefined();
+        for (const url of [ "http://127.0.0.1:8080/", "http://169.254.169.254/latest/", "https://router.test/", "file:///etc/passwd", undefined ]) {
+            expect(await decide({ url }), String(url)).toBe("deny");
+        }
+        expect(await decide({ url: "https://public.test/page" }, "PostToolUse")).toBe("deny");
+
+        queryMock.mockClear();
+        await collect(new ClaudeAgentProvider().chatChunks([ { role: "user", content: "hi" } ], {}));
+        expect(queryMock.mock.calls[0][0].options.hooks).toBeUndefined();
+    });
+
+    it("keeps a session whose first messages carry no session id warm under the id that arrives later", async () => {
+        const provider = new ClaudeAgentProvider();
+        const config = { chatNoteId: "note-late-id" };
+        scriptAgentSession([
+            [{ ...textDelta("first reply"), session_id: undefined }, successResult("sess-L")],
+            [textDelta("second reply"), successResult("sess-L")]
+        ]);
+
+        await collect(provider.chatChunks([{ role: "user", content: "first question" }], config));
+        const second = await collect(provider.chatChunks([
+            { role: "user", content: "first question" },
+            { role: "assistant", content: "first reply" },
+            { role: "user", content: "second question" }
+        ], config));
+
+        expect(queryMock).toHaveBeenCalledTimes(1);
+        expect(second).toContainEqual({ type: "text", content: "second reply" });
+    });
+
+    it("retires a warm session that holds another conversation, and resumes the chat's own in a new one", async () => {
+        const provider = new ClaudeAgentProvider();
+        const config = { chatNoteId: "note-stale" };
+        scriptAgent([textDelta("first reply"), successResult("sess-A")]);
+        await collect(provider.chatChunks([{ role: "user", content: "first question" }], config));
+
+        const warm = vi.mocked(rememberWarmSession).mock.calls.filter(([ chatNoteId ]) => chatNoteId === "note-stale").at(-1)?.[1];
+        if (!warm) {
+            throw new Error("the turn kept no warm session");
+        }
+        expect(warm.sessionId).toBe("sess-A");
+        // The warm session now answers for another conversation than the one the chat last saw.
+        warm.sessionId = "sess-other";
+        closeMock.mockClear();
+
+        scriptAgent([textDelta("second reply"), successResult("sess-A")]);
+        const second = await collect(provider.chatChunks([
+            { role: "user", content: "first question" },
+            { role: "assistant", content: "first reply" },
+            { role: "user", content: "second question" }
+        ], config));
+
+        // Retired before the new session starts, not only once the new one replaces it.
+        expect(warm.closed).toBe(true);
+        expect(closeMock).toHaveBeenCalledOnce();
+        expect(queryMock).toHaveBeenCalledTimes(2);
+        expect(closeMock.mock.invocationCallOrder[0]).toBeLessThan(queryMock.mock.invocationCallOrder[1]);
+        expect(queryMock.mock.calls[1][0].options.resume).toBe("sess-A");
+        expect(second).toContainEqual({ type: "text", content: "second reply" });
     });
 
     it("reseeds a fresh session from the transcript when the history diverged", async () => {
@@ -246,10 +468,10 @@ describe("ClaudeAgentProvider.chatChunks", () => {
 
         const secondCall = queryMock.mock.calls[1][0];
         expect(secondCall.options.resume).toBeUndefined();
-        expect(secondCall.prompt).toContain("<conversation_history>");
-        expect(secondCall.prompt).toContain("User: edited");
-        expect(secondCall.prompt).toContain("Assistant: reply");
-        expect(secondCall.prompt).toContain("follow-up");
+        expect(promptText(secondCall.prompt)).toContain("<conversation_history>");
+        expect(promptText(secondCall.prompt)).toContain("User: edited");
+        expect(promptText(secondCall.prompt)).toContain("Assistant: reply");
+        expect(promptText(secondCall.prompt)).toContain("follow-up");
     });
 
     it("prepends the current-note metadata hint to the user message when contextNoteId is set", async () => {
@@ -262,8 +484,7 @@ describe("ClaudeAgentProvider.chatChunks", () => {
         ));
 
         expect(buildNoteHintMock).toHaveBeenCalledWith("note-abc", false);
-        const prompt = queryMock.mock.calls[0][0].prompt;
-        expect(prompt).toBe("NOTE_META(note-abc)\n\nwhat is this note about?");
+        expect(promptText(queryMock.mock.calls[0][0].prompt)).toBe("NOTE_META(note-abc)\n\nwhat is this note about?");
     });
 
     it("does not prepend a hint when the context note no longer exists", async () => {
@@ -275,28 +496,30 @@ describe("ClaudeAgentProvider.chatChunks", () => {
             { contextNoteId: "gone" }
         ));
 
-        expect(queryMock.mock.calls[0][0].prompt).toBe("hello");
+        expect(promptText(queryMock.mock.calls[0][0].prompt)).toBe("hello");
     });
 
     it("keeps the note hint out of the session hash so a later turn still resumes", async () => {
         const provider = new ClaudeAgentProvider();
         const config = { contextNoteId: "note-abc", chatNoteId: "note-hint-resume" };
 
-        scriptAgent([textDelta("first reply"), successResult("sess-H")]);
+        scriptAgentSession([
+            [textDelta("first reply"), successResult("sess-H")],
+            [textDelta("second reply"), successResult("sess-H")]
+        ]);
         await collect(provider.chatChunks([{ role: "user", content: "q1" }], config));
 
-        // Turn 2: transcript matches turn 1 (unhinted) → resume, and the new
-        // message still carries the freshly-built hint.
-        scriptAgent([textDelta("second reply"), successResult("sess-H")]);
+        // Turn 2: transcript matches turn 1 (unhinted), so the warm session is
+        // reused, and the new message still carries the freshly-built hint.
         await collect(provider.chatChunks([
             { role: "user", content: "q1" },
             { role: "assistant", content: "first reply" },
             { role: "user", content: "q2" }
         ], config));
 
-        const secondCall = queryMock.mock.calls[1][0];
-        expect(secondCall.options.resume).toBe("sess-H");
-        expect(secondCall.prompt).toBe("NOTE_META(note-abc)\n\nq2");
+        expect(queryMock).toHaveBeenCalledTimes(1);
+        const pushed = pushedMessages(queryMock.mock.calls[0][0].prompt);
+        expect((pushed[1].message.content[0] as { text: string }).text).toBe("NOTE_META(note-abc)\n\nq2");
     });
 
     it("sends a supported image as a base64 block via a one-message stream", async () => {
@@ -310,7 +533,7 @@ describe("ClaudeAgentProvider.chatChunks", () => {
             ] }
         ], {}));
 
-        const message = await drainPrompt(queryMock.mock.calls[0][0].prompt);
+        const message = drainPrompt(queryMock.mock.calls[0][0].prompt);
         expect(message.role).toBe("user");
         expect(message.content).toEqual([
             { type: "text", text: "what is this?" },
@@ -326,7 +549,7 @@ describe("ClaudeAgentProvider.chatChunks", () => {
             { role: "user", content: [{ type: "file", attachmentId: "att-2", mime: "application/pdf", filename: "report.pdf" }] }
         ], { contextNoteId: "note-abc" }));
 
-        const message = await drainPrompt(queryMock.mock.calls[0][0].prompt);
+        const message = drainPrompt(queryMock.mock.calls[0][0].prompt);
         expect(message.content).toEqual([
             { type: "text", text: "NOTE_META(note-abc)" },
             { type: "document", title: "report.pdf", source: { type: "base64", media_type: "application/pdf", data: "JVBERg==" } }
@@ -345,26 +568,84 @@ describe("ClaudeAgentProvider.chatChunks", () => {
             ] }
         ], {}));
 
-        const prompt = queryMock.mock.calls[0][0].prompt;
-        expect(typeof prompt).toBe("string");
-        expect(prompt).toBe("read this\n\n<file name=\"d.svg\">\n<svg/>\n</file>");
+        // Degrades to a single text block rather than image/document blocks.
+        const message = drainPrompt(queryMock.mock.calls[0][0].prompt);
+        expect(message.content).toEqual([
+            { type: "text", text: "read this\n\n<file name=\"d.svg\">\n<svg/>\n</file>" }
+        ]);
     });
 
     it("wires Trilium's in-process MCP server instance and disables built-in tools", async () => {
         scriptAgent([successResult()]);
         const provider = new ClaudeAgentProvider();
-        await collect(provider.chatChunks([{ role: "user", content: "hi" }], {}));
+        await collect(provider.chatChunks([{ role: "user", content: "hi" }], { enableNoteTools: true }));
 
         const options = queryMock.mock.calls[0][0].options;
         expect(options.tools).toEqual([]);
-        expect(options.allowedTools).toEqual(["mcp__trilium"]);
+        // Note tools are not pre-approved: each call goes through `canUseTool`.
+        expect(options.allowedTools).toEqual([]);
+        expect(options.canUseTool).toEqual(expect.any(Function));
         // In-process (sdk) transport, not an HTTP endpoint — the instance is
         // Trilium's own createMcpServer(), tunneled over the SDK control channel.
         expect(options.mcpServers.trilium.type).toBe("sdk");
         expect(options.mcpServers.trilium.instance).toEqual({ mcpServerInstance: true });
         expect(createMcpServerMock).toHaveBeenCalled();
-        expect(options.permissionMode).toBe("dontAsk");
+        expect(options.permissionMode).toBe("default");
         expect(options.settingSources).toEqual([]);
+    });
+
+    it("asks the running turn's approvals before a note tool runs, across the turns of a warm session", async () => {
+        const config = { chatNoteId: "note-approval", enableNoteTools: true };
+        const signal = new AbortController().signal;
+        const sdk = { name: "trilium", source: "sdk" };
+        const ask = (options: { canUseTool: (...args: unknown[]) => Promise<unknown> }, toolName: string, toolUseID: string, mcpServer?: object) =>
+            options.canUseTool(toolName, { noteId: "n" }, { signal, toolUseID, requestId: "r", mcpServer });
+        const decisions: unknown[] = [];
+        queryMock.mockImplementation(({ options }) => Object.assign((async function* () {
+            decisions.push(await ask(options, "mcp__trilium__rename_note", "toolu_1", sdk));
+            decisions.push(await ask(options, "Bash", "toolu_2"));
+            yield textDelta("first reply");
+            yield successResult("sess-A");
+            decisions.push(await ask(options, "mcp__trilium__delete_note", "toolu_3", sdk));
+            yield successResult("sess-A");
+        })(), { setModel: setModelMock, close: closeMock }));
+
+        const provider = new ClaudeAgentProvider();
+        const requests: unknown[] = [];
+        const approvalsAnswering = (approved: boolean) => {
+            const approvals = new ToolApprovals();
+            approvals.onRequest = (request) => {
+                requests.push(request);
+                queueMicrotask(() => approvals.answer(request.toolCallId, approved));
+            };
+            return approvals;
+        };
+        await collect(provider.chatChunks([{ role: "user", content: "first" }], { ...config, toolApprovals: approvalsAnswering(true) }));
+        await collect(provider.chatChunks([
+            { role: "user", content: "first" },
+            { role: "assistant", content: "first reply" },
+            { role: "user", content: "second" }
+        ], { ...config, toolApprovals: approvalsAnswering(false) }));
+
+        expect(queryMock).toHaveBeenCalledOnce();
+        const { options } = queryMock.mock.calls[0][0];
+        expect(options.permissionMode).toBe("default");
+        expect(options.allowedTools).toEqual([]);
+        expect(requests).toEqual([
+            { toolCallId: "toolu_1", toolName: "rename_note", toolInput: { noteId: "n" } },
+            { toolCallId: "toolu_3", toolName: "delete_note", toolInput: { noteId: "n" } }
+        ]);
+        expect(decisions).toEqual([
+            { behavior: "allow", updatedInput: { noteId: "n" } },
+            { behavior: "deny", message: expect.any(String) },
+            { behavior: "deny", message: TOOL_CALL_DECLINED_REASON }
+        ]);
+        // Between turns no approvals are open, so a call runs unasked.
+        await expect(ask(options, "mcp__trilium__get_note", "toolu_4", sdk))
+            .resolves.toEqual({ behavior: "allow", updatedInput: { noteId: "n" } });
+        // A tool named like Trilium's but served from configuration is never Trilium's.
+        await expect(ask(options, "mcp__trilium__get_note", "toolu_5", { name: "trilium", source: "user" }))
+            .resolves.toMatchObject({ behavior: "deny" });
     });
 
     it("enables adaptive extended thinking when the turn requests it", async () => {
@@ -449,6 +730,21 @@ describe("ClaudeAgentProvider.chatChunks", () => {
         // Prompt matches the wiring: no note-tools guidance when they're off.
         expect(options.systemPrompt).not.toContain("load_skill");
         expect(options.systemPrompt).toContain("do not have access to the user's notes");
+    });
+
+    // A caller with no opinion gets no note access, the same reading `base_provider` gives an
+    // absent flag — so what a request leaves unsaid means one thing across every provider. This
+    // used to go the other way here, handing the whole tree to anything that simply did not ask.
+    it("omits note-tools wiring when the chat says nothing about them", async () => {
+        scriptAgent([successResult()]);
+        const provider = new ClaudeAgentProvider();
+        await collect(provider.chatChunks([{ role: "user", content: "hi" }], {}));
+
+        const options = queryMock.mock.calls[0][0].options;
+        expect(options.mcpServers).toBeUndefined();
+        expect(createMcpServerMock).not.toHaveBeenCalled();
+        expect(options.allowedTools).toEqual([]);
+        expect(options.systemPrompt).not.toContain("load_skill");
     });
 
     it("logs a diagnostic when the in-process MCP bridge fails to connect", async () => {
@@ -543,12 +839,18 @@ describe("ClaudeAgentProvider.chatChunks", () => {
         expect(queryMock).not.toHaveBeenCalled();
     });
 
-    it("exposes the subscription model list, zero pricing, and no chat() implementation", () => {
+    it("exposes only Claude Code's default offline, zero pricing, and no chat() implementation", () => {
         const provider = new ClaudeAgentProvider();
-        const models = provider.getAvailableModels();
-        expect(models.some(m => m.id === "claude-sonnet-5" && m.isDefault)).toBe(true);
-        expect(provider.getModelPricing("claude-sonnet-5")).toEqual(expect.objectContaining({ input: 0, output: 0 }));
+        expect(provider.getAvailableModels()).toEqual([
+            { id: "default", name: "Default", pricing: { input: 0, output: 0 }, isDefault: true, isSubscription: true }
+        ]);
+        // Any model the price table knows is free on the subscription, as is the default.
+        expect(provider.getModelPricing("claude-sonnet-5-5")).toEqual({ input: 0, output: 0 });
+        expect(provider.getModelPricing("default")).toEqual({ input: 0, output: 0 });
+        // A long-context variant prices like its base model, not as an unknown.
+        expect(provider.getModelPricing("claude-opus-4-8[1m]")).toEqual(expect.objectContaining({ input: 0, output: 0 }));
         expect(provider.getModelPricing("no-such-model")).toBeUndefined();
+        expect(provider.getModelPricing("no-such-model[1m]")).toBeUndefined();
         expect(() => provider.chat()).toThrow(/chatChunks/);
     });
 
@@ -746,7 +1048,7 @@ describe("ClaudeAgentProvider.chatChunks", () => {
             ] }
         ], {}));
 
-        const message = await drainPrompt(queryMock.mock.calls[0][0].prompt);
+        const message = drainPrompt(queryMock.mock.calls[0][0].prompt);
         expect(message.content).toEqual([
             { type: "image", source: { type: "base64", media_type: "image/png", data: "AQ==" } },
             { type: "text", text: "[attached image]" },
@@ -761,7 +1063,7 @@ describe("ClaudeAgentProvider.chatChunks", () => {
         await collect(provider.chatChunks([
             { role: "user", content: [{ type: "text", text: "line one" }, { type: "text", text: "line two" }] }
         ], {}));
-        expect(queryMock.mock.calls[0][0].prompt).toBe("line one\nline two");
+        expect(promptText(queryMock.mock.calls[0][0].prompt)).toBe("line one\nline two");
     });
 
     it("creates the isolating .git marker only when it is absent", async () => {
@@ -785,6 +1087,73 @@ describe("ClaudeAgentProvider.chatChunks", () => {
         expect(fs.statSync(path.join(agentDir, ".git", "HEAD")).mtimeMs).toBe(headBefore);
     });
 
+    it("switches models on the live session instead of respawning it", async () => {
+        const provider = new ClaudeAgentProvider();
+        const config = { chatNoteId: "note-model" };
+        scriptAgentSession([
+            [textDelta("a"), successResult("sess-M")],
+            [textDelta("b"), successResult("sess-M")]
+        ]);
+
+        await collect(provider.chatChunks([{ role: "user", content: "q1" }], { ...config, model: "claude-sonnet-5" }));
+        await collect(provider.chatChunks([
+            { role: "user", content: "q1" },
+            { role: "assistant", content: "a" },
+            { role: "user", content: "q2" }
+        ], { ...config, model: "claude-haiku-4-5-20251001" }));
+
+        // setModel is a streaming-input-only control: it is why a model change
+        // costs ~0 ms instead of a cold start.
+        expect(queryMock).toHaveBeenCalledTimes(1);
+        expect(setModelMock).toHaveBeenCalledExactlyOnceWith("claude-haiku-4-5-20251001");
+    });
+
+    it.each([
+        [ "note tools", { enableNoteTools: true }, { enableNoteTools: false } ],
+        [ "web search", {}, { enableWebSearch: true } ],
+        [ "extended thinking", {}, { enableExtendedThinking: true } ]
+    ])("starts a new session when %s, fixed at construction, changes", async (_option, before, after) => {
+        const provider = new ClaudeAgentProvider();
+        const config = { chatNoteId: "note-fixed" };
+        scriptAgent([textDelta("a"), successResult("sess-F")]);
+        await collect(provider.chatChunks([{ role: "user", content: "q1" }], { ...config, ...before }));
+
+        // The option is wired into query()'s options and can't be changed on a
+        // live session, so this must build a new one (and retire the old).
+        scriptAgent([textDelta("b"), successResult("sess-F2")]);
+        await collect(provider.chatChunks([
+            { role: "user", content: "q1" },
+            { role: "assistant", content: "a" },
+            { role: "user", content: "q2" }
+        ], { ...config, ...after }));
+
+        expect(queryMock).toHaveBeenCalledTimes(2);
+        expect(closeMock).toHaveBeenCalled();
+    });
+
+    it("closes the session after an aborted turn rather than reusing a half-finished one", async () => {
+        const controller = new AbortController();
+        const provider = new ClaudeAgentProvider();
+        const config = { chatNoteId: "note-abort" };
+
+        // The turn is cancelled mid-stream, so the session's real state is
+        // unknown — it must not be handed to the next turn.
+        queryMock.mockImplementation(() => makeQuery([textDelta("partial"), successResult("sess-X")]));
+        const chunks = await collect(provider.chatChunks(
+            [{ role: "user", content: "q" }],
+            config,
+            (controller.abort(), controller.signal)
+        ));
+
+        expect(chunks).toEqual([]);
+        expect(closeMock).not.toHaveBeenCalled(); // nothing was started to close
+
+        // A later turn starts a fresh session rather than resuming.
+        scriptAgent([textDelta("ok"), successResult("sess-Y")]);
+        await collect(provider.chatChunks([{ role: "user", content: "q" }], config));
+        expect(queryMock).toHaveBeenCalledTimes(1);
+    });
+
     it("evicts the oldest chat-note mapping once the session cap is exceeded", async () => {
         const provider = new ClaudeAgentProvider();
 
@@ -796,6 +1165,11 @@ describe("ClaudeAgentProvider.chatChunks", () => {
             scriptAgent([textDelta("r"), successResult(`sess-${i}`)]);
             await collect(provider.chatChunks([{ role: "user", content: "q" }], { chatNoteId: `filler-${i}` }));
         }
+
+        // This test is about the chat-note → session-id map, not the warm
+        // subprocess pool; drop the warm sessions so both follow-ups have to
+        // start a query and reveal what they would resume.
+        resetClaudeSessionPoolForTests();
 
         // Despite a perfectly matching transcript, the victim can no longer resume.
         scriptAgent([successResult()]);
@@ -817,41 +1191,305 @@ describe("ClaudeAgentProvider.chatChunks", () => {
         const fillerCall = queryMock.mock.calls[queryMock.mock.calls.length - 1][0];
         expect(fillerCall.options.resume).toBe("sess-199");
     });
+
+    it("closes a session whose stream failed mid-turn instead of handing it to the next turn", async () => {
+        const provider = new ClaudeAgentProvider();
+        const config = { chatNoteId: "note-broken" };
+        const followUp = [
+            { role: "user" as const, content: "q1" },
+            { role: "assistant" as const, content: "a" },
+            { role: "user" as const, content: "q2" }
+        ];
+        // One stream: the first turn completes, the second fails partway.
+        queryMock.mockImplementation(() => Object.assign((async function* () {
+            yield textDelta("a");
+            yield successResult("sess-B");
+            yield textDelta("partial");
+            throw new Error("stream broke");
+        })(), { setModel: setModelMock, close: closeMock }));
+        await collect(provider.chatChunks([{ role: "user", content: "q1" }], config));
+
+        const failed = await collect(provider.chatChunks(followUp, config));
+        expect(failed.some(c => c.type === "error")).toBe(true);
+        expect(closeMock).toHaveBeenCalledTimes(1);
+
+        // A retry on the same history starts a new query.
+        scriptAgent([textDelta("b"), successResult("sess-B")]);
+        const retried = await collect(provider.chatChunks(followUp, config));
+        expect(queryMock).toHaveBeenCalledTimes(2);
+        expect(retried).toContainEqual({ type: "text", content: "b" });
+    });
+
+    it("starts a new session after the agent's stream ended mid-turn", async () => {
+        const provider = new ClaudeAgentProvider();
+        const config = { chatNoteId: "note-ended" };
+        scriptAgent([textDelta("cut off")]);
+        const chunks = await collect(provider.chatChunks([{ role: "user", content: "q" }], config));
+        expect(chunks).toContainEqual({ type: "text", content: "cut off" });
+
+        scriptAgent([textDelta("fresh"), successResult()]);
+        await collect(provider.chatChunks([{ role: "user", content: "q" }], config));
+        expect(queryMock).toHaveBeenCalledTimes(2);
+    });
+
+    it("keeps to the warm-session cap by closing idle sessions behind a busy oldest one", () => {
+        const fakeSession = (): ClaudeSession => ({
+            query: { close: vi.fn() } as unknown as ClaudeSession["query"],
+            input: new Pushable(),
+            fingerprint: "",
+            closed: false,
+            busy: false
+        });
+        const busy = fakeSession();
+        rememberWarmSession("busy", busy);
+        const idle: ClaudeSession[] = [];
+        for (let i = 0; i < MAX_WARM_SESSIONS; i++) {
+            const session = fakeSession();
+            rememberWarmSession(`idle-${i}`, session);
+            releaseSession(`idle-${i}`, session);
+            idle.push(session);
+        }
+
+        expect(busy.closed).toBe(false);
+        expect(idle.map(s => s.closed)).toEqual([true, ...Array(MAX_WARM_SESSIONS - 1).fill(false)]);
+    });
 });
 
 describe("generateTitle", () => {
     beforeEach(() => {
         queryMock.mockReset();
+        errorLogMock.mockReset();
+        infoLogMock.mockReset();
+        resetClaudeSessionPoolForTests();
+        closeMock.mockClear();
     });
 
-    it("returns the agent's one-shot result with surrounding quotes stripped", async () => {
-        scriptAgent([{ ...successResult(), result: '"Meeting Notes Summary"' }]);
-        const provider = new ClaudeAgentProvider();
-        await expect(provider.generateTitle("summarize my meeting notes")).resolves.toBe("Meeting Notes Summary");
+    it("names chats in one shared session on the cheap model, one title at a time", async () => {
+        let inFlight = 0;
+        let maxInFlight = 0;
+        const answered: string[] = [];
+        const pushed = scriptTitleAgent(async prompt => {
+            inFlight++;
+            maxInFlight = Math.max(maxInFlight, inFlight);
+            await new Promise(resolve => setTimeout(resolve, 5));
+            inFlight--;
+            const name = prompt.slice(prompt.lastIndexOf("\n") + 1);
+            answered.push(name);
+            return [textDelta("streamed noise"), titleResult(`  "${name.toUpperCase()} notes"  `)];
+        });
 
+        const provider = new ClaudeAgentProvider();
+        await expect(Promise.all([provider.generateTitle("a"), provider.generateTitle("b"), provider.generateTitle("c")]))
+            .resolves.toEqual(["A notes", "B notes", "C notes"]);
+
+        expect(answered).toEqual(["a", "b", "c"]);
+        expect(maxInFlight).toBe(1);
+        await vi.waitFor(() => expect(pushed).toEqual([
+            buildTitlePrompt("a"), "/clear", buildTitlePrompt("b"), "/clear", buildTitlePrompt("c"), "/clear"
+        ]));
+        expect(queryMock).toHaveBeenCalledTimes(1);
         const options = queryMock.mock.calls[0][0].options;
-        expect(options.maxTurns).toBe(1);
-        expect(options.persistSession).toBe(false);
+        expect(options).toMatchObject({ model: "claude-haiku-4-5-20251001", maxTurns: 1, persistSession: false });
+        expect(options.mcpServers).toBeUndefined();
+        expect(closeMock).not.toHaveBeenCalled();
     });
 
-    it("returns an empty string when the agent fails", async () => {
-        queryMock.mockImplementation(() => (async function* () {
-            throw new Error("not logged in");
-            yield undefined;
-        })());
-        const provider = new ClaudeAgentProvider();
-        await expect(provider.generateTitle("hello")).resolves.toBe("");
+    it("sends the shared title prompt, which tells the agent to ignore earlier titles", async () => {
+        const prompts: string[] = [];
+        scriptTitleAgent(async prompt => {
+            prompts.push(prompt);
+            return [titleResult("Title")];
+        });
+
+        await new ClaudeAgentProvider().generateTitle("x".repeat(600));
+
+        expect(prompts).toEqual([buildTitlePrompt("x".repeat(600))]);
+        expect(prompts[0]).toContain("earlier messages in this conversation do not apply");
     });
 
-    it("skips non-result messages and returns empty on a non-success result", async () => {
-        scriptAgent([textDelta("streamed noise"), { ...successResult(), result: "The Title" }]);
-        const provider = new ClaudeAgentProvider();
-        await expect(provider.generateTitle("hello")).resolves.toBe("The Title");
+    it("states the five-word limit with example titles in the system prompt, since /clear leaves none in the history", async () => {
+        scriptTitleAgent(async () => [titleResult("Title")]);
 
-        scriptAgent([{ ...successResult(), subtype: "error_during_execution", is_error: true, errors: [] }]);
-        await expect(provider.generateTitle("hello")).resolves.toBe("");
+        await new ClaudeAgentProvider().generateTitle("hi");
+
+        const systemPrompt: string = queryMock.mock.calls[0][0].options.systemPrompt;
+        expect(systemPrompt).toContain("at most five words");
+        const examples = [...systemPrompt.matchAll(/"([^"]+)"/g)].map(match => match[1]).filter(text => /^[A-Z]/.test(text) && text.includes(" "));
+        expect(examples.length).toBeGreaterThanOrEqual(2);
+        for (const example of examples) {
+            expect(example.split(/\s+/).length).toBeLessThanOrEqual(5);
+        }
+    });
+
+    it("empties the session with /clear after a title, without holding that title back", async () => {
+        let releaseClear = () => {};
+        const gate = new Promise<void>(resolve => {
+            releaseClear = resolve;
+        });
+        const pushed = scriptTitleAgent(
+            async prompt => [titleResult(prompt.slice(prompt.lastIndexOf("\n") + 1).toUpperCase())],
+            async () => {
+                await gate;
+                return clearedMessages();
+            }
+        );
+        const provider = new ClaudeAgentProvider();
+
+        await expect(provider.generateTitle("a")).resolves.toBe("A");
+        const second = provider.generateTitle("b");
+        await vi.waitFor(() => expect(pushed).toEqual([buildTitlePrompt("a"), "/clear"]));
+
+        releaseClear();
+        await expect(second).resolves.toBe("B");
+        expect(pushed.slice(0, 3)).toEqual([buildTitlePrompt("a"), "/clear", buildTitlePrompt("b")]);
+        expect(queryMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("keeps one session however many titles it answers", async () => {
+        scriptTitleAgent(async () => [titleResult("Title")]);
+        const provider = new ClaudeAgentProvider();
+
+        for (let i = 0; i < MAX_TITLES_PER_SESSION + 5; i++) {
+            await expect(provider.generateTitle("hi")).resolves.toBe("Title");
+        }
+
+        expect(queryMock).toHaveBeenCalledTimes(1);
+        expect(closeMock).not.toHaveBeenCalled();
+    });
+
+    it("replaces the title session when a title or a /clear fails, or its stream ended", async () => {
+        let clears = 0;
+        scriptTitleAgent(async prompt => {
+            if (prompt.endsWith("boom")) {
+                throw new Error("agent crashed");
+            }
+            if (prompt.endsWith("quit")) {
+                return null;
+            }
+            return [titleResult("Title")];
+        }, async () => {
+            clears++;
+            if (clears === 1) {
+                throw new Error("clear crashed");
+            }
+            return clears === 2 ? null : clearedMessages();
+        });
+        const provider = new ClaudeAgentProvider();
+
+        // A /clear that throws closes the session, and the next title starts another.
+        await expect(provider.generateTitle("hi")).resolves.toBe("Title");
+        await expect(provider.generateTitle("hi")).resolves.toBe("Title");
+        expect(queryMock).toHaveBeenCalledTimes(2);
+        expect(closeMock).toHaveBeenCalledTimes(1);
+        expect(infoLogMock).toHaveBeenCalledWith(expect.stringContaining("clear crashed"));
+
+        // A /clear whose stream ends closes the session too.
+        await expect(provider.generateTitle("hi")).resolves.toBe("Title");
+        expect(queryMock).toHaveBeenCalledTimes(3);
+
+        // Failed: the session is closed, the failure logged, and the next title starts another.
+        await expect(provider.generateTitle("boom")).resolves.toBe("");
+        expect(errorLogMock).toHaveBeenCalledWith(expect.stringContaining("agent crashed"));
+        await expect(provider.generateTitle("hi")).resolves.toBe("Title");
+        expect(queryMock).toHaveBeenCalledTimes(4);
+
+        // Ended: a stream that stops before its result yields no title, and the next title starts another.
+        await expect(provider.generateTitle("quit")).resolves.toBe("");
+        await expect(provider.generateTitle("hi")).resolves.toBe("Title");
+        expect(queryMock).toHaveBeenCalledTimes(5);
+    });
+
+    it("gives up on a title or a /clear that gets no reply in time, so later titles still run", async () => {
+        vi.useFakeTimers();
+        try {
+            const never = new Promise<null>(() => {});
+            scriptTitleAgent(async prompt => (prompt.endsWith("hang") ? never : [titleResult("Title")]), async () => never);
+            const provider = new ClaudeAgentProvider();
+
+            const hung = provider.generateTitle("hang");
+            await vi.advanceTimersByTimeAsync(TITLE_TIMEOUT_MS);
+            await expect(hung).resolves.toBe("");
+            expect(errorLogMock).toHaveBeenCalledWith(expect.stringContaining("no reply"));
+
+            const answered = provider.generateTitle("hi");
+            await vi.advanceTimersByTimeAsync(0);
+            await expect(answered).resolves.toBe("Title");
+            const next = provider.generateTitle("hi");
+            await vi.advanceTimersByTimeAsync(TITLE_TIMEOUT_MS);
+            await expect(next).resolves.toBe("Title");
+
+            expect(queryMock).toHaveBeenCalledTimes(3);
+            expect(closeMock).toHaveBeenCalledTimes(2);
+        } finally {
+            // The last title's /clear hangs as well; let it time out so the next test's titles can run.
+            await vi.advanceTimersByTimeAsync(TITLE_TIMEOUT_MS);
+            vi.useRealTimers();
+        }
+    }, 5000);
+
+    it("keeps the session after an unsuccessful result, which leaves it in a known state", async () => {
+        scriptTitleAgent(async prompt => (prompt.endsWith("fail")
+            ? [{ ...successResult(), subtype: "error_during_execution", is_error: true, errors: [] }]
+            : [titleResult("Title")]));
+        const provider = new ClaudeAgentProvider();
+
+        await expect(provider.generateTitle("fail")).resolves.toBe("");
+        await expect(provider.generateTitle("hi")).resolves.toBe("Title");
+
+        expect(queryMock).toHaveBeenCalledTimes(1);
+        expect(closeMock).not.toHaveBeenCalled();
+    });
+
+    it("returns an empty title and logs when the agent cannot start", async () => {
+        resolveClaudeBinaryMock.mockRejectedValueOnce(new Error("claude not found"));
+
+        await expect(new ClaudeAgentProvider().generateTitle("hi")).resolves.toBe("");
+        expect(errorLogMock).toHaveBeenCalledWith(expect.stringContaining("claude not found"));
     });
 });
+
+/**
+ * A title session: Claude Code in streaming input mode, answering each title
+ * prompt pushed onto its input with what `reply` returns for its text, and each
+ * `/clear` with what `clear` returns. `null` ends the stream, as a process that
+ * exits does. Returns the texts pushed, in order.
+ */
+function scriptTitleAgent(
+    reply: (prompt: string) => Promise<unknown[] | null>,
+    clear: () => Promise<unknown[] | null> = async () => clearedMessages()
+): string[] {
+    type Pushed = { message: { content: { text: string }[] } };
+    const pushed: string[] = [];
+    queryMock.mockImplementation(({ prompt }: { prompt: string | AsyncIterable<Pushed> }) => {
+        const generator = (async function* () {
+            const input = typeof prompt === "string" ? [prompt] : prompt;
+            for await (const message of input) {
+                const text = typeof message === "string" ? message : message.message.content.map(block => block.text).join("");
+                pushed.push(text);
+                const messages = await (text === "/clear" ? clear() : reply(text));
+                if (!messages) {
+                    return;
+                }
+                yield* messages;
+            }
+        })();
+        return Object.assign(generator, { setModel: setModelMock, close: closeMock });
+    });
+    return pushed;
+}
+
+/** What Claude Code streams for a `/clear`, as recorded from CLI 2.1.287. */
+function clearedMessages() {
+    return [
+        { type: "conversation_reset", trigger: "clear", session_id: "sess-1", new_conversation_id: "conv-2" },
+        { type: "system", subtype: "init", session_id: "sess-2" },
+        { ...successResult("sess-2"), result: "" }
+    ];
+}
+
+function titleResult(title: string) {
+    return { ...successResult(), result: title };
+}
 
 describe("transcript helpers", () => {
     it("hashTranscript is stable across content shapes and sensitive to edits", () => {
@@ -879,35 +1517,48 @@ describe("transcript helpers", () => {
 });
 
 describe("buildSubscriptionModelList", () => {
-    const curated = [
-        { id: "claude-sonnet-5", name: "Claude Sonnet 5", pricing: { input: 0, output: 0 }, contextWindow: 1000000, isDefault: true, isSubscription: true },
-        { id: "claude-opus-4-6", name: "Claude Opus 4.6", pricing: { input: 0, output: 0 }, contextWindow: 1000000, isLegacy: true, isSubscription: true },
-        { id: "claude-haiku-4-5-20251001", name: "Claude Haiku 4.5", pricing: { input: 0, output: 0 }, contextWindow: 200000, isSubscription: true }
-    ];
+    const prices = {
+        "claude-opus-5-5": { input: 5, output: 25, ctx: 1000000 },
+        "claude-sonnet-5": { input: 3, output: 15, ctx: 1000000 },
+        "claude-haiku-4-5-20251001": { input: 1, output: 5, ctx: 200000 }
+    };
 
-    it("resolves aliases to canonical ids, dedupes, and keeps curated metadata", () => {
-        const merged = buildSubscriptionModelList([
+    it("resolves aliases to canonical ids, dedupes, and takes the context window from the price table", () => {
+        const models = buildSubscriptionModelList([
             { value: "sonnet", resolvedModel: "claude-sonnet-5", displayName: "Sonnet 5" },
             { value: "claude-sonnet-5", displayName: "Sonnet 5 (again)" }, // dup of the resolved alias → dropped
-            { value: "claude-opus-4-6", displayName: "Opus 4.6" }
-        ], curated);
+            { value: "claude-haiku-4-5-20251001", displayName: "Haiku 4.5" },
+            { value: "claude-fable-9" }
+        ], prices);
 
-        expect(merged.map(m => m.id)).toEqual(["claude-sonnet-5", "claude-opus-4-6"]);
-        // The CLI's display name wins; curated flags/context window survive.
-        expect(merged[0]).toMatchObject({ name: "Sonnet 5", isDefault: true, isSubscription: true, contextWindow: 1000000, pricing: { input: 0, output: 0 } });
-        expect(merged[1]).toMatchObject({ id: "claude-opus-4-6", isLegacy: true });
-        // Haiku is curated but absent from the live catalog → dropped.
-        expect(merged.some(m => m.id === "claude-haiku-4-5-20251001")).toBe(false);
+        // Claude Code's order and names; the subscription makes every row free, whatever the API costs.
+        expect(models).toEqual([
+            { id: "claude-sonnet-5", name: "Sonnet 5", contextWindow: 1000000, pricing: { input: 0, output: 0 }, isSubscription: true, isDefault: true },
+            { id: "claude-haiku-4-5-20251001", name: "Haiku 4.5", contextWindow: 200000, pricing: { input: 0, output: 0 }, isSubscription: true },
+            // A model the price table has never heard of keeps its id as its name and has no context window.
+            { id: "claude-fable-9", name: "claude-fable-9", contextWindow: undefined, pricing: { input: 0, output: 0 }, isSubscription: true }
+        ]);
     });
 
-    it("passes through unknown models with subscription invariants and no pricing/context window", () => {
-        const merged = buildSubscriptionModelList([
+    it("flags the model the `default` alias resolves to, without listing the alias itself", () => {
+        const models = buildSubscriptionModelList([
+            { value: "default", resolvedModel: "claude-opus-5-5", displayName: "Default (recommended)" },
             { value: "sonnet", resolvedModel: "claude-sonnet-5", displayName: "Sonnet 5" },
-            { value: "claude-fable-9", displayName: "Claude Fable 9" }
-        ], curated);
+            { value: "opus", resolvedModel: "claude-opus-5-5", displayName: "Opus 5.5" }
+        ], prices);
 
-        const fable = merged.find(m => m.id === "claude-fable-9");
-        expect(fable).toEqual({ id: "claude-fable-9", name: "Claude Fable 9", contextWindow: undefined, isSubscription: true, pricing: { input: 0, output: 0 } });
+        expect(models.map(m => m.name)).toEqual(["Sonnet 5", "Opus 5.5"]);
+        expect(models.filter(m => m.isDefault).map(m => m.id)).toEqual(["claude-opus-5-5"]);
+    });
+
+    it("gives a long-context id the context window of its base model when the table lacks the variant", () => {
+        const [variant] = buildSubscriptionModelList([{ value: "sonnet[1m]", resolvedModel: "claude-sonnet-5[1m]" }], prices);
+        expect(variant).toMatchObject({ id: "claude-sonnet-5[1m]", contextWindow: 1000000, isDefault: true });
+    });
+
+    it("lists nothing for a catalog that holds only the default alias", () => {
+        expect(buildSubscriptionModelList([], prices)).toEqual([]);
+        expect(buildSubscriptionModelList([{ value: "default", resolvedModel: "claude-sonnet-5" }], prices)).toEqual([]);
     });
 });
 
@@ -934,8 +1585,8 @@ describe("ClaudeAgentProvider.listModels", () => {
 
         expect(models.map(m => m.id)).toEqual(["claude-sonnet-5", "claude-fable-9"]);
         expect(models.every(m => m.isSubscription)).toBe(true);
-        // Curated models the CLI didn't report are gone (unlike getAvailableModels).
-        expect(models.some(m => m.id === "claude-haiku-4-5-20251001")).toBe(false);
+        // The committed price table supplies the context window.
+        expect(models[0].contextWindow).toBe(1000000);
 
         // The probe uses a streaming prompt that yields nothing — never a string,
         // so no user turn (and no tokens) is sent — capped at a single turn.
@@ -943,6 +1594,21 @@ describe("ClaudeAgentProvider.listModels", () => {
         expect(typeof prompt).not.toBe("string");
         expect(prompt[Symbol.asyncIterator]).toBeTypeOf("function");
         expect(options.maxTurns).toBe(1);
+    });
+
+    it("prices the models the probe listed, and names them in the usage of a turn that runs on one", async () => {
+        scriptSupportedModels([{ value: "claude-fable-9", displayName: "Claude Fable 9" }]);
+        const provider = new ClaudeAgentProvider();
+        // The price table has never heard of it, so only the probe makes it a subscription model.
+        expect(provider.getModelPricing("claude-fable-9")).toBeUndefined();
+        await provider.listModels();
+        expect(provider.getModelPricing("claude-fable-9")).toEqual({ input: 0, output: 0 });
+        expect(provider.getModelPricing("no-such-model")).toBeUndefined();
+
+        scriptAgent([successResult()]);
+        const chunks = await collect(provider.chatChunks([{ role: "user", content: "hi" }], { model: "claude-fable-9" }));
+        const usage = chunks.find(c => c.type === "usage");
+        expect(usage?.type === "usage" ? usage.usage.model : undefined).toBe("Claude Fable 9");
     });
 
     it("serves the cached list on the next call without re-spawning", async () => {
@@ -1095,7 +1761,16 @@ describe("ClaudeAgentProvider.recommendedModelIds", () => {
                 .map(id => ({ id, name: id }))
         );
         expect([...ids].sort()).toEqual([
-            "claude-fable-5", "claude-haiku-4-5-20251001", "claude-opus-4-8", "claude-sonnet-5"
+            "claude-haiku-4-5-20251001", "claude-opus-4-8", "claude-sonnet-5"
         ]);
+    });
+
+    it("ranks long-context ids under their base model so they are recommended too", () => {
+        // `claude-opus-4-8[1m]` doesn't parse as a family/version on its own; unranked
+        // it would be left out even though it is the only Opus row Claude Code offers.
+        const ids = new ClaudeAgentProvider().recommendedModelIds(
+            ["claude-opus-4-8[1m]", "claude-opus-4-7", "claude-sonnet-5"].map(id => ({ id, name: id }))
+        );
+        expect([...ids].sort()).toEqual(["claude-opus-4-8[1m]", "claude-sonnet-5"]);
     });
 });

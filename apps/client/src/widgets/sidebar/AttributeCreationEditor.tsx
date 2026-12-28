@@ -13,7 +13,9 @@ import FormAutocomplete from "../react/FormAutocomplete";
 import Icon from "../react/Icon";
 import NoteAutocomplete from "../react/NoteAutocomplete";
 import AttributeEditorOverlay from "./AttributeEditorOverlay";
-import { resolveValueField, TARGET_NOTE_OPTS } from "./AttributeValueEditor";
+import {
+    DateTimeField, isDateTimeType, resolveValueField, TARGET_NOTE_OPTS
+} from "./AttributeValueEditor";
 
 interface AttributeCreationEditorProps {
     /** The note the attribute is created on, read for the definition that types the value field. */
@@ -59,7 +61,7 @@ export default function AttributeCreationEditor({ note, attribute, onCommit, onR
 
     const suggestNames = useCallback((query: string) => fetchAttributeNames(kind, query), [ kind ]);
     const renderNameSuggestion = useCallback(
-        (suggestion: string) => <AttributeNameSuggestion type={kind} name={suggestion} />, [ kind ]);
+        (suggestion: string, query: string) => <AttributeNameSuggestion type={kind} name={suggestion} query={query} />, [ kind ]);
 
     // What the name as it stands would be typed as, so a name with a definition behind it gets its
     // field the moment the name settles — type `due`, and the value side becomes its date picker.
@@ -160,6 +162,14 @@ export default function AttributeCreationEditor({ note, attribute, onCommit, onR
                         opts={TARGET_NOTE_OPTS}
                         noteIdChanged={(noteId) => {
                             attribute.value = noteId ?? "";
+                        }}
+                    />
+                ) : typed && isDateTimeType(typed.labelType) ? (
+                    <DateTimeField
+                        labelType={typed.labelType}
+                        initialValue={attribute.value}
+                        onChange={(value) => {
+                            attribute.value = value;
                         }}
                     />
                 ) : typed && (

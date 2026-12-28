@@ -1,5 +1,7 @@
+import cookieParser from "cookie-parser";
 import { doubleCsrf } from "csrf-csrf";
 import type { NextFunction, Request, Response } from "express";
+import type { IncomingMessage } from "http";
 
 import { isInternalElectronRequest } from "../services/electron_request.js";
 import sessionSecret from "../services/session_secret.js";
@@ -17,10 +19,44 @@ const doubleCsrfUtilities = doubleCsrf({
         httpOnly: true
     },
     cookieName: CSRF_COOKIE_NAME,
-    getSessionIdentifier: (req) => req.session.id
+    getSessionIdentifier: (req) => req.session.id,
+    // Browser form submissions cannot set custom headers. Keep the existing header
+    // transport for XHR/API calls, and accept the same token in a URL-encoded form
+    // body so state-changing navigations can follow an OIDC redirect without CORS.
+    getCsrfTokenFromRequest: (req) => {
+        const headerToken = req.headers["x-csrf-token"];
+        if (typeof headerToken === "string") {
+            return headerToken;
+        }
+
+        if (req.is("application/x-www-form-urlencoded")) {
+            const bodyToken = req.body?.["x-csrf-token"];
+            return typeof bodyToken === "string" ? bodyToken : undefined;
+        }
+
+        return undefined;
+    }
 });
 
 export const { generateCsrfToken } = doubleCsrfUtilities;
+
+const parseCookies = cookieParser();
+
+/**
+ * Whether a token is the page's CSRF token for the request that opened a WebSocket, checked like
+ * `doubleCsrfProtection` checks a request header: against its cookie and its session.
+ */
+export function isValidCsrfToken(req: IncomingMessage, token: unknown): boolean {
+    if (typeof token !== "string" || !token) {
+        return false;
+    }
+
+    const view = Object.assign(Object.create(req), {
+        headers: { ...req.headers, "x-csrf-token": token }
+    }) as Request;
+    parseCookies(view, {} as Response, () => {});
+    return doubleCsrfUtilities.validateRequest(view);
+}
 
 // Skip CSRF validation only for requests dispatched via the `trilium-app://`
 // custom protocol from our own renderer — Express sessions don't round-trip

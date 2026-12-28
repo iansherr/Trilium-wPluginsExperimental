@@ -1,9 +1,23 @@
-import { type AttributeRow, dayjs, formatLogMessage } from "@triliumnext/commons";
-import type { BackendApi as PublicBackendApi, ScriptBNote as PublicScriptBNote } from "@triliumnext/commons/src/lib/script_api.js";
-import type { Request, Response } from "express";
+import {
+    type AttributeRow, dayjs, formatLogMessage, getScriptSourceNoteId, type NotificationApi,
+    type NotificationChannelDelivery, type NotificationChannelPayload, type NotificationInput,
+    type NotificationPatch, type TransientNotification, type TransientNotificationInput,
+    type TriliumNotification
+} from "@triliumnext/commons";
+import type {
+    ReminderFields, ReminderInfo, ReminderOccurrenceInfo, ReminderSearchParams
+} from "@triliumnext/commons/src/lib/reminders/api.js";
+import type {
+    BackendApi as PublicBackendApi, ScriptAppInfo, ScriptBAttachment, ScriptBEtapiToken,
+    ScriptBNote as PublicScriptBNote, ScriptBOption, ScriptChannelDelivery, ScriptChannelPayload,
+    ScriptNotification, ScriptNotificationApi, ScriptNotificationInput, ScriptNotificationPatch,
+    ScriptReminder, ScriptReminderInput, ScriptReminderOccurrence, ScriptReminderSearchParams,
+    ScriptRequest, ScriptResponse, ScriptSearchParams, ScriptSecretBinding, ScriptSecretRequest,
+    ScriptSecretResponse, ScriptSecretsApi as PublicScriptSecretsApi, ScriptSql,
+    ScriptTransientNotification, ScriptTransientNotificationInput
+} from "@triliumnext/commons/src/lib/script_api.js";
 import AbstractBeccaEntity from "../becca/entities/abstract_becca_entity";
 import Becca from "../becca/becca-interface";
-import * as cheerio from "cheerio";
 import * as htmlParser from "node-html-parser";
 import xml2js from "xml2js";
 import branchService from "./branches";
@@ -16,7 +30,7 @@ import type BAttachment from "../becca/entities/battachment.js";
 import type BAttribute from "../becca/entities/battribute.js";
 import type BBranch from "../becca/entities/bbranch.js";
 import type BEtapiToken from "../becca/entities/betapi_token.js";
-import type BNote from "../becca/entities/bnote.js";
+import BNote from "../becca/entities/bnote.js";
 import type BOption from "../becca/entities/boption.js";
 import type BRevision from "../becca/entities/brevision.js";
 import appInfo from "./app_info.js";
@@ -26,10 +40,19 @@ import { getBackup } from "./backup.js";
 import cloningService from "./cloning.js";
 import config from "./config.js";
 import dateNoteService from "./date_notes.js";
+import {
+    createScriptSecretsApi, type ScriptSecretRun, type ScriptSecretsApi, type SecretBinding,
+    type SecretRequest, type SecretResponse
+} from "./keyring/script_secrets.js";
 import log, { getLog } from "./log.js";
 import noteService from "./notes.js";
+import { createScriptNotificationApi } from "./notifications/script_api.js";
 import optionsService from "./options.js";
+import {
+    createReminder, findReminders, listReminders, removeReminder
+} from "./reminders/api.js";
 import searchService from "./search/services/search.js";
+import type { SearchParams as CoreSearchParams } from "./search/services/types.js";
 import SpacedUpdate from "./spaced_update.js";
 import specialNotesService from "./special_notes.js";
 import { getSql } from "./sql/index";
@@ -62,76 +85,21 @@ interface NoteAndBranch {
 }
 
 export interface Api {
-    /**
-     * Converts the given HTML string to Markdown.
-     *
-     * @param html - HTML content to convert
-     * @returns Markdown representation of the input HTML
-     */
     htmlToMarkdown(html: string): string;
 
-    /**
-     * Converts the given Markdown string to HTML.
-     *
-     * @param markdown - Markdown content to convert
-     * @returns HTML representation of the input Markdown
-     */
     markdownToHtml(markdown: string): string;
 
-    /**
-     * Note where the script execution started — the entry point of the current script bundle
-     * (in C terms, the file containing `main()`). When a script is spread across multiple code
-     * notes (descendant code notes loaded as modules via `require()`), every note in the
-     * bundle shares the same `startNote`, while {@link currentNote} differs per note.
-     * Messages from `api.log()` are grouped under this note.
-     *
-     * When a frontend script calls `api.runOnBackend()`, the frontend's `startNote` is
-     * preserved here; since that note may not be resolvable on the backend, this can be null.
-     */
     startNote?: BNote | null;
 
-    /**
-     * Note containing the source code that is currently executing (in C terms, `__FILE__`).
-     * Equal to {@link startNote} unless execution has moved into a descendant module note
-     * loaded via `require()`. Don't confuse this with the concept of the active note in
-     * the UI.
-     */
     currentNote: BNote;
 
-    /**
-     * Entity whose event triggered this execution; `undefined` when the run was not
-     * event-driven (e.g. started manually via "Execute script" or `note.executeScript()`).
-     *
-     * What it holds depends on the trigger:
-     * - `~runOnNoteCreation`, `~runOnNoteChange`, `~runOnNoteTitleChange`,
-     *   `~runOnNoteContentChange` — the affected note ({@link BNote});
-     * - `~runOnChildNoteCreation` — the newly created child note;
-     * - `~runOnAttributeCreation`, `~runOnAttributeChange` — the attribute;
-     * - `~runOnBranchCreation`, `~runOnBranchChange`, `~runOnBranchDeletion` — the branch;
-     * - scheduled scripts (`#run=backendStartup` / `#run=hourly` / `#run=daily`) — the
-     *   script note itself;
-     * - search scripts (`~searchScript`) — the search note.
-     */
     originEntity?: AbstractBeccaEntity<any> | null;
 
     // Note: these are optional here (unlike the gated public surface in
     // `@triliumnext/commons`, where they're required) because this interface types
     // *every* backend script, and they're only populated for custom request handlers.
-    /**
-     * Express request object. Only present when the script runs as a custom request
-     * handler (a note with the `#customRequestHandler` label invoked via `/custom/...`);
-     * `undefined` for every other backend script.
-     */
-    req?: Request;
-    /**
-     * Express response object — write the HTTP response here. Only present in custom
-     * request handlers; `undefined` otherwise.
-     */
-    res?: Response;
-    /**
-     * Capture groups from the `#customRequestHandler` regex that matched this request's
-     * URL, in order. Only present in custom request handlers.
-     */
+    req?: ScriptRequest;
+    res?: ScriptResponse;
     pathParams?: string[];
 
     /**
@@ -140,33 +108,19 @@ export interface Api {
      */
     axios: undefined;
 
-    /**
-     * day.js library for date manipulation. See {@link https://day.js.org} for documentation
-     */
     dayjs: typeof dayjs;
 
-    /**
-     * xml2js library for XML parsing. See {@link https://github.com/Leonidas-from-XIV/node-xml2js} for documentation
-     */
 
     xml2js: typeof xml2js;
 
     /**
-     * cheerio library for HTML parsing and manipulation. See {@link https://cheerio.js.org} for documentation
-     * @deprecated cheerio will be removed in a future version. Use api.htmlParser (node-html-parser) instead.
+     * @deprecated cheerio was deprecated in v0.103.0 and has now been removed.
+     * Use api.htmlParser (node-html-parser) instead.
      */
-    cheerio: typeof cheerio;
+    cheerio: undefined;
 
-    /**
-     * node-html-parser library for HTML parsing. See {@link https://github.com/piotr-nicol/node-html-parser} for documentation.
-     * This is the recommended replacement for cheerio.
-     */
     htmlParser: typeof htmlParser;
 
-    /**
-     * Instance name identifies particular Trilium instance. It can be useful for scripts
-     * if some action needs to happen on only one specific instance.
-     */
     getInstanceName(): string | null;
 
     getNote(noteId: string): BNote | null;
@@ -180,39 +134,22 @@ export interface Api {
     getOptions(): BOption[];
     getAttribute(attributeId: string): BAttribute | null;
 
-    /**
-     * This is a powerful search method - you can search by attributes and their values, e.g.:
-     * "#dateModified =* MONTH AND #log". See {@link https://triliumnext.github.io/Docs/Wiki/search.html} for full documentation for all options
-     */
     searchForNotes(query: string, searchParams: SearchParams): BNote[];
 
-    /**
-     * This is a powerful search method - you can search by attributes and their values, e.g.:
-     * "#dateModified =* MONTH AND #log". See {@link https://triliumnext.github.io/Docs/Wiki/search.html} for full documentation for all options
-     */
     searchForNote(query: string, searchParams: SearchParams): BNote | null;
 
-    /**
-     * Retrieves notes with given label name & value
-     *
-     * @param name - attribute name
-     * @param value - attribute value
-     */
+    createReminder(noteId: string, reminder: ReminderFields): ReminderInfo;
+
+    searchForReminders(range: string, params?: ReminderSearchParams): ReminderInfo[];
+
+    getReminders(noteId: string): ReminderInfo[];
+
+    removeReminder(target: ReminderInfo | string): boolean;
+
     getNotesWithLabel(name: string, value?: string): BNote[];
 
-    /**
-     * Retrieves first note with given label name & value
-     *
-     * @param name - attribute name
-     * @param value - attribute value
-     */
     getNoteWithLabel(name: string, value?: string): BNote | null;
 
-    /**
-     * If there's no branch between note and parent note, create one. Otherwise, do nothing. Returns the new or existing branch.
-     *
-     * @param prefix - if branch is created between note and parent note, set this prefix
-     */
     ensureNoteIsPresentInParent(
         noteId: string,
         parentNoteId: string,
@@ -221,33 +158,14 @@ export interface Api {
         branch: BBranch | null;
     };
 
-    /**
-     * If there's a branch between note and parent note, remove it. Otherwise, do nothing.
-     */
     ensureNoteIsAbsentFromParent(noteId: string, parentNoteId: string): void;
 
-    /**
-     * Based on the value, either create or remove branch between note and parent note.
-     *
-     * @param present - true if we want the branch to exist, false if we want it gone
-     * @param prefix - if branch is created between note and parent note, set this prefix
-     */
     toggleNoteInParent(present: true, noteId: string, parentNoteId: string, prefix: string): void;
 
-    /**
-     * Create text note. See also createNewNote() for more options.
-     */
     createTextNote(parentNoteId: string, title: string, content: string): NoteAndBranch;
 
-    /**
-     * Create data note - data in this context means object serializable to JSON. Created note will be of type 'code' and
-     * JSON MIME type. See also createNewNote() for more options.
-     */
     createDataNote(parentNoteId: string, title: string, content: {}): NoteAndBranch;
 
-    /**
-     * @returns object contains newly created entities note and branch
-     */
     createNewNote(params: NoteParams): NoteAndBranch;
 
     /**
@@ -269,141 +187,50 @@ export interface Api {
     logMessages: Record<string, string[]>;
     logSpacedUpdates: Record<string, SpacedUpdate>;
 
-    /**
-     * Log given message to trilium logs and log pane in UI.
-     * Accepts multiple arguments which are joined with spaces, similar to `console.log`.
-     */
     log(...args: unknown[]): void;
 
-    /**
-     * Returns root note of the calendar.
-     */
     getRootCalendarNote(): BNote | null;
 
-    /**
-     * Returns day note for given date. If such note doesn't exist, it is created.
-     *
-     * @method
-     * @param date in YYYY-MM-DD format
-     * @param rootNote - specify calendar root note, normally leave empty to use the default calendar
-     */
     getDayNote(date: string, rootNote?: BNote): BNote | null;
 
-    /**
-     * Returns today's day note. If such note doesn't exist, it is created.
-     *
-     * @param rootNote specify calendar root note, normally leave empty to use the default calendar
-     */
     getTodayNote(rootNote?: BNote): BNote | null;
 
-    /**
-     * Returns note for the first date of the week of the given date.
-     *
-     * @param date in YYYY-MM-DD format
-     * @param rootNote - specify calendar root note, normally leave empty to use the default calendar
-     */
     getWeekFirstDayNote(date: string, rootNote: BNote): BNote | null;
 
-    /**
-     * Returns week note for given date. If such a note doesn't exist, it is created.
-     *
-     * <p>
-     * If the calendar does not support week notes, this method will return `null`.
-     *
-     * @param date in YYYY-MM-DD format
-     * @param rootNote - specify calendar root note, normally leave empty to use the default calendar
-     * @return an existing or newly created week note, or `null` if the calendar does not support week notes.
-     */
     getWeekNote(date: string, rootNote: BNote): BNote | null;
 
-    /**
-     * Returns month note for given date. If such a note doesn't exist, it is created.
-     *
-     * @param date in YYYY-MM format
-     * @param rootNote - specify calendar root note, normally leave empty to use the default calendar
-     */
     getMonthNote(date: string, rootNote: BNote): BNote | null;
 
-    /**
-     * Returns quarter note for given date. If such a note doesn't exist, it is created.
-     *
-     * @param date in YYYY-MM format
-     * @param rootNote - specify calendar root note, normally leave empty to use the default calendar
-     */
     getQuarterNote(date: string, rootNote: BNote): BNote | null;
 
-    /**
-     * Returns year note for given year. If such a note doesn't exist, it is created.
-     *
-     * @param year in YYYY format
-     * @param rootNote - specify calendar root note, normally leave empty to use the default calendar
-     */
     getYearNote(year: string, rootNote?: BNote): BNote | null;
 
-    /**
-     * Sort child notes of a given note.
-     */
     sortNotes(
         parentNoteId: string,
         sortConfig: {
-            /** 'title', 'dateCreated', 'dateModified' or a label name
-             * See {@link https://triliumnext.github.io/Docs/Wiki/sorting.html} for details. */
+            /** The `#sorted` grammar: 'title', 'dateCreated', 'dateModified' or a label name per
+             * level, each optionally followed by 'asc' or 'desc', e.g. 'priority desc, dueDate'. */
             sortBy?: string;
+            /** Descending for levels without their own direction, the folders grouping and ties. */
             reverse?: boolean;
             foldersFirst?: boolean;
         }
     ): void;
 
-    /**
-     * This method finds note by its noteId and prefix and either sets it to the given parentNoteId
-     * or removes the branch (if parentNoteId is not given).
-     *
-     * This method looks similar to toggleNoteInParent() but differs because we're looking up branch by prefix.
-     *
-     * @deprecated this method is pretty confusing and serves specialized purpose only
-     */
     setNoteToParent(noteId: string, prefix: string, parentNoteId: string | null): void;
 
-    /**
-     * This functions wraps code which is supposed to be running in transaction. If transaction already
-     * exists, then we'll use that transaction.
-     *
-     * @param func
-     * @returns result of func callback
-     */
     transactional(func: () => void): any;
 
-    /**
-     * Return randomly generated string of given length. This random string generation is NOT cryptographically secure.
-     *
-     * @param length of the string
-     * @returns random string
-     */
     randomString(length: number): string;
 
-    /**
-     * @param to escape
-     * @returns escaped string
-     */
     escapeHtml(string: string): string;
 
-    /**
-     * @param string to unescape
-     * @returns unescaped string
-     */
     unescapeHtml(string: string): string;
 
-    /**
-     * sql
-     * @type {module:sql}
-     */
     sql: any;
 
     getAppInfo(): typeof appInfo;
 
-    /**
-     * Creates a new launcher to the launchbar. If the launcher (id) already exists, it will be updated.
-     */
     createOrUpdateLauncher(opts: {
         /** id of the launcher, only alphanumeric at least 6 characters long */
         id: string;
@@ -428,52 +255,27 @@ export interface Api {
         widgetNoteId?: string;
     }): { note: BNote };
 
-    /**
-     * @param format - either 'html' or 'markdown'
-     */
     exportSubtreeToZipFile(noteId: string, format: "markdown" | "html", zipFilePath: string): Promise<void>;
 
-    /**
-     * Executes given anonymous function on the frontend(s).
-     * Internally, this serializes the anonymous function into string and sends it to frontend(s) via WebSocket.
-     * Note that there can be multiple connected frontend instances (e.g. in different tabs). In such case, all
-     * instances execute the given function.
-     *
-     * @param script - script to be executed on the frontend
-     * @param params - list of parameters to the anonymous function to be sent to frontend
-     * @returns no return value is provided.
-     */
     runOnFrontend(script: () => void | string, params: []): void;
 
-    /**
-     * Sync process can make data intermittently inconsistent. Scripts which require strong data consistency
-     * can use this function to wait for a possible sync process to finish and prevent new sync process from starting
-     * while it is running.
-     *
-     * Because this is an async process, the inner callback doesn't have automatic transaction handling, so in case
-     * you need to make some DB changes, you need to surround your call with api.transactional(...)
-     *
-     * @param callback - function to be executed while sync process is not running
-     * @returns resolves once the callback is finished (callback is awaited)
-     */
     runOutsideOfSync(callback: () => void): Promise<void>;
 
-    /**
-     * @param backupName - If the backupName is e.g. "now", then the backup will be written to "backup-now.db" file
-     * @returns resolves once the backup is finished
-     */
     backupNow(backupName: string): Promise<string>;
 
-    /**
-     * Enables the complete duplication of the specified original note and all its children into the specified parent note.
-     * The new note will be named the same as the original, with (Dup) added to the end of it.
-     *
-     * @param origNoteId - the noteId for the original note to be duplicated
-     * @param newParentNoteId - the noteId for the parent note where the duplication is to be placed.
-     *
-     * @returns the note and the branch of the newly created note.
-     */
     duplicateSubtree(origNoteId: string, newParentNoteId: string): { note: BNote; branch: BBranch; }
+
+    notifications: NotificationApi;
+
+    /** The secrets of the bundle's root note, for an approved bundle loaded from the database. */
+    secrets: ScriptSecretsApi;
+
+    /** In a notification channel script, the notification that the attempt forwards. */
+    notification?: NotificationChannelPayload;
+    /** In a notification channel script, the attempt. */
+    delivery?: NotificationChannelDelivery;
+    /** In a notification channel script, the owned labels of the channel note, as enabled. */
+    channelSettings?: Record<string, string>;
 
     /**
      * This object contains "at your risk" and "no BC guarantees" objects for advanced use cases.
@@ -491,7 +293,12 @@ export interface Api {
  *
  * @constructor
  */
-function BackendScriptApi(this: Api, currentNote: BNote, apiParams: ApiParams) {
+function BackendScriptApi(
+    this: Api,
+    currentNote: BNote,
+    apiParams: ApiParams,
+    secretRun?: ScriptSecretRun
+) {
     this.startNote = apiParams.startNote;
 
     this.currentNote = currentNote;
@@ -510,11 +317,18 @@ function BackendScriptApi(this: Api, currentNote: BNote, apiParams: ApiParams) {
         get: axiosError,
         apply: axiosError
     }) as unknown as undefined;
+    // Throw when cheerio is used (removed in favor of node-html-parser, which core already uses)
+    const cheerioError = () => {
+        throw new Error("api.cheerio was deprecated since v0.103.0 and has been removed. Please update your script to use api.htmlParser (node-html-parser) instead.");
+    };
+    this.cheerio = new Proxy(cheerioError, {
+        get: cheerioError,
+        apply: cheerioError
+    }) as unknown as undefined;
     this.dayjs = dayjs;
     this.xml2js = xml2js;
-    this.cheerio = cheerio;
     this.htmlParser = htmlParser;
-    this.getInstanceName = () => (config.General ? config.General.instanceName : null);
+    this.getInstanceName = () => config.General.instanceName;
     this.getNote = (noteId) => becca.getNote(noteId);
     this.getBranch = (branchId) => becca.getBranch(branchId);
     this.getAttribute = (attributeId) => becca.getAttribute(attributeId);
@@ -524,7 +338,6 @@ function BackendScriptApi(this: Api, currentNote: BNote, apiParams: ApiParams) {
     this.getEtapiTokens = () => becca.getEtapiTokens();
     this.getOption = (optionName) => becca.getOption(optionName);
     this.getOptions = () => optionsService.getOptions();
-    this.getAttribute = (attributeId) => becca.getAttribute(attributeId);
 
     this.htmlToMarkdown = (html) => markdownExport.toMarkdown(html);
     this.markdownToHtml = (markdown) => markdownImport.renderToHtml(markdown, "");
@@ -542,6 +355,12 @@ function BackendScriptApi(this: Api, currentNote: BNote, apiParams: ApiParams) {
 
         return becca.getNotes(noteIds);
     };
+
+    this.createReminder = (noteId, reminder) => createReminder(noteId, reminder);
+    this.searchForReminders = (range, params = {}) => findReminders(range, params);
+    this.getReminders = (noteId) => listReminders(noteId);
+    this.removeReminder = (target) =>
+        removeReminder(typeof target === "string" ? target : target?.definition);
 
     this.searchForNote = (query, searchParams = {}) => {
         const notes = this.searchForNotes(query, searchParams);
@@ -588,8 +407,9 @@ function BackendScriptApi(this: Api, currentNote: BNote, apiParams: ApiParams) {
         };
 
         // code note type can be inherited, otherwise "text" is the default
-        extraOptions.type = parentNote.type === "code" ? "code" : "text";
-        extraOptions.mime = parentNote.type === "code" ? parentNote.mime : "text/html";
+        const inheritsCode = parentNote.type === "code" && !parentNote.isHandwriting();
+        extraOptions.type = inheritsCode ? "code" : "text";
+        extraOptions.mime = inheritsCode ? parentNote.mime : "text/html";
 
         if (_extraOptions.json) {
             extraOptions.content = JSON.stringify(content || {}, null, "\t");
@@ -722,10 +542,8 @@ function BackendScriptApi(this: Api, currentNote: BNote, apiParams: ApiParams) {
             launcherNote.setRelation("target", opts.targetNoteId);
         } else if (opts.type === "script") {
             launcherNote.setRelation("script", opts.scriptNoteId);
-        } else if (opts.type === "customWidget") {
-            launcherNote.setRelation("widget", opts.widgetNoteId);
         } else {
-            throw new Error(`Unrecognized launcher type '${opts.type}'`);
+            launcherNote.setRelation("widget", opts.widgetNoteId);
         }
 
         if (opts.keyboardShortcut) {
@@ -780,6 +598,10 @@ function BackendScriptApi(this: Api, currentNote: BNote, apiParams: ApiParams) {
     this.runOutsideOfSync = syncMutex.doExclusively;
     this.backupNow = (name: string) => getBackup().backupNow(name);
     this.duplicateSubtree = noteService.duplicateSubtree;
+    this.notifications = createScriptNotificationApi(getScriptSourceNoteId(
+        this.startNote?.noteId ?? currentNote.noteId,
+        this.originEntity instanceof BNote ? this.originEntity : null));
+    this.secrets = createScriptSecretsApi(secretRun);
 
     this.__private = {
         becca
@@ -787,18 +609,72 @@ function BackendScriptApi(this: Api, currentNote: BNote, apiParams: ApiParams) {
 }
 
 export default BackendScriptApi as any as {
-    new(currentNote: BNote, apiParams: ApiParams): Api;
+    new(currentNote: BNote, apiParams: ApiParams, secretRun?: ScriptSecretRun): Api;
 };
 
 // --- Drift guards -----------------------------------------------------------
 // The public backend script API surface lives in @triliumnext/commons (self-
 // contained so it can feed the in-editor language service and the script-
 // deployer). These checks fail to compile — naming the offending member — if
-// that public surface claims an `api`/`BNote` member that has since been renamed
-// or removed here.
+// that public surface claims a member of `api`, or of a type it returns, that has
+// since been renamed or removed here.
 type _MissingBackendApiMembers = Exclude<keyof PublicBackendApi, keyof Api>;
+// The reverse check: a member added to `api` fails to compile until the public surface declares it,
+// so the editor's completions and the generated references list it. The exceptions are deprecated
+// or private, and left out of the public surface on purpose.
+type _UndeclaredBackendApiMembers = Exclude<keyof Api, keyof PublicBackendApi | "axios" | "cheerio" | "createNote" | "__private">;
 type _MissingBNoteMembers = Exclude<keyof PublicScriptBNote, keyof BNote>;
+type _MissingBAttachmentMembers = Exclude<keyof ScriptBAttachment, keyof BAttachment>;
+type _MissingBOptionMembers = Exclude<keyof ScriptBOption, keyof BOption>;
+type _MissingBEtapiTokenMembers = Exclude<keyof ScriptBEtapiToken, keyof BEtapiToken>;
+type _MissingSearchParams = Exclude<keyof ScriptSearchParams, keyof CoreSearchParams>;
+type _MissingAppInfoMembers = Exclude<keyof ScriptAppInfo, keyof typeof appInfo>;
+type _MissingSqlMembers = Exclude<keyof ScriptSql, keyof ReturnType<typeof getSql>>;
 // eslint-disable-next-line @typescript-eslint/no-unused-vars
 const _backendApiDriftGuard: [_MissingBackendApiMembers] extends [never] ? true : _MissingBackendApiMembers = true;
 // eslint-disable-next-line @typescript-eslint/no-unused-vars
+const _undeclaredBackendApiGuard: [_UndeclaredBackendApiMembers] extends [never] ? true : _UndeclaredBackendApiMembers = true;
+// eslint-disable-next-line @typescript-eslint/no-unused-vars
 const _bnoteDriftGuard: [_MissingBNoteMembers] extends [never] ? true : _MissingBNoteMembers = true;
+// eslint-disable-next-line @typescript-eslint/no-unused-vars
+const _battachmentDriftGuard: [_MissingBAttachmentMembers] extends [never] ? true : _MissingBAttachmentMembers = true;
+// eslint-disable-next-line @typescript-eslint/no-unused-vars
+const _boptionDriftGuard: [_MissingBOptionMembers] extends [never] ? true : _MissingBOptionMembers = true;
+// eslint-disable-next-line @typescript-eslint/no-unused-vars
+const _betapiTokenDriftGuard: [_MissingBEtapiTokenMembers] extends [never] ? true : _MissingBEtapiTokenMembers = true;
+// eslint-disable-next-line @typescript-eslint/no-unused-vars
+const _searchParamsDriftGuard: [_MissingSearchParams] extends [never] ? true : _MissingSearchParams = true;
+// eslint-disable-next-line @typescript-eslint/no-unused-vars
+const _appInfoDriftGuard: [_MissingAppInfoMembers] extends [never] ? true : _MissingAppInfoMembers = true;
+// eslint-disable-next-line @typescript-eslint/no-unused-vars
+const _sqlDriftGuard: [_MissingSqlMembers] extends [never] ? true : _MissingSqlMembers = true;
+// The notification types of the public surface name the same fields as those of the service, both
+// ways, since the public surface redeclares them.
+type _Mismatch<A, B> = Exclude<keyof A, keyof B> | Exclude<keyof B, keyof A>;
+type _NotificationDrift =
+    | _Mismatch<ScriptNotificationApi, NotificationApi>
+    | _Mismatch<ScriptNotificationInput, NotificationInput>
+    | _Mismatch<ScriptNotification, TriliumNotification>
+    | _Mismatch<ScriptNotificationPatch, NotificationPatch>
+    | _Mismatch<ScriptTransientNotificationInput, TransientNotificationInput>
+    | _Mismatch<ScriptTransientNotification, TransientNotification>
+    | _Mismatch<ScriptChannelPayload, NotificationChannelPayload>
+    | _Mismatch<ScriptChannelDelivery, NotificationChannelDelivery>;
+// eslint-disable-next-line @typescript-eslint/no-unused-vars
+const _notificationDriftGuard: [_NotificationDrift] extends [never]
+    ? true
+    : _NotificationDrift = true;
+type _SecretsDrift =
+    | _Mismatch<PublicScriptSecretsApi, ScriptSecretsApi>
+    | _Mismatch<ScriptSecretBinding, SecretBinding>
+    | _Mismatch<ScriptSecretRequest, SecretRequest>
+    | _Mismatch<ScriptSecretResponse, SecretResponse>;
+// eslint-disable-next-line @typescript-eslint/no-unused-vars
+const _secretsDriftGuard: [_SecretsDrift] extends [never] ? true : _SecretsDrift = true;
+type _ReminderDrift =
+    | _Mismatch<ScriptReminderInput, ReminderFields>
+    | _Mismatch<ScriptReminder, ReminderInfo>
+    | _Mismatch<ScriptReminderOccurrence, ReminderOccurrenceInfo>
+    | _Mismatch<ScriptReminderSearchParams, ReminderSearchParams>;
+// eslint-disable-next-line @typescript-eslint/no-unused-vars
+const _reminderDriftGuard: [_ReminderDrift] extends [never] ? true : _ReminderDrift = true;

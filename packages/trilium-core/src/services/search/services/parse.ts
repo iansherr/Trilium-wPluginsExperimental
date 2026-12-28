@@ -10,6 +10,7 @@ import ParentOfExp from "../expressions/parent_of.js";
 import RelationWhereExp from "../expressions/relation_where.js";
 import PropertyComparisonExp from "../expressions/property_comparison.js";
 import LabelComparisonExp from "../expressions/label_comparison.js";
+import LinkedNotesExp from "../expressions/linked_notes.js";
 import NoteFlatTextExp from "../expressions/note_flat_text.js";
 import NoteContentFulltextExp from "../expressions/note_content_fulltext.js";
 import OrderByAndLimitExp from "../expressions/order_by_and_limit.js";
@@ -23,10 +24,15 @@ import IsHiddenExp from "../expressions/is_hidden.js";
 import NotExp from "../expressions/not.js";
 import OCRContentExpression from "../expressions/ocr_content.js";
 import OrExp from "../expressions/or.js";
+import { ReminderQueryState } from "../expressions/reminder_comparison.js";
 import { removeDiacritic } from "../../utils/index.js";
+import { readFunctionArguments, SEARCH_FUNCTIONS } from "./search_functions.js";
 
 function getFulltext(_tokens: TokenData[], searchContext: SearchContext, leadingOperator?: string) {
-    const tokens: string[] = _tokens.map((t) => removeDiacritic(t.token));
+    // An empty quoted token (`""`) asks for nothing, and the content expressions refuse one.
+    const tokens: string[] = _tokens
+        .map((t) => removeDiacritic(t.token))
+        .filter((token) => token.trim().length > 0);
 
     searchContext.highlightedTokens.push(...tokens);
 
@@ -44,7 +50,10 @@ function getFulltext(_tokens: TokenData[], searchContext: SearchContext, leading
             // For multi-word, join tokens with space to form exact phrase
             const titleSearchValue = tokens.join(" ");
             const exactMatchExpressions: Expression[] = [
-                new PropertyComparisonExp(searchContext, "title", "=", titleSearchValue),
+                // "word=" (not the strict "=") keeps the leading-"=" fulltext title
+                // match at word/phrase granularity, matching the content expressions
+                // below and preserving historical user-visible behavior.
+                new PropertyComparisonExp(searchContext, "title", "word=", titleSearchValue),
                 new NoteContentFulltextExp("=", { tokens, flatText: false }),
                 new NoteContentFulltextExp("=", { tokens, flatText: true })
             ];
@@ -56,7 +65,9 @@ function getFulltext(_tokens: TokenData[], searchContext: SearchContext, leading
 
         const searchExpressions: Expression[] = [
             new NoteFlatTextExp(tokens),
-            new NoteContentFulltextExp(operator, { tokens, flatText: true }),
+            // fuzzyFallback lets progressive phase 2 fuzzy-match body content (e.g.
+            // "combinef" finding "combined"); only this default plain-query path sets it.
+            new NoteContentFulltextExp(operator, { tokens, flatText: true, fuzzyFallback: true }),
             new OCRContentExpression(tokens)
         ];
 
@@ -75,7 +86,9 @@ function isOperator(token: TokenData) {
     return OPERATORS.has(token.token);
 }
 
-function getExpression(tokens: TokenData[], searchContext: SearchContext, level = 0) {
+function getExpression(
+    tokens: TokenData[], searchContext: SearchContext, reminders: ReminderQueryState, level = 0
+) {
     if (tokens.length === 0) {
         return null;
     }
@@ -133,11 +146,9 @@ function getExpression(tokens: TokenData[], searchContext: SearchContext, level 
         } else if (operand.token === "month") {
             date = dayjs().add(delta, "month");
             format = "YYYY-MM";
-        } else if (operand.token === "year") {
+        } else {
             date = dayjs().add(delta, "year");
             format = "YYYY";
-        } else {
-            throw new Error(`Unrecognized keyword: ${operand.token}`);
         }
 
         return date.format(format);
@@ -150,6 +161,10 @@ function getExpression(tokens: TokenData[], searchContext: SearchContext, level 
         }
 
         i++;
+
+        if (SEARCH_FUNCTIONS.has(tokens[i].token) || Array.isArray(tokens[i + 1])) {
+            return parseFunction();
+        }
 
         if (["content", "rawcontent"].includes(tokens[i].token)) {
             const raw = tokens[i].token === "rawcontent";
@@ -196,6 +211,17 @@ function getExpression(tokens: TokenData[], searchContext: SearchContext, level 
                 return;
             }
             return new DescendantOfExp(expression);
+        }
+
+        if (tokens[i].token === "links" || tokens[i].token === "backlinks") {
+            const direction = tokens[i].token === "links" ? "links" : "backlinks";
+            i += 1;
+
+            const expression = parseNoteProperty();
+            if (!expression) {
+                return;
+            }
+            return new LinkedNotesExp(direction, expression);
         }
 
         if (tokens[i].token === "labels") {
@@ -249,6 +275,40 @@ function getExpression(tokens: TokenData[], searchContext: SearchContext, level 
         searchContext.addError(`Unrecognized note property "${tokens[i].token}" in ${context(i)}`);
     };
 
+    /** A call of a search function, `note.isEditedOn(TODAY)`, which is compared with nothing. */
+    function parseFunction(): Expression | null {
+        // Counted first, so that its own refusals and any error after it refuse the query.
+        searchContext.strictClauseCount++;
+        const searchFunction = SEARCH_FUNCTIONS.get(tokens[i].token);
+        if (!searchFunction) {
+            const functions = [ ...SEARCH_FUNCTIONS.values() ].map(({ name }) => `note.${name}()`);
+            return refuse(t("search.error.function-unknown",
+                { name: tokens[i].token, functions: functions.join(", ") }));
+        }
+
+        const { name, example } = searchFunction;
+        const group = tokens[i + 1];
+        if (!Array.isArray(group)) {
+            return refuse(t("search.error.function-not-called", { name, example }));
+        }
+        i++;
+        const next = tokens[i + 1];
+        if (next !== undefined && isOperator(next)) {
+            return refuse(t("search.error.function-compared", { name, token: next.token }));
+        }
+        const args = readFunctionArguments(group as unknown as TokenStructure);
+        if (!args) {
+            return refuse(t("search.error.function-parentheses", { name }));
+        }
+        return searchFunction.build({ searchFunction, args, searchContext, reminders });
+    }
+
+    /** Reports what is wrong with a call, which makes its query find no note. */
+    function refuse(message: string) {
+        searchContext.addError(message);
+        return null;
+    }
+
     function parseAttribute(name: string) {
         const isLabel = name.startsWith("#");
 
@@ -281,12 +341,19 @@ function getExpression(tokens: TokenData[], searchContext: SearchContext, level 
 
             searchContext.highlightedTokens.push(comparedValue);
 
+            if (operator === "%=") {
+                // Regex operator: the compared value is a pattern, tag it so snippet
+                // highlighting matches it as a RegExp rather than literal text.
+                searchContext.regexTokens.add(comparedValue);
+            }
+
             if (searchContext.fuzzyAttributeSearch && operator === "=") {
                 operator = "*=*";
             }
 
             const comparator = buildComparator(operator, comparedValue);
 
+            /* v8 ignore next 2 -- every operator isOperator() accepts has a string comparator */
             if (!comparator) {
                 searchContext.addError(`Can't find operator '${operator}' in ${context(i - 1)}`);
             } else {
@@ -364,18 +431,13 @@ function getExpression(tokens: TokenData[], searchContext: SearchContext, level 
     }
 
     function getAggregateExpression() {
-        if (op === null || op === "and") {
-            return AndExp.of(expressions);
-        } else if (op === "or") {
-            return OrExp.of(expressions);
-        }
-        throw new Error(`Unrecognized op=${op}`);
-
+        return op === "or" ? OrExp.of(expressions) : AndExp.of(expressions);
     }
 
     for (i = 0; i < tokens.length; i++) {
         if (Array.isArray(tokens[i])) {
-            const expression = getExpression(tokens[i] as unknown as TokenData[], searchContext, level + 1);
+            const expression = getExpression(
+                tokens[i] as unknown as TokenData[], searchContext, reminders, level + 1);
             if (expression) {
                 expressions.push(expression);
             }
@@ -400,11 +462,6 @@ function getExpression(tokens: TokenData[], searchContext: SearchContext, level 
             }
 
             const exp = parseOrderByAndLimit();
-
-            if (!exp) {
-                continue;
-            }
-
             exp.subExpression = getAggregateExpression();
             return exp;
         } else if (token === "not") {
@@ -416,7 +473,11 @@ function getExpression(tokens: TokenData[], searchContext: SearchContext, level 
             }
 
             const tokenArray = tokens[i] as unknown as TokenData[];
-            const expression = getExpression(tokenArray, searchContext, level + 1);
+            if (tokenArray.length === 0) {
+                searchContext.addError(t("search.error.not-empty"));
+                return;
+            }
+            const expression = getExpression(tokenArray, searchContext, reminders, level + 1);
             if (!expression) {
                 return;
             }
@@ -469,23 +530,37 @@ function parse({ fulltextTokens, expressionTokens, searchContext, leadingOperato
     let expression: Expression | undefined | null;
 
     try {
-        expression = getExpression(expressionTokens as TokenData[], searchContext);
+        // One state for the whole query, so its functions share the clock and the reminders.
+        const reminders = new ReminderQueryState();
+        expression = getExpression(expressionTokens as TokenData[], searchContext, reminders);
     } catch (e: any) {
         searchContext.addError(e.message);
 
         expression = new TrueExp();
     }
 
+    return applySearchContext(searchContext, [
+        getFulltext(fulltextTokens, searchContext, leadingOperator),
+        expression
+    ]);
+}
+
+/**
+ * The expressions of a query with what its search context adds: the filters of archived and
+ * hidden notes and of the ancestor, then the order and the limit.
+ */
+export function applySearchContext(
+    searchContext: SearchContext, expressions: (Expression | null | undefined)[]
+) {
     let exp = AndExp.of([
         searchContext.includeArchivedNotes ? null : new PropertyComparisonExp(searchContext, "isarchived", "=", "false"),
         getAncestorExp(searchContext),
-        getFulltext(fulltextTokens, searchContext, leadingOperator),
-        expression
+        ...expressions
     ]);
 
     if (searchContext.limit && !searchContext.orderBy) {
         const filterExp = exp;
-        exp = new OrderByAndLimitExp([], searchContext.limit || undefined);
+        exp = new OrderByAndLimitExp([], searchContext.limit);
         (exp as any).subExpression = filterExp;
     }
 

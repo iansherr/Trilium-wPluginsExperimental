@@ -2,27 +2,31 @@ import "./NoteDetail.css";
 
 import clsx from "clsx";
 import { isValidElement, VNode } from "preact";
-import { useContext, useEffect, useRef, useState } from "preact/hooks";
+import {
+    useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState
+} from "preact/hooks";
 
-import appContext from "../components/app_context";
+import appContext, { type EventData, type EventNames } from "../components/app_context";
+import Component from "../components/component";
 import NoteContext from "../components/note_context";
+import type FAttachment from "../entities/fattachment";
 import FNote from "../entities/fnote";
 import type { PrintReport } from "../print";
 import attributes from "../services/attributes";
-import dialog from "../services/dialog";
 import froca from "../services/froca";
 import { t } from "../services/i18n";
-import { stopBackgroundMedia } from "../services/media_playback";
+import { canDisplayPluginNote } from "../plugins/plugins";
 import protected_session_holder from "../services/protected_session_holder";
-import toast from "../services/toast.js";
-import { isElectron } from "../services/utils";
+import { isMobile } from "../services/utils";
 import { ExtendedNoteType, TYPE_MAPPINGS, TypeWidget } from "./note_types";
 import Button from "./react/Button";
-import { useDelayedVisibility, useGetContextDataFrom, useNoteContext, useTriliumEvent } from "./react/hooks";
+import { useTriliumEvent } from "./react/hooks/events";
+import { useDelayedVisibility, useParentClass } from "./react/hooks/dom";
+import { useGetContextDataFrom, useNoteContext } from "./react/hooks/note_context";
+import { useLegacyComponentElement } from "./react/hooks/legacy";
 import Icon from "./react/Icon";
 import NoItems from "./react/NoItems";
-import { NoteListWithLinks } from "./react/NoteList";
-import { ContainerVisibilityContext } from "./react/react_utils";
+import { ContainerVisibilityContext, ParentComponent } from "./react/react_utils";
 import { TypeWidgetProps } from "./type_widgets/type_widget";
 
 /**
@@ -41,29 +45,12 @@ export default function NoteDetail() {
     const { note, type, mime, noteContext, parentComponent } = useNoteInfo();
     const { ntxId, viewScope } = noteContext ?? {};
     const isFullHeight = checkFullHeight(noteContext, type);
-    const [ noteTypesToRender, setNoteTypesToRender ] = useState<{ [ key in ExtendedNoteType ]?: (props: TypeWidgetProps) => VNode }>({});
-    const [ activeNoteType, setActiveNoteType ] = useState<ExtendedNoteType>();
-    const widgetRequestId = useRef(0);
-
-    // Defer loading for tabs that haven't been active yet (e.g. on app refresh).
-    // A tab can hold multiple splits; activating the tab makes all of them visible at once, so deferral
-    // is keyed on the whole tab (the main context) rather than the individual split. Keying it on the
-    // active split would leave the non-focused split of the active tab blank until it's clicked.
-    // Special contexts (ntxId starting with "_", e.g. popup editor) are always considered active.
-    const isSpecialContext = ntxId?.startsWith("_") ?? false;
-    const isInActiveTab = () =>
-        isContextInActiveTab(noteContext, appContext.tabManager.getActiveMainContext()?.ntxId);
-    const [ hasTabBeenActive, setHasTabBeenActive ] = useState(() => isSpecialContext || isInActiveTab());
-    useEffect(() => {
-        if (!hasTabBeenActive && isInActiveTab()) {
-            setHasTabBeenActive(true);
-        }
-    }, [ noteContext, hasTabBeenActive ]); // eslint-disable-line react-hooks/exhaustive-deps
-    useTriliumEvent("activeNoteChanged", () => {
-        if (!hasTabBeenActive && isInActiveTab()) {
-            setHasTabBeenActive(true);
-        }
-    });
+    const fillsPane = checkFillsPane(noteContext, type);
+    const hasEndMargin = !isFullHeight && !!type && !!TYPE_MAPPINGS[type].hasEndMargin;
+    useParentClass(containerRef, "detail-full-height", isFullHeight);
+    useParentClass(containerRef, "detail-fills-pane", fillsPane);
+    useParentClass(containerRef, "detail-has-end-margin", hasEndMargin);
+    const { noteTypesToRender, activeNoteType, loadingType } = useTypeWidgets(type, note);
 
     const props: TypeWidgetProps = {
         note: note!,
@@ -73,34 +60,12 @@ export default function NoteDetail() {
         noteContext
     };
 
-    useEffect(() => {
-        if (!type || !hasTabBeenActive) return;
-        const requestId = ++widgetRequestId.current;
-
-        if (!noteTypesToRender[type]) {
-            getCorrespondingWidget(type).then((el) => {
-                if (!el) return;
-
-                // Ignore stale requests
-                if (requestId !== widgetRequestId.current) return;
-
-                setNoteTypesToRender(prev => ({
-                    ...prev,
-                    [type]: el
-                }));
-                setActiveNoteType(type);
-            });
-        } else {
-            setActiveNoteType(type);
-        }
-    }, [ note, viewScope, type, noteTypesToRender, hasTabBeenActive ]);
-
     // Detect note type changes.
     useTriliumEvent("entitiesReloaded", async ({ loadResults }) => {
         if (!note) return;
 
         // we're detecting note type change on the note_detail level, but triggering the noteTypeMimeChanged
-        // globally, so it gets also to e.g. ribbon components. But this means that the event can be generated multiple
+        // globally, so it also reaches widgets outside the note detail. But this means that the event can be generated multiple
         // times if the same note is open in several tabs.
 
         if (note.noteId
@@ -137,12 +102,20 @@ export default function NoteDetail() {
         }
     });
 
+    // A focus requested while the note is still switching (e.g. right after creating it) reaches
+    // a type widget that is hidden or not mounted yet, so it is sent again once the new one shows.
+    const isTypeWidgetShown = !!note && note.noteId === noteContext?.noteId && !!type && activeNoteType === type;
+    const requestDetailFocus = useDeferredDetailFocus(isTypeWidgetShown,
+        (data) => parentComponent.handleEventInChildren("focusOnDetail", data));
+    useTriliumEvent("focusOnDetail", (data) => {
+        if (data.ntxId === ntxId) requestDetailFocus(data);
+    });
+
     // Automatically focus the editor.
     useTriliumEvent("activeNoteChanged", ({ ntxId: eventNtxId }) => {
         if (eventNtxId != ntxId) return;
-        // Restore focus to the editor when switching tabs,
-        // but only if the note tree and the note panel (e.g., note title or note detail) are not focused.
-        if (!document.activeElement?.classList.contains("fancytree-title") && !parentComponent.$widget[0].closest(".note-split")?.contains(document.activeElement)) {
+        const noteSplit = parentComponent.$widget[0].closest(".note-split");
+        if (shouldFocusOnNoteChange(document.activeElement, noteSplit, isMobile())) {
             parentComponent.triggerCommand("focusOnDetail", { ntxId });
         }
     });
@@ -151,10 +124,15 @@ export default function NoteDetail() {
     useEffect(() => {
         const api = window.electronApi?.printing;
         if (!api) return;
-        api.onPrintProgress(({ progress, action }) => showToast(action as "printing" | "exporting_pdf", progress));
-        api.onPrintDone((printReport) => {
-            toast.closePersistent("printing");
-            handlePrintReport(printReport as PrintReport);
+        api.onPrintProgress(({ progress, action }) => {
+            void import("./NoteDetailPrint").then(({ showPrintToast }) => {
+                showPrintToast(action as "printing" | "exporting_pdf", progress);
+            });
+        });
+        api.onPrintDone((printReport, liveJobId) => {
+            void import("./NoteDetailPrint").then(({ finishElectronPrint }) => {
+                finishElectronPrint(printReport as PrintReport, liveJobId);
+            });
         });
         return () => {
             api.removePrintListeners();
@@ -177,52 +155,26 @@ export default function NoteDetail() {
         resolve(component);
     });
 
-    useTriliumEvent("printActiveNote", () => {
-        if (!noteContext?.isActive() || !note) return;
+    function print(ntxId: string | null | undefined, destination?: "pdf") {
+        if (!noteContext?.isCommandTarget(ntxId) || !note) return;
 
         // PDF printing is handled by the PDF viewer's own print mechanism.
         if (note.type === "file" && note.mime === "application/pdf") return;
 
-        if (isElectron() && noteContext.notePath) {
-            appContext.triggerCommand("showPrintPreview", { note, notePath: noteContext.notePath });
-            return;
-        }
+        void import("./NoteDetailPrint").then(({ printNote }) => {
+            printNote(note, noteContext, containerRef.current, type, destination);
+        });
+    }
 
-        // Browser fallback: render the print page in a hidden iframe and use window.print().
-        showToast("printing");
-        const iframe = document.createElement('iframe');
-        iframe.src = `?print#${noteContext.notePath}`;
-        iframe.className = "print-iframe";
-        document.body.appendChild(iframe);
-        iframe.onload = () => {
-            if (!iframe.contentWindow) {
-                toast.closePersistent("printing");
-                document.body.removeChild(iframe);
-                return;
-            }
-
-            iframe.contentWindow.addEventListener("note-load-progress", (e) => {
-                showToast("printing", e.detail.progress);
-            });
-
-            iframe.contentWindow.addEventListener("note-ready", (e) => {
-                toast.closePersistent("printing");
-
-                if ("detail" in e) {
-                    handlePrintReport(e.detail as PrintReport);
-                }
-
-                iframe.contentWindow?.print();
-                document.body.removeChild(iframe);
-            });
-        };
-    });
+    useTriliumEvent("printActiveNote", ({ ntxId }) => print(ntxId));
+    useTriliumEvent("exportAsPdf", ({ ntxId }) => print(ntxId, "pdf"));
 
     return (
         <div
             ref={containerRef}
             class={clsx("component note-detail", {
-                "full-height": isFullHeight
+                "full-height": isFullHeight,
+                "fills-pane": fillsPane
             })}
         >
             {Object.entries(noteTypesToRender).map(([ itemType, Element ]) => {
@@ -236,36 +188,57 @@ export default function NoteDetail() {
                 />;
             })}
 
-            <NoteDetailLoadingOverlay noteContext={noteContext} />
+            <NoteDetailLoadingOverlay noteContext={noteContext} isLoadingWidget={!!loadingType} />
         </div>
     );
 }
 
 /**
- * True when the given context belongs to the active tab, identified by `activeMainNtxId` (the ntxId of
- * the active tab's main context). A tab can hold several splits, but only one of them is the "active"
- * context at a time; every split of the active tab is visible and must load eagerly, so the deferral
- * check is keyed on the tab (the main context), not the individual split.
+ * Whether a note opened in a split focuses its editor, as when switching tabs: not while the note
+ * tree or the split itself (its title or detail) has focus, and never on a phone, where focusing
+ * the editor brings up the keyboard over the note just opened from the tree.
  */
-export function isContextInActiveTab(noteContext: NoteContext | undefined, activeMainNtxId: string | null | undefined): boolean {
-    if (!noteContext || activeMainNtxId == null) {
-        return false;
-    }
+export function shouldFocusOnNoteChange(
+    focused: Element | null, noteSplit: Element | null | undefined, mobile: boolean
+) {
+    if (mobile) return false;
+    return !focused?.classList.contains("fancytree-title") && !noteSplit?.contains(focused);
+}
 
-    return activeMainNtxId === noteContext.getMainContext().ntxId;
+/**
+ * Holds a `focusOnDetail` that arrives while `isReady` is false and calls `replay` with it once
+ * `isReady` turns true. A request made while ready is left to the widgets that already received it.
+ */
+export function useDeferredDetailFocus(isReady: boolean, replay: (data: EventData<"focusOnDetail">) => void) {
+    const pendingRef = useRef<EventData<"focusOnDetail"> | undefined>(undefined);
+    const replayRef = useRef(replay);
+    replayRef.current = replay;
+
+    useEffect(() => {
+        const pending = pendingRef.current;
+        if (!isReady || !pending) return;
+        pendingRef.current = undefined;
+        replayRef.current(pending);
+    }, [ isReady ]);
+
+    return useCallback((data: EventData<"focusOnDetail">) => {
+        if (!isReady) pendingRef.current = data;
+    }, [ isReady ]);
 }
 
 /**
  * Wraps a single note type widget, in order to keep it in the DOM even after the user has switched away to another note type. This allows faster loading of the same note type again. The properties are cached, so that they are updated only
  * while the widget is visible, to avoid rendering in the background. When not visible, the DOM element is simply hidden.
  */
-function NoteDetailWrapper({ Element, type, isVisible, isFullHeight, props }: { Element: (props: TypeWidgetProps) => VNode, type: ExtendedNoteType, isVisible: boolean, isFullHeight: boolean, props: TypeWidgetProps }) {
+export function NoteDetailWrapper({ Element, type, isVisible, isFullHeight, props }: { Element: TypeWidget, type: ExtendedNoteType, isVisible: boolean, isFullHeight: boolean, props: TypeWidgetProps }) {
     // False when an enclosing dialog (e.g. the quick-edit popup) is hidden but kept in the DOM, so a widget
     // there is told it isn't displayed even though it's the context's current type — letting a media player
     // inside a closed popup stop, just like one in a navigated-away tab.
     const containerVisible = useContext(ContainerVisibilityContext);
     const [ cachedProps, setCachedProps ] = useState(props);
     const wrapperRef = useRef<HTMLDivElement>(null);
+    const eventGate = useTypeWidgetEventGate(isVisible && containerVisible);
+    useLegacyComponentElement(wrapperRef, eventGate);
 
     useEffect(() => {
         if (isVisible) {
@@ -274,17 +247,40 @@ function NoteDetailWrapper({ Element, type, isVisible, isFullHeight, props }: { 
         // When not visible, keep the old props to avoid re-rendering in the background.
     }, [ props, isVisible ]);
 
+    const typeMapping = TYPE_MAPPINGS[type];
+    const shownNoteId = cachedProps.note?.noteId;
+    const shownRef = useRef({ isVisible, shownNoteId, noteContext: cachedProps.noteContext });
+    shownRef.current = { isVisible, shownNoteId, noteContext: cachedProps.noteContext };
+    /** The note whose content the widget last reported drawn, kept while it is hidden. */
+    const drawnNoteIdRef = useRef<string | undefined>(undefined);
+    const reportContentShown = useCallback(() => {
+        const { isVisible, shownNoteId, noteContext } = shownRef.current;
+        drawnNoteIdRef.current = shownNoteId;
+        if (isVisible && shownNoteId) {
+            noteContext?.setContextData("typeWidgetNote", { noteId: shownNoteId });
+        }
+    }, []);
+
+    // Runs after the widget's own effects, so a widget that loads its content (`useNoteBlob()`)
+    // has already reported `contentLoad` as loading. A widget that draws its content later calls
+    // `onContentShown` itself, except when it is shown again with the note it already holds.
+    useEffect(() => {
+        if (!typeMapping.reportsContentShown || drawnNoteIdRef.current === shownNoteId) {
+            reportContentShown();
+        }
+    }, [ isVisible, shownNoteId, cachedProps.noteContext, typeMapping, reportContentShown ]);
+
     // This widget stays mounted (just hidden) when the user switches note type —
     // e.g. read-only ↔ editable text — and also when an enclosing dialog such as the quick-edit
     // popup is closed but kept in the DOM. A hidden but still-mounted embedded player keeps playing
     // audio/video in the background, so stop it in either case.
     useEffect(() => {
-        if (!isVisible || !containerVisible) {
-            stopBackgroundMedia(wrapperRef.current);
+        const wrapper = wrapperRef.current;
+        if (wrapper && (!isVisible || !containerVisible)) {
+            void import("../services/media_playback").then(({ stopBackgroundMedia }) => stopBackgroundMedia(wrapper));
         }
     }, [ isVisible, containerVisible ]);
 
-    const typeMapping = TYPE_MAPPINGS[type];
     return (
         <div
             ref={wrapperRef}
@@ -293,9 +289,65 @@ function NoteDetailWrapper({ Element, type, isVisible, isFullHeight, props }: { 
                 height: isFullHeight ? "100%" : ""
             }}
         >
-            <Element {...cachedProps} isVisible={isVisible && containerVisible} />
+            <ParentComponent.Provider value={eventGate}>
+                <Element
+                    {...cachedProps}
+                    parentComponent={eventGate}
+                    isVisible={isVisible && containerVisible}
+                    onContentShown={reportContentShown}
+                />
+            </ParentComponent.Provider>
         </div>
     );
+}
+
+/**
+ * Events that reach a type widget while `NoteDetailWrapper` hides it. They keep its state current
+ * for when it is displayed again; every other event is meant for the displayed type widget only.
+ */
+const EVENTS_FOR_HIDDEN_TYPE_WIDGETS = new Set<EventNames>([
+    "entitiesReloaded", "frocaReloaded", "refreshEmbeddedNote", "searchRefreshed", "apiLogMessages",
+    "sqlQueryResults", "reminderListChanged",
+    "themeChanged", "protectedSessionStarted", "readOnlyTemporarilyDisabled", "contextDataChanged",
+    "setNoteContext", "activeContextChanged", "activeNoteChanged", "hoistedNoteChanged",
+    "noteSwitched", "noteSwitchedAndActivated", "beforeNoteSwitch", "noteTypeMimeChanged",
+    "beforeNoteContextRemove"
+]);
+
+/**
+ * Stands between `NoteDetail`'s component and one cached type widget, and stops the events in
+ * `handleEventInChildren()` that a hidden type widget must not answer. It takes the host's
+ * `componentId`, so the type widget's saves still count as `NoteDetail`'s own.
+ */
+class TypeWidgetEventGate extends Component {
+    isDisplayed = true;
+
+    constructor(host: Component | null) {
+        super();
+        if (host) {
+            this.componentId = host.componentId;
+            this.setParent(host);
+        }
+    }
+
+    handleEventInChildren<T extends EventNames>(name: T, data: EventData<T>) {
+        if (!this.isDisplayed && !EVENTS_FOR_HIDDEN_TYPE_WIDGETS.has(name)) return null;
+        return super.handleEventInChildren(name, data);
+    }
+}
+
+function useTypeWidgetEventGate(isDisplayed: boolean) {
+    const host = useContext(ParentComponent);
+    const gate = useMemo(() => new TypeWidgetEventGate(host), [ host ]);
+    gate.isDisplayed = isDisplayed;
+
+    useLayoutEffect(() => {
+        if (!host) return;
+        host.child(gate);
+        return () => host.removeChild(gate);
+    }, [ host, gate ]);
+
+    return gate;
 }
 
 /**
@@ -304,14 +356,25 @@ function NoteDetailWrapper({ Element, type, isVisible, isFullHeight, props }: { 
  *
  * Driven by the `contentLoad` context data published from `useNoteInfo` (type resolution,
  * which fetches the content for the auto-readonly check) and `useNoteBlob` (the editors'
- * own content fetch), and paced by {@link useDelayedVisibility}: fast loads never flash it,
+ * own content fetch), and by `typeWidgetLoading`, which a type widget publishes while its view
+ * is not ready after that, and paced by {@link useDelayedVisibility}: fast loads never flash it,
  * slow loads fade it in, and loads stuck past the stall threshold (or failed outright)
  * offer a retry.
  */
-function NoteDetailLoadingOverlay({ noteContext }: { noteContext: NoteContext | null | undefined }) {
+export function NoteDetailLoadingOverlay({ noteContext, isLoadingWidget }: {
+    noteContext: NoteContext | null | undefined,
+    /** Whether the module of the note's type widget is still being imported. */
+    isLoadingWidget: boolean
+}) {
     const contentLoad = useGetContextDataFrom(noteContext, "contentLoad");
-    const phase = useDelayedVisibility(contentLoad?.state === "loading");
+    const typeWidgetLoading = useGetContextDataFrom(noteContext, "typeWidgetLoading");
+    const isTypeWidgetLoading = !!typeWidgetLoading?.isLoading && typeWidgetLoading.noteId === noteContext?.noteId;
+    const phase = useDelayedVisibility(contentLoad?.state === "loading" || isLoadingWidget || isTypeWidgetLoading);
     const isError = contentLoad?.state === "error";
+    // The content can have loaded while the type widget still starts, which its own retry restarts.
+    const retryStalled = isTypeWidgetLoading && contentLoad?.state !== "loading" && typeWidgetLoading.retry
+        ? typeWidgetLoading.retry
+        : () => contentLoad?.retry();
 
     if (!isError && phase === "hidden") {
         return null;
@@ -325,7 +388,7 @@ function NoteDetailLoadingOverlay({ noteContext }: { noteContext: NoteContext | 
                 </NoItems>
             ) : phase === "stalled" ? (
                 <NoItems icon="bx bx-loader-alt bx-spin" text={t("note_detail.content_load_stalled")}>
-                    <Button text={t("note_detail.content_load_retry")} onClick={() => contentLoad?.retry()} />
+                    <Button text={t("note_detail.content_load_retry")} onClick={retryStalled} />
                 </NoItems>
             ) : (
                 <Icon icon="bx bx-loader-alt bx-spin" />
@@ -334,8 +397,58 @@ function NoteDetailLoadingOverlay({ noteContext }: { noteContext: NoteContext | 
     );
 }
 
-/** Manages both note changes and changes to the widget type, which are asynchronous. */
-function useNoteInfo() {
+/**
+ * Imports the type widget of `type` and keeps every widget imported so far, so that switching
+ * back to a type shows its widget at once. `loadingType` is the type whose widget is being
+ * imported, until the import settles, whether it yields a widget or not; it is derived in the
+ * render that changes `type`, so the loading overlay never sees a frame without it. A failed
+ * import is tried again for the next note.
+ *
+ * Exported for testing.
+ */
+export function useTypeWidgets(
+    type: ExtendedNoteType | undefined,
+    note?: FNote | null,
+    load: (type: ExtendedNoteType) => Promise<TypeWidget | null> = getCorrespondingWidget
+) {
+    const [ noteTypesToRender, setNoteTypesToRender ] = useState<{ [ key in ExtendedNoteType ]?: TypeWidget }>({});
+    const [ activeNoteType, setActiveNoteType ] = useState<ExtendedNoteType>();
+    /** The type whose last import settled, with a widget or without one. */
+    const [ settledType, setSettledType ] = useState<ExtendedNoteType>();
+    const requestIdRef = useRef(0);
+
+    useEffect(() => {
+        if (!type) return;
+        const requestId = ++requestIdRef.current;
+
+        if (noteTypesToRender[type]) {
+            setActiveNoteType(type);
+            return;
+        }
+
+        setSettledType(undefined);
+        load(type)
+            .then((widget) => {
+                if (!widget || requestId !== requestIdRef.current) return;
+                setNoteTypesToRender((prev) => ({ ...prev, [type]: widget }));
+                setActiveNoteType(type);
+            })
+            .catch((e: unknown) => console.error(`Unable to load the widget of the note type ${type}`, e))
+            .finally(() => {
+                if (requestId === requestIdRef.current) setSettledType(type);
+            });
+    }, [ type, note, noteTypesToRender, load ]);
+
+    const loadingType = type && !noteTypesToRender[type] && settledType !== type ? type : undefined;
+    return { noteTypesToRender, activeNoteType, loadingType };
+}
+
+/**
+ * Manages both note changes and changes to the widget type, which are asynchronous.
+ *
+ * Exported for testing.
+ */
+export function useNoteInfo() {
     const { note: actualNote, noteContext, parentComponent } = useNoteContext();
     const [ note, setNote ] = useState<FNote | null | undefined>();
     const [ type, setType ] = useState<ExtendedNoteType>();
@@ -368,7 +481,9 @@ function useNoteInfo() {
         if (eventNoteContext?.ntxId !== noteContext?.ntxId) return;
         refresh();
     });
-    useTriliumEvent("noteTypeMimeChanged", refresh);
+    useTriliumEvent("noteTypeMimeChanged", ({ noteId }) => {
+        if (noteId === actualNote?.noteId) refresh();
+    });
 
     return { note, type, mime, noteContext, parentComponent };
 }
@@ -411,6 +526,8 @@ export async function getExtendedWidgetType(note: FNote | null | undefined, note
         resultingType = "sqlConsole";
     } else if (note.isMarkdown()) {
         resultingType = "markdown";
+    } else if (note.isHandwriting()) {
+        resultingType = "handwriting";
     } else if (note.isIconPack()) {
         resultingType = "iconPack";
     } else if (type === "code" && (await noteContext?.isReadOnly())) {
@@ -421,8 +538,11 @@ export async function getExtendedWidgetType(note: FNote | null | undefined, note
         resultingType = "editableCode";
     } else if (type === "launcher") {
         resultingType = "doc";
+    } else if (type === "plugin") {
+        resultingType = (await canDisplayPluginNote(note.mime)) ? "plugin" : "unsupported";
     } else {
-        resultingType = type;
+        // A note synced from a newer version of Trilium can have a type that this one does not know.
+        resultingType = Object.hasOwn(TYPE_MAPPINGS, type) ? type : "unsupported";
     }
 
     // A note whose blob was withheld by the sync server (device blob size limit) has empty content;
@@ -437,25 +557,37 @@ export async function getExtendedWidgetType(note: FNote | null | undefined, note
     // note is gone — don't fetch a blob for a note that no longer exists. (The 404 that surfaced this is
     // actually issued by the still-cached modal-close render racing the delete; froca.getBlob's
     // silentNotFound handling is what keeps that one quiet. This check just avoids the redundant later fetch.)
-    if (BLOB_BACKED_TYPES.has(resultingType) && froca.getNoteFromCache(note.noteId)) {
-        const blob = await note.getBlob();
+    const reason = await getUnavailableReason(note, BLOB_BACKED_TYPES.has(resultingType));
+    return reason ?? resultingType;
+}
+
+/**
+ * Why the content of `entity` cannot be shown on this device: a protected note or attachment
+ * outside a protected session, or, when `isBlobBacked`, a blob that the sync server withheld.
+ * `null` when it can.
+ */
+export async function getUnavailableReason(
+    entity: FNote | FAttachment, isBlobBacked = true
+): Promise<"protectedSession" | "blobStub" | null> {
+    if (entity.isProtected && !protected_session_holder.isProtectedSessionAvailable()) {
+        return "protectedSession";
+    }
+    const isCached = "attachmentId" in entity || !!froca.getNoteFromCache(entity.noteId);
+    if (isBlobBacked && isCached) {
+        const blob = await entity.getBlob();
         if (blob?.isStubbed) {
-            resultingType = "blobStub";
+            return "blobStub";
         }
     }
-
-    if (note.isProtected && !protected_session_holder.isProtectedSessionAvailable()) {
-        resultingType = "protectedSession";
-    }
-
-    return resultingType;
+    return null;
 }
 
 // Extended note types that render or edit a note's blob content, and so must fall back to the
 // "blobStub" placeholder when that content was not synced to this device.
 const BLOB_BACKED_TYPES = new Set<ExtendedNoteType>([
     "editableText", "readOnlyText", "editableCode", "readOnlyCode", "markdown",
-    "file", "image", "mermaid", "canvas", "mindMap", "render", "spreadsheet"
+    "file", "image", "mermaid", "canvas", "mindMap", "render", "spreadsheet",
+    "handwriting", "plugin"
 ]);
 
 export function checkFullHeight(noteContext: NoteContext | undefined, type: ExtendedNoteType | undefined) {
@@ -477,63 +609,12 @@ export function checkFullHeight(noteContext: NoteContext | undefined, type: Exte
         || isBackendNote;
 }
 
-function showToast(type: "printing" | "exporting_pdf", progress: number = 0) {
-    toast.showPersistent({
-        icon: "bx bx-loader-circle bx-spin",
-        message: type === "printing" ? t("note_detail.printing") : t("note_detail.printing_pdf"),
-        id: "printing",
-        progress
-    });
-}
+/** The tool notes whose page lays itself out across the pane. */
+const PANE_FILLING_NOTES = new Set([ "_spaceUsage", "_reminderList" ]);
 
-function handlePrintReport(printReport?: PrintReport) {
-    if (!printReport) return;
-
-    if (printReport.type === "error") {
-        toast.showPersistent({
-            id: "print-error",
-            icon: "bx bx-error-circle",
-            title: t("note_detail.print_report_error_title"),
-            message: printReport.message,
-            buttons: printReport.stack ? [
-                {
-                    text: t("note_detail.print_report_collection_details_button"),
-                    onClick(api) {
-                        api.dismissToast();
-                        dialog.info(<>
-                            <p>{printReport.message}</p>
-                            <details>
-                                <summary>{t("note_detail.print_report_stack_trace")}</summary>
-                                <pre style="font-size: 0.85em; overflow-x: auto;">{printReport.stack}</pre>
-                            </details>
-                        </>, {
-                            title: t("note_detail.print_report_error_title")
-                        });
-                    }
-                }
-            ] : undefined
-        });
-    } else if (printReport.type === "collection" && printReport.ignoredNoteIds.length > 0) {
-        toast.showPersistent({
-            id: "print-report",
-            icon: "bx bx-collection",
-            title: t("note_detail.print_report_title"),
-            message: t("note_detail.print_report_collection_content", { count: printReport.ignoredNoteIds.length }),
-            buttons: [
-                {
-                    text: t("note_detail.print_report_collection_details_button"),
-                    onClick(api) {
-                        api.dismissToast();
-                        dialog.info(<>
-                            <h3>{t("note_detail.print_report_collection_details_ignored_notes")}</h3>
-                            <NoteListWithLinks noteIds={printReport.ignoredNoteIds} />
-                        </>, {
-                            title: t("note_detail.print_report_title"),
-                            size: "md"
-                        });
-                    }
-                }
-            ]
-        });
-    }
+/** Whether the note's page lays itself out across the pane and scrolls inside itself. */
+export function checkFillsPane(
+    noteContext: NoteContext | undefined, type: ExtendedNoteType | undefined
+) {
+    return type === "contentWidget" && PANE_FILLING_NOTES.has(noteContext?.noteId ?? "");
 }

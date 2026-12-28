@@ -1,6 +1,7 @@
 import type BNote from "../becca/entities/bnote.js";
 import BackendScriptApi from "./backend_script_api.js";
 import type { ApiParams } from "./backend_script_api_interface.js";
+import type { ScriptSecretRun } from "./keyring/script_secrets.js";
 import { toObject } from "./utils/index.js";
 
 /**
@@ -19,7 +20,6 @@ const ALLOWED_MODULES = new Set([
     "dayjs",
     "marked",
     "turndown",
-    "cheerio",
     "axios",
     "xml2js",
     "escape-html",
@@ -58,11 +58,17 @@ class ScriptContext {
     apis: {};
     allNotes: BNote[];
 
-    constructor(allNotes: BNote[], apiParams: ApiParams) {
+    /**
+     * @param secretRun what `api.secrets` of every note of the bundle checks; none for code of a
+     *                  page.
+     */
+    constructor(allNotes: BNote[], apiParams: ApiParams, secretRun?: ScriptSecretRun) {
         this.allNotes = allNotes;
         this.modules = {};
         this.notes = toObject(allNotes, (note) => [note.noteId, note]);
-        this.apis = toObject(allNotes, (note) => [note.noteId, new BackendScriptApi(note, apiParams)]);
+        this.apis = toObject(allNotes, (note) => [
+            note.noteId, new BackendScriptApi(note, apiParams, secretRun)
+        ]);
     }
 
     require(moduleNoteIds: string[]) {

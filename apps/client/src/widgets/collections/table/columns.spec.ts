@@ -1,6 +1,6 @@
 import { act } from "preact/test-utils";
 import type { CellComponent, ColumnComponent, ColumnDefinition, RowComponent } from "tabulator-tables";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 // A relation's target is picked in an Algolia autocomplete bound to jQuery, which is not loaded
 // here; the mock hands the test the props, `noteIdChanged` being what an editor's behaviour hangs off.
@@ -15,9 +15,19 @@ vi.mock("../../react/NoteAutocomplete", async () => {
     };
 });
 
+const goToLinkExt = vi.hoisted(() => vi.fn());
+vi.mock("../../../services/link", async (importOriginal) => ({
+    ...await importOriginal<typeof import("../../../services/link")>(),
+    goToLinkExt
+}));
+
+import appContext from "../../../components/app_context";
+import froca from "../../../services/froca";
 import options from "../../../services/options";
+import { escapeHtml } from "../../../services/utils";
 import { buildNote } from "../../../test/easy-froca";
 import { formatLabelDate } from "../../attribute_widgets/label_value_display";
+import { preloadDropdownPopups } from "../../react/Dropdown";
 import { type AttributeDefinitionInformation, buildColumnDefinitions, restoreExistingData, type ValuesEditorParams } from "./columns";
 
 describe("restoreExistingData", () => {
@@ -148,26 +158,90 @@ describe("restoreExistingData", () => {
         const restored = restoreExistingData(newDefs, oldDefs);
         expect(restored[0].width).toStrictEqual("100px");
     });
+
+    it("enforces size for non-resizable columns persisted by Tabulator", () => {
+        // Tabulator's persistence stores only `title`, `width` and `visible`, so a stored "#"
+        // column carries no `resizable` flag. Restoring its width would pin the column to the
+        // digit count the table had when it was last persisted.
+        const newDefs: ColumnDefinition[] = [
+            { title: "#", resizable: false, width: 80 }
+        ];
+        const oldDefs: ColumnDefinition[] = [
+            { title: "#", width: 48, visible: true }
+        ];
+        const restored = restoreExistingData(newDefs, oldDefs);
+        expect(restored[0].width).toStrictEqual(80);
+    });
 });
 
 describe("buildColumnDefinitions — typed columns", () => {
-    it("edits every temporal type through its native picker, as the promoted field does", () => {
+    it("sets numbers and dates in equal-width digits, so that a column of them lines up", () => {
         const columns = buildColumnDefinitions({
             info: [
                 { name: "date", type: "date" },
                 { name: "datetime", type: "datetime" },
-                { name: "time", type: "time" }
+                { name: "time", type: "time" },
+                { name: "number", type: "number" },
+                { name: "text", type: "text" }
             ],
             movableRows: false,
             existingColumnData: undefined,
             rowNumberHint: 1
         });
-        const editorOf = (name: string) => columns.find((column) => column.field === `labels.${name}`)?.editor;
+        const classOf = (name: string) => columns.find((column) => column.field === `labels.${name}`)?.cssClass;
 
-        expect(editorOf("date")).toBe("date");
-        expect(editorOf("datetime")).toBe("datetime");
-        // A plain input here would be a text box to type "14:05" into by hand.
-        expect(editorOf("time")).toBe("time");
+        for (const name of [ "date", "datetime", "time", "number" ]) {
+            expect(classOf(name)?.split(" ")).toContain("table-numeric-cell");
+        }
+        expect(classOf("text")).toBeUndefined();
+    });
+
+    it("right-aligns a number column, header included, so that its digits line up by place", () => {
+        const columns = buildColumnDefinitions({
+            info: [ { name: "number", type: "number" }, { name: "date", type: "date" } ],
+            movableRows: false,
+            existingColumnData: undefined,
+            rowNumberHint: 1
+        });
+        const columnOf = (name: string) => columns.find((column) => column.field === `labels.${name}`);
+
+        expect(columnOf("number")).toMatchObject({ hozAlign: "right", headerHozAlign: "right" });
+        expect(columnOf("number")?.cssClass?.split(" ")).toContain("table-right-aligned-column");
+        expect(columnOf("date")?.hozAlign).toBeUndefined();
+        expect(columnOf("date")?.cssClass?.split(" ")).not.toContain("table-right-aligned-column");
+    });
+
+    it("centers the row number column's header over its numbers", () => {
+        const [ rowNumberColumn ] = buildColumnDefinitions({
+            info: [],
+            movableRows: false,
+            existingColumnData: undefined,
+            rowNumberHint: 1
+        });
+
+        expect(rowNumberColumn).toMatchObject({ title: "#", hozAlign: "center", headerHozAlign: "center" });
+    });
+
+    it("shows and prints every column title as text", () => {
+        const markup = "<img src=x onerror=alert(1)>";
+        const columns = buildColumnDefinitions({
+            info: [
+                { name: "aliased", type: "text", title: markup },
+                { name: "unnamed", type: "text", title: "" }
+            ],
+            movableRows: false,
+            // Tabulator reads the stored title of any column back itself.
+            existingColumnData: [ { field: "title", title: markup } ],
+            rowNumberHint: 1
+        });
+
+        expect(columns.length).toBeGreaterThan(5);
+        for (const { field, titleFormatter } of columns) {
+            expect(titleFormatter, field).toBe("plaintext");
+        }
+        const column = (field: string) => columns.find((candidate) => candidate.field === field);
+        expect(column("labels.aliased")?.titleHtmlOutput).toBe(escapeHtml(markup));
+        expect(column("labels.unnamed")?.title).toBe("unnamed");
     });
 
     it("hands a url column's href through the scheme guard rather than linking the value as stored", () => {
@@ -185,7 +259,7 @@ describe("buildColumnDefinitions — typed columns", () => {
         expect(url({ getValue: () => "https://example.com" } as CellComponent)).toBe("https://example.com");
     });
 
-    it("shows a single flag as the chip a set of flags wears, and an unset cell as nothing", () => {
+    it("shows a single flag as a checkbox, ticked only when the flag is true", () => {
         const [ column ] = buildColumnDefinitions({
             info: [ { name: "done", type: "boolean" } ],
             movableRows: false,
@@ -195,20 +269,170 @@ describe("buildColumnDefinitions — typed columns", () => {
 
         const formatter = column?.formatter;
         if (typeof formatter !== "function") throw new Error("expected a formatter of its own");
-        const format = (value: unknown) =>
-            formatter({ getValue: () => value } as CellComponent, {}, () => {}) as HTMLElement;
 
-        // A stored label holds the text "true", a value fresh from the tickCross editor a real
-        // boolean; either reads as the one chip, washed with its answer.
+        // The box toggles the cell itself, so the column opens no editor.
+        expect(column?.editor).toBeUndefined();
+
+        const checkboxOf = (value: unknown, { editable = true } = {}) => {
+            const setValue = vi.fn();
+            const definition = { ...column, title: "Done", ...(!editable && { editable: false }) };
+            const cell = {
+                getValue: () => value,
+                setValue,
+                getColumn: () => ({ getDefinition: () => definition }),
+                // Tabulator registers modules on its shared class, so a read-only table built after
+                // an editable one has the edit module as well.
+                getTable: () => ({ modExists: () => true })
+            } as unknown as CellComponent;
+            const element = formatter(cell, {}, () => {}) as HTMLElement;
+            // A checkbox fires `change` only while connected, as it is inside a rendered cell.
+            document.body.append(element);
+            const checkbox = element.querySelector<HTMLInputElement>("label.tn-checkbox > input[type=checkbox]");
+            if (!checkbox) throw new Error("expected a checkbox in a tn-checkbox label");
+            expect(element.querySelector(".tn-chip")).toBeNull();
+            return { checkbox, setValue };
+        };
+
+        // A stored label holds the text "true", a value set from the box a real boolean.
         for (const set of [ "true", true ]) {
-            expect(format(set).querySelector(".tn-chip")?.className).toContain("label-flag-chip-set");
-            expect(format(set).querySelector(".tn-icon")?.getAttribute("title")).toBe("true");
+            expect(checkboxOf(set).checkbox.checked).toBe(true);
         }
-        expect(format(false).querySelector(".tn-chip")?.className).toContain("label-flag-chip-unset");
+        // A note without the label reads as false, as the promoted checkbox shows it unticked.
+        for (const unset of [ "false", false, "", undefined, null ]) {
+            expect(checkboxOf(unset).checkbox.checked).toBe(false);
+        }
 
-        // An unset cell holds no flag at all, so it wears no chip either.
-        for (const empty of [ "", undefined, null ]) {
-            expect(format(empty).querySelector(".tn-chip")).toBeNull();
+        // A click writes the new value straight to the cell, which saves it as an edit.
+        const unticked = checkboxOf(null);
+        expect(unticked.checkbox.tabIndex).toBe(0);
+        expect(unticked.checkbox.getAttribute("aria-label")).toBe("Done");
+        act(() => unticked.checkbox.click());
+        expect(unticked.setValue).toHaveBeenCalledExactlyOnceWith(true);
+
+        const ticked = checkboxOf("true");
+        act(() => ticked.checkbox.click());
+        expect(ticked.setValue).toHaveBeenCalledExactlyOnceWith(false);
+
+        // A read-only table marks its columns `editable: false`, which keeps the box as it is.
+        const readOnly = checkboxOf("true", { editable: false });
+        expect(readOnly.checkbox.tabIndex).toBe(-1);
+        act(() => readOnly.checkbox.click());
+        expect(readOnly.checkbox.checked).toBe(true);
+        expect(readOnly.setValue).not.toHaveBeenCalled();
+    });
+});
+
+describe("buildColumnDefinitions — plain cells", () => {
+    function columnOf(field: string | undefined, movableRows = false) {
+        const info: AttributeDefinitionInformation[] = [
+            { name: "mail", type: "email" }, { name: "call", type: "phone" },
+            { name: "mail", type: "text" }, { name: "owner", type: "relation" }
+        ];
+        return buildColumnDefinitions({
+            info, movableRows, existingColumnData: undefined, rowNumberHint: 100
+        }).filter((column) => column.field === field);
+    }
+
+    function format(column: ColumnDefinition, cell: object) {
+        const { formatter } = column;
+        if (typeof formatter !== "function") throw new Error("expected a formatter of its own");
+        return formatter(cell as CellComponent, {}, () => {}) as HTMLElement;
+    }
+
+    it("links an e-mail address and a phone number, and shows a repeated definition once", () => {
+        const linkOf = (field: string, value: string) => {
+            const columns = columnOf(field);
+            expect(columns).toHaveLength(1);
+            const { url } = columns[0].formatterParams as {
+                url: (cell: CellComponent) => string;
+            };
+            return url({ getValue: () => value } as CellComponent);
+        };
+        expect(linkOf("labels.mail", "a@b.c")).toBe("mailto:a@b.c");
+        expect(linkOf("labels.mail", "mailto:a@b.c")).toBe("mailto:a@b.c");
+        expect(linkOf("labels.call", "123")).toBe("tel:123");
+    });
+
+    it("keeps the number of a row up to date, with a handle only on rows that can be moved", () => {
+        let move: (position: number) => void = () => {};
+        const cell = {
+            getRow: () => ({
+                getPosition: () => 3,
+                watchPosition: (callback: typeof move) => { move = callback; }
+            })
+        };
+        const [ fixed ] = columnOf(undefined);
+        const [ movable ] = columnOf(undefined, true);
+        const element = format(fixed, cell);
+        expect(element.textContent).toBe("3");
+        expect(element.querySelector(".bx")).toBeNull();
+        move(12);
+        expect(element.textContent).toBe("12");
+
+        expect(format(movable, cell).querySelector(".bx-dots-vertical-rounded")).not.toBeNull();
+        expect(movable.width).toBe(Number(fixed.width) + 32);
+
+        // A row that is not placed yet has no number until the table places it.
+        const unplaced = format(fixed, { getRow: () => ({
+            getPosition: () => false, watchPosition: (callback: typeof move) => { move = callback; }
+        }) });
+        expect(unplaced.textContent).toBe("");
+        move(1);
+        expect(unplaced.textContent).toBe("1");
+    });
+
+    it("shows a note ID as code, and a relation as its target once that is loaded", async () => {
+        const cellOf = (value: string) => ({ getValue: () => value });
+        const [ idColumn ] = columnOf("noteId");
+        const [ ownerColumn ] = columnOf("relations.owner");
+        let idCell: HTMLElement | undefined;
+        let ownerCell: HTMLElement | undefined;
+        const owner = buildNote({ title: "Jane", "#iconClass": "bx bx-user" });
+        const getNoteFromCache = vi.spyOn(froca, "getNoteFromCache").mockReturnValueOnce(undefined);
+        await act(async () => {
+            idCell = format(idColumn, cellOf("abc123"));
+            ownerCell = format(ownerColumn, cellOf(owner.noteId));
+        });
+        getNoteFromCache.mockRestore();
+
+        expect(idCell?.outerHTML).toContain("<code");
+        expect(idCell?.textContent).toBe("abc123");
+        await vi.waitFor(() => expect(ownerCell?.textContent).toContain("Jane"));
+        const link = ownerCell;
+        expect(link?.dataset.href).toBe(`#root/${owner.noteId}`);
+        expect(link?.querySelector(".bx-user")).not.toBeNull();
+
+        // A row without the relation asks for no note.
+        const getNote = vi.spyOn(froca, "getNote");
+        await act(async () => {
+            ownerCell = format(ownerColumn, { getValue: () => null });
+        });
+        expect(ownerCell?.textContent).toBe("");
+        expect(getNote).not.toHaveBeenCalled();
+        getNote.mockRestore();
+    });
+});
+
+describe("buildColumnDefinitions — note dates", () => {
+    it("offers the creation and modification dates as hidden, read-only date & time columns", () => {
+        const columns = buildColumnDefinitions({
+            info: [],
+            movableRows: false,
+            existingColumnData: undefined,
+            rowNumberHint: 1
+        });
+
+        for (const field of [ "dateCreated", "dateModified" ]) {
+            const column = columns.find((candidate) => candidate.field === field);
+            if (!column) throw new Error(`expected a ${field} column`);
+            expect(column).toMatchObject({ visible: false, sorter: "string", cssClass: "table-numeric-cell" });
+            expect(column.editor).toBeUndefined();
+
+            const formatter = column.formatter;
+            if (typeof formatter !== "function") throw new Error("expected a formatter of its own");
+            const value = "2026-01-05T09:30:00.000Z";
+            expect(formatter({ getValue: () => value } as CellComponent, {}, () => {}))
+                .toBe(formatLabelDate(value, true));
         }
     });
 });
@@ -376,6 +600,272 @@ describe("buildColumnDefinitions — colour columns", () => {
     });
 });
 
+describe("buildColumnDefinitions — date and time columns", () => {
+    type DateTimeType = "date" | "datetime" | "time";
+    type End = [ "success", unknown ] | [ "cancel" ];
+
+    // A field loads its picker when it takes the focus; loaded here, no import outlives the file.
+    beforeAll(async () => {
+        preloadDropdownPopups();
+        await Promise.all([ import("../../react/DatePicker"), import("../../react/TimePicker") ]);
+    });
+
+    /** Takes the focus from an editor. */
+    let outside: HTMLInputElement;
+    const tables: HTMLElement[] = [];
+
+    beforeEach(() => {
+        options.set("formattingLocale", "en");
+        options.set("locale", "en");
+        options.set("firstDayOfWeek", "1");
+        outside = document.createElement("input");
+        document.body.append(outside);
+    });
+
+    afterEach(async () => {
+        // Emptied as Tabulator empties a cell, which unmounts the editor.
+        await act(async () => {
+            for (const table of tables) table.querySelector("div")?.replaceChildren();
+        });
+        for (const table of tables) table.remove();
+        tables.length = 0;
+        outside.remove();
+    });
+
+    function columnOf(type: DateTimeType) {
+        return buildColumnDefinitions({
+            info: [ { name: "when", type } ],
+            movableRows: false,
+            existingColumnData: undefined,
+            rowNumberHint: 1
+        }).find((column) => column.field === "labels.when");
+    }
+
+    /**
+     * Opens the editor of a cell as Tabulator does: builds it, puts it in the cell and runs the
+     * callback of `onRendered`. `ends` lists the calls of `success` and `cancel`, of which
+     * Tabulator takes the first, and `tableKeys` the keys that reach the table, where Tabulator
+     * listens.
+     */
+    async function editCell(type: DateTimeType, value: string | undefined) {
+        const editor = columnOf(type)?.editor;
+        if (typeof editor !== "function") throw new Error("expected an editor of its own");
+
+        const table = document.createElement("div");
+        const cell = document.createElement("div");
+        table.append(cell);
+        document.body.append(table);
+        tables.push(table);
+        const ends: End[] = [];
+        const tableKeys: string[] = [];
+        table.addEventListener("keydown", (e) => tableKeys.push(e.key));
+
+        await act(async () => {
+            let rendered = () => {};
+            const element = editor(
+                { getValue: () => value, getElement: () => cell } as unknown as CellComponent,
+                (callback) => {
+                    rendered = callback;
+                },
+                (newValue) => {
+                    ends.push([ "success", newValue ]);
+                    return true;
+                },
+                () => {
+                    ends.push([ "cancel" ]);
+                },
+                {}
+            );
+            if (!element) throw new Error("expected the editor to build a field");
+            cell.append(element);
+            rendered();
+        });
+        const input = cell.querySelector("input");
+        if (!input) throw new Error("expected a text field");
+        return { table, cell, input, ends, tableKeys };
+    }
+
+    function type(input: HTMLInputElement, text: string) {
+        act(() => {
+            input.value = text;
+            input.dispatchEvent(new Event("input", { bubbles: true }));
+        });
+    }
+
+    function press(input: HTMLInputElement, key: string) {
+        const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true });
+        act(() => {
+            input.dispatchEvent(event);
+        });
+        return event;
+    }
+
+    /** Waits for the calendar that the focus of a date field opens, and returns a day of it. */
+    async function openedDay() {
+        return await vi.waitFor(() => {
+            const day = document.querySelector<HTMLElement>(
+                ".picker-input-dialog[id] [data-calendar-date]");
+            expect(day).not.toBeNull();
+            return day as HTMLElement;
+        }, { timeout: 4000 });
+    }
+
+    /** The text of a field, with the narrow no-break space before AM and PM as a space. */
+    const textOf = (input: HTMLInputElement) => input.value.replace(/\s/g, " ");
+    const messageOf = (input: HTMLInputElement) =>
+        input.closest(".picker-input")?.querySelector(".picker-input-message");
+
+    it("edits each type in its own field, focused, standing over the cell", async () => {
+        const date = await editCell("date", "2026-12-20");
+        expect(date.cell.firstElementChild?.classList).toContain("table-values-editor");
+        expect(date.input.closest(".date-input:not(.has-time)")).not.toBeNull();
+        expect(date.input.value).toBe("12/20/2026");
+        expect(document.activeElement).toBe(date.input);
+
+        const dateTime = await editCell("datetime", "2026-12-16T18:00");
+        expect(dateTime.input.closest(".date-input.has-time")).not.toBeNull();
+        expect(textOf(dateTime.input)).toBe("12/16/2026, 6:00 PM");
+
+        const time = await editCell("time", "07:30");
+        expect(time.input.closest(".time-input")).not.toBeNull();
+        expect(textOf(time.input)).toBe("7:30 AM");
+
+        // A row without the label.
+        const empty = await editCell("date", undefined);
+        expect(empty.input.value).toBe("");
+    });
+
+    it("grows upwards over the rows above when the pane has no room below the cell", async () => {
+        const { table, cell } = await editCell("date", "2026-12-20");
+        const editor = cell.firstElementChild as HTMLElement;
+        expect(editor.classList).not.toContain("grows-upwards");
+
+        table.style.overflowY = "auto";
+        table.getBoundingClientRect = () => ({ top: 0, bottom: 140 }) as DOMRect;
+        cell.getBoundingClientRect = () => ({ top: 100, bottom: 130 }) as DOMRect;
+        Object.defineProperty(editor, "offsetHeight", { value: 60, configurable: true });
+        act(() => {
+            table.dispatchEvent(new Event("scroll"));
+        });
+        expect(editor.classList).toContain("grows-upwards");
+    });
+
+    it("reports a changed value once, and ends an edit without a change on Enter", async () => {
+        const changed = await editCell("date", "2026-12-20");
+        type(changed.input, "12/24/2026");
+        press(changed.input, "Enter");
+        expect(changed.ends[0]).toEqual([ "success", "2026-12-24" ]);
+        expect(changed.ends.filter(([ end ]) => end === "success")).toHaveLength(1);
+
+        const unchanged = await editCell("date", "2026-12-20");
+        await openedDay();
+        press(unchanged.input, "Enter");
+        expect(unchanged.ends).toEqual([ [ "cancel" ] ]);
+    });
+
+    it("ends the edit at once on Escape, and keeps the key from the table", async () => {
+        const { input, ends, tableKeys } = await editCell("date", "2026-12-20");
+        await openedDay();
+        type(input, "01/01/2030");
+        press(input, "Escape");
+        expect(ends).toEqual([ [ "cancel" ] ]);
+        expect(tableKeys).toEqual([]);
+
+        // An Escape that ends the composition of a character is the input method's own.
+        const composing = await editCell("date", "2026-12-20");
+        act(() => {
+            composing.input.dispatchEvent(new KeyboardEvent("keydown", {
+                key: "Escape", isComposing: true, bubbles: true, cancelable: true
+            }));
+        });
+        expect(composing.ends).toEqual([]);
+    });
+
+    it("keeps Up, Home and End from moving the edit or scrolling the table", async () => {
+        const { input, ends, tableKeys } = await editCell("time", "07:30");
+        for (const key of [ "ArrowUp", "Home", "End" ]) press(input, key);
+        expect(tableKeys).toEqual([]);
+        // Page Down scrolls the table, as from the editors of Tabulator.
+        press(input, "PageDown");
+        expect(tableKeys).toEqual([ "PageDown" ]);
+        expect(ends).toEqual([]);
+    });
+
+    it("keeps invalid text on Tab, with its message, and lets a valid Tab through", async () => {
+        const { input, ends, tableKeys } = await editCell("date", "2026-12-20");
+        type(input, "13/45/2026");
+        expect(press(input, "Tab").defaultPrevented).toBe(true);
+        expect(tableKeys).toEqual([]);
+        expect(messageOf(input)).not.toBeNull();
+        expect(ends).toEqual([]);
+
+        type(input, "12/24/2026");
+        expect(press(input, "Tab").defaultPrevented).toBe(false);
+        // Tabulator moves the edit to the next cell, and the focus leaving commits the field.
+        expect(tableKeys).toEqual([ "Tab" ]);
+    });
+
+    it("ends the edit when the focus leaves it, after the field reports a change", async () => {
+        const changed = await editCell("datetime", "2026-12-16T18:00");
+        type(changed.input, "12/16/2026, 7:15 PM");
+        act(() => outside.focus());
+        expect(changed.ends[0]).toEqual([ "success", "2026-12-16T19:15" ]);
+
+        // An emptied field leaves the label without a value, as the native field did.
+        const emptied = await editCell("date", "2026-12-20");
+        type(emptied.input, "");
+        act(() => outside.focus());
+        expect(emptied.ends[0]).toEqual([ "success", "" ]);
+
+        const unchanged = await editCell("time", "07:30");
+        act(() => outside.focus());
+        expect(unchanged.ends).toEqual([ [ "cancel" ] ]);
+    });
+
+    it("keeps the edit with the focus in its dropdown, which closes with the editor", async () => {
+        const { cell, input, ends } = await editCell("date", "2026-12-20");
+        const day = await openedDay();
+        act(() => day.focus());
+        expect(ends).toEqual([]);
+
+        // A change in the cell that leaves the editor in it keeps the editor mounted.
+        await act(async () => cell.append(document.createElement("span")));
+        expect(cell.contains(input)).toBe(true);
+
+        // Tabulator empties the cell at the end of an edit, and leaves the editor mounted.
+        await act(async () => cell.replaceChildren());
+
+        await vi.waitFor(() => expect(document.querySelector(".picker-input-dialog")).toBeNull());
+    });
+
+    it("shows a time as the time field writes it, and other text as it is stored", () => {
+        const formatter = columnOf("time")?.formatter;
+        if (typeof formatter !== "function") throw new Error("expected a formatter of its own");
+        const shown = (value: unknown) => String(formatter(
+            { getValue: () => value } as CellComponent, {}, () => {})).replace(/\s/g, " ");
+
+        expect(shown("07:30")).toBe("7:30 AM");
+        expect(shown("22:45:10")).toBe("10:45 PM");
+        expect(shown("after lunch")).toBe("after lunch");
+        expect(shown(undefined)).toBe("");
+    });
+
+    it("shows markup in a value of each type as text, which Tabulator writes as HTML", () => {
+        const value = "<img src=x onerror=alert(1)>";
+        const types = [ "date", "datetime", "time" ] as const;
+        const cells = types.map((type) => {
+            const formatter = columnOf(type)?.formatter;
+            if (typeof formatter !== "function") throw new Error("expected a formatter of its own");
+            const cell = document.createElement("div");
+            cell.innerHTML = String(
+                formatter({ getValue: () => value } as CellComponent, {}, () => {}));
+            return { type, images: cell.querySelectorAll("img").length, text: cell.textContent };
+        });
+
+        expect(cells).toEqual(types.map((type) => ({ type, images: 0, text: value })));
+    });
+});
+
 describe("buildColumnDefinitions — select columns", () => {
     /** Resolves the params a column hands its editor, which Tabulator asks for as a function. */
     function editorParamsOf(column: ColumnDefinition | undefined) {
@@ -422,6 +912,40 @@ describe("buildColumnDefinitions — select columns", () => {
 
         // Asked but unanswered — a column whose definition has since gone — falls back to its own.
         expect(editorParamsOf(selectColumn(undefined, () => undefined)).options).toEqual([ "Todo", "Done" ]);
+    });
+
+    it("edits the value in a focused field, and reports the option that is picked", async () => {
+        const column = selectColumn(vi.fn());
+        const { editor, editorParams } = column ?? {};
+        if (typeof editor !== "function") throw new Error("expected an editor of its own");
+        if (typeof editorParams !== "function") throw new Error("expected params as a function");
+
+        const success = vi.fn();
+        let built: HTMLElement | undefined;
+        await act(async () => {
+            const element = editor({ getValue: () => "Todo" } as CellComponent, () => {}, success,
+                () => {}, editorParams({} as CellComponent));
+            if (!element) throw new Error("expected the editor to build a field");
+            built = element;
+            document.body.append(built);
+        });
+        const input = document.querySelector<HTMLInputElement>(".table-values-editor input");
+        expect(input).not.toBeNull();
+        expect(input?.value).toBe("Todo");
+        await vi.waitFor(() => expect(document.activeElement).toBe(input));
+
+        const option = await vi.waitFor(() => {
+            const items = [ ...document.querySelectorAll<HTMLElement>("[role=option]") ];
+            const done = items.find((item) => item.textContent?.includes("Done"));
+            if (!done) throw new Error("expected the options to be listed");
+            return done;
+        });
+        await act(async () => {
+            option.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+            option.click();
+        });
+        expect(success).toHaveBeenCalledWith("Done");
+        built?.remove();
     });
 
     it("leaves the editor no way to create where the caller offers none", () => {
@@ -494,6 +1018,23 @@ describe("buildColumnDefinitions — multi-valued columns", () => {
         picker.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
         expect(success).toHaveBeenCalledWith([ "#ff0000" ]);
 
+        element.remove();
+    });
+
+    it("goes on while the focus moves within the field, and ends when another cell takes it",
+        async () => {
+        const { element, success } = await editMultiCell("color", [ "#ff0000" ]);
+        const picker = element.querySelector("input[type=color]");
+        const button = element.querySelector("button");
+        const otherCell = document.createElement("input");
+        if (!picker || !button) throw new Error("expected a picker and a button");
+        const leaveFor = (relatedTarget: Element) => picker.dispatchEvent(
+            new FocusEvent("focusout", { bubbles: true, relatedTarget }));
+
+        leaveFor(button);
+        expect(success).not.toHaveBeenCalled();
+        leaveFor(otherCell);
+        expect(success).toHaveBeenCalledExactlyOnceWith([ "#ff0000" ]);
         element.remove();
     });
 
@@ -630,5 +1171,96 @@ describe("formatLabelDate", () => {
         expect(formatLabelDate(undefined, false)).toBe("");
         expect(formatLabelDate(null, true)).toBe("");
         expect(formatLabelDate("", false)).toBe("");
+    });
+});
+
+describe("title column", () => {
+    function renderTitleCell({ editable }: { editable: boolean }) {
+        const column = buildColumnDefinitions({
+            info: [],
+            movableRows: false,
+            existingColumnData: undefined,
+            rowNumberHint: 1
+        }).find((candidate) => candidate.field === "title");
+        const formatter = column?.formatter;
+        if (typeof formatter !== "function") throw new Error("expected a formatter of its own");
+
+        const cellElement = document.createElement("div");
+        cellElement.className = editable ? "tabulator-cell tabulator-editable" : "tabulator-cell";
+        const cellClick = vi.fn();
+        cellElement.addEventListener("click", cellClick);
+        const row = { getData: () => ({ noteId: "abc123", iconClass: "bx bx-file", colorClass: "" }) };
+        act(() => {
+            cellElement.append(formatter({ getValue: () => "My note", getRow: () => row } as unknown as CellComponent, {}, () => {}) as HTMLElement);
+        });
+        document.body.append(cellElement);
+
+        const title = cellElement.querySelector<HTMLElement>(".reference-link");
+        const openButton = cellElement.querySelector<HTMLButtonElement>(".table-open-note button");
+        if (!title || !openButton) throw new Error("expected a title and an open button");
+        return { cellElement, cellClick, title, openButton };
+    }
+
+    it("opens the note in quick edit from the open button, without starting to edit the cell", () => {
+        const triggerCommand = vi.spyOn(appContext, "triggerCommand").mockReturnValue(undefined);
+        const { cellClick, openButton } = renderTitleCell({ editable: true });
+
+        act(() => openButton.click());
+
+        expect(triggerCommand).toHaveBeenCalledWith("openInPopup", { noteIdOrPath: "abc123" });
+        expect(cellClick).not.toHaveBeenCalled();
+        triggerCommand.mockRestore();
+    });
+
+    it("leaves a plain click on an editable title to the cell's editor, and opens a read-only one", () => {
+        const triggerCommand = vi.spyOn(appContext, "triggerCommand").mockReturnValue(undefined);
+
+        const editable = renderTitleCell({ editable: true });
+        act(() => editable.title.click());
+        expect(editable.cellClick).toHaveBeenCalledTimes(1);
+        expect(triggerCommand).not.toHaveBeenCalled();
+
+        const readOnly = renderTitleCell({ editable: false });
+        act(() => readOnly.title.click());
+        expect(triggerCommand).toHaveBeenCalledWith("openInPopup", { noteIdOrPath: "abc123" });
+        triggerCommand.mockRestore();
+    });
+
+    it("follows the note link on a Ctrl, Shift or middle click instead of editing the cell", () => {
+        goToLinkExt.mockClear();
+        const { cellClick, title } = renderTitleCell({ editable: true });
+
+        act(() => {
+            title.dispatchEvent(new MouseEvent("click", { bubbles: true, ctrlKey: true }));
+            title.dispatchEvent(new MouseEvent("click", { bubbles: true, shiftKey: true }));
+            title.dispatchEvent(new MouseEvent("auxclick", { bubbles: true, button: 1 }));
+            // The right button opens the menu of the row instead.
+            title.dispatchEvent(new MouseEvent("auxclick", { bubbles: true, button: 2 }));
+        });
+
+        expect(goToLinkExt).toHaveBeenCalledTimes(3);
+        expect(goToLinkExt).toHaveBeenCalledWith(expect.any(MouseEvent), "#root/abc123");
+        expect(cellClick).not.toHaveBeenCalled();
+    });
+
+    // Tabulator opens the editor when the cell takes focus, which a press gives it before the click
+    // arrives, so a press meant for the link must not focus the cell.
+    it("keeps a Ctrl, Shift or middle press on the title from focusing the cell, but not a plain one", () => {
+        const { cellElement, title } = renderTitleCell({ editable: true });
+        const cellMouseDown = vi.fn();
+        cellElement.addEventListener("mousedown", cellMouseDown);
+        const press = (init: MouseEventInit) => {
+            const event = new MouseEvent("mousedown", { bubbles: true, cancelable: true, ...init });
+            title.dispatchEvent(event);
+            return event.defaultPrevented;
+        };
+
+        expect(press({ ctrlKey: true })).toBe(true);
+        expect(press({ shiftKey: true })).toBe(true);
+        expect(press({ button: 1 })).toBe(true);
+        expect(cellMouseDown).not.toHaveBeenCalled();
+
+        expect(press({})).toBe(false);
+        expect(cellMouseDown).toHaveBeenCalledTimes(1);
     });
 });

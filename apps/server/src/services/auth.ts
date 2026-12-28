@@ -1,12 +1,31 @@
-import { attributes, options, password as passwordService, password_encryption as passwordEncryptionService } from "@triliumnext/core";
+import {
+    attributes,
+    cls,
+    hasExistingData,
+    isSetupAuthorized,
+    options,
+    password as passwordService,
+    password_encryption as passwordEncryptionService
+} from "@triliumnext/core";
 import type { NextFunction, Request, Response } from "express";
+import { t } from "i18next";
 
 import config from "./config.js";
 import { isInternalElectronRequest } from "./electron_request.js";
-import recoveryCodeService from "./encryption/recovery_codes.js";
+import recoveryCodeService, { RECOVERY_CODE_SHAPE } from "./encryption/recovery_codes.js";
 import etapiTokenService from "./etapi_tokens.js";
 import { getLog } from "@triliumnext/core";
+import { isInteractiveSession, isSyncSession, markLoggedOut } from "./login_session.js";
 import openID from "./open_id.js";
+import {
+    countWrongCode,
+    getSecondFactorCheck,
+    getWaitUntil,
+    hasResetWords,
+    matchesResetWords,
+    readWrongCodes,
+    recordSignInAttempt
+} from "./second_factor.js";
 import sqlInit from "./sql_init.js";
 import totp from "./totp.js";
 import { isElectron } from "./utils.js";
@@ -37,7 +56,7 @@ function checkAuth(req: Request, res: Response, next: NextFunction) {
     if (isInternalElectronRequest(req) || noAuthentication) {
         next();
         return;
-    } else if (!req.session.loggedIn && !noAuthentication) {
+    } else if (!isInteractiveSession(req.session)) {
         // check redirectBareDomain option first
 
         // cannot use options.getOptionBool currently => it will throw an error on new installations
@@ -71,7 +90,7 @@ function checkAuth(req: Request, res: Response, next: NextFunction) {
         });
         return;
     } else if (currentSsoStatus) {
-        if (req.oidc?.isAuthenticated() && req.session.loggedIn) {
+        if (req.oidc?.isAuthenticated()) {
             next();
             return;
         }
@@ -87,7 +106,7 @@ function checkAuth(req: Request, res: Response, next: NextFunction) {
         // only runs on res.end(), so with an async store the SPA's immediately-following
         // /bootstrap sub-request could otherwise read the still-loggedIn session and bounce
         // back through this branch instead of seeing loggedIn:false.
-        req.session.loggedIn = false;
+        markLoggedOut(req.session);
         req.session.save((err) => {
             if (err) console.error("Error saving session after OIDC session lapse:", err);
             next();
@@ -108,14 +127,44 @@ export function refreshAuth() {
     noAuthentication = (config.General && config.General.noAuthentication === true);
 }
 
+/**
+ * Whether an uninitialized instance may let this request through unauthenticated.
+ *
+ * The bypass below exists because an instance with no database has nobody to authenticate and
+ * nothing worth protecting. An instance sitting in the setup wizard with a knowledge base behind it
+ * has both: the database is attached, and every route that reaches it through SQL rather than
+ * through becca works exactly as it would on a running instance. Taking a backup of it and
+ * downloading that backup are two such routes.
+ *
+ * So for the length of that window the bypass is conditional on the wizard's own token instead of
+ * being granted outright. The exemptions are the ones `checkSetupAuth` makes, for the same reasons.
+ */
+function mayPassAsUninitialized(req: Request): boolean {
+    if (sqlInit.isDbInitialized()) {
+        return false;
+    }
+    if (!hasExistingData() || isInternalElectronRequest(req) || noAuthentication) {
+        return true;
+    }
+
+    return isSetupAuthorized(readSetupAuthToken(req));
+}
+
+function readSetupAuthToken(req: Request): string | undefined {
+    const token = req.headers["trilium-setup-auth"];
+
+    return typeof token === "string" ? token : undefined;
+}
+
 // for electron things which need network stuff
 //  currently, we're doing that for file upload because handling form data seems to be difficult
 function checkApiAuthOrElectron(req: Request, res: Response, next: NextFunction) {
-    if (!sqlInit.isDbInitialized()) {
+    if (mayPassAsUninitialized(req)) {
         return next();
     }
 
-    if (!req.session.loggedIn && !isInternalElectronRequest(req) && !noAuthentication) {
+    if (!isInteractiveSession(req.session) && !isInternalElectronRequest(req)
+        && !noAuthentication) {
         console.warn(`Missing session with ID '${req.sessionID}'.`);
         reject(req, res, "Logged in session not found");
     } else {
@@ -124,7 +173,7 @@ function checkApiAuthOrElectron(req: Request, res: Response, next: NextFunction)
 }
 
 function checkApiAuth(req: Request, res: Response, next: NextFunction) {
-    if (!sqlInit.isDbInitialized()) {
+    if (mayPassAsUninitialized(req)) {
         return next();
     }
 
@@ -138,9 +187,26 @@ function checkApiAuth(req: Request, res: Response, next: NextFunction) {
         return next();
     }
 
-    if (!req.session.loggedIn) {
+    if (!isInteractiveSession(req.session)) {
         console.warn(`Missing session with ID '${req.sessionID}'.`);
         reject(req, res, "Logged in session not found");
+    } else {
+        next();
+    }
+}
+
+/**
+ * Guards the routes that a sync client calls after its login, which accept only a sync session.
+ * A first sync reaches them without a login, as it reaches every route while the database is not
+ * initialized.
+ */
+function checkSyncAuth(req: Request, res: Response, next: NextFunction) {
+    if (mayPassAsUninitialized(req) || isInternalElectronRequest(req) || noAuthentication) {
+        return next();
+    }
+
+    if (!isSyncSession(req.session)) {
+        reject(req, res, "Sync session not found");
     } else {
         next();
     }
@@ -175,6 +241,34 @@ function checkAppNotInitialized(req: Request, res: Response, next: NextFunction)
     } else {
         next();
     }
+}
+
+/**
+ * Guards the setup routes that could replace or erase a knowledge base sitting behind the wizard.
+ *
+ * The rest of the authentication in this file stands down while the database is uninitialized, which
+ * is exactly what an instance in setup mode reports, so nothing else here covers these routes. See
+ * `setup_auth` in core for why the session cannot be used and what is used instead.
+ *
+ * Three ways past it, all of them cases where there is nothing to guard against: an instance with no
+ * knowledge base behind the wizard, which is the ordinary first run; the desktop's own renderer,
+ * which reaches the server over the custom protocol and is the application itself; and an instance
+ * configured for no authentication, which has already said it trusts whoever can reach it.
+ *
+ * Over the network the lock does not depend on the password row, which syncs: when it is empty,
+ * nothing unlocks the wizard.
+ */
+function checkSetupAuth(req: Request, res: Response, next: NextFunction) {
+    if (!hasExistingData() || isInternalElectronRequest(req) || noAuthentication) {
+        return next();
+    }
+
+    if (!isSetupAuthorized(readSetupAuthToken(req))) {
+        reject(req, res, "The existing knowledge base has not been unlocked.");
+        return;
+    }
+
+    next();
 }
 
 function checkEtapiToken(req: Request, res: Response, next: NextFunction) {
@@ -213,19 +307,68 @@ async function checkCredentials(req: Request, res: Response, next: NextFunction)
     const password = colonIndex === -1 ? "" : auth.substr(colonIndex + 1);
     // username is ignored
 
-    if (!(await passwordEncryptionService.verifyPassword(password))) {
+    // Checked before the password so that the answer says nothing about the password.
+    const totpToken = req.headers["trilium-totp"];
+    if (getSecondFactorCheck() !== "none" && (typeof totpToken !== "string" || !totpToken)) {
+        res.setHeader("Content-Type", "text/plain").status(401).send("TOTP token is required");
+        getLog().warn(`Missing TOTP token from ${req.ip}, rejecting.`);
+        return;
+    }
+
+    // Middleware runs before the route opens a CLS context, and `verifyTOTP()` and
+    // `verifyRecoveryCode()` write options when they accept a code.
+    const refusal = await cls.init(() => verifyLoginCredentials(password, totpToken));
+    if (refusal?.factor === "password") {
         res.setHeader("Content-Type", "text/plain").status(401).send("Incorrect password");
-        getLog().info(`WARNING: Wrong password from ${req.ip}, rejecting.`);
+        getLog().warn(`Wrong password from ${req.ip}, rejecting.`);
+    } else if (refusal) {
+        res.setHeader("Content-Type", "text/plain").status(401).send(describeRefusal(refusal));
+        getLog().warn(`Wrong TOTP token from ${req.ip}, rejecting.`);
     } else {
         next();
+    }
+}
+
+/** Returns the message that `checkCredentials()` sends for a refused second factor. */
+export function describeRefusal({ reason, waitUntil }: LoginRefusal): string {
+    const time = waitUntil ? new Date(waitUntil).toISOString() : "";
+    switch (reason) {
+        case "wait":
+            return t("second_factor.refused-wait", { time });
+        case "step-ahead":
+            return t("second_factor.refused-step-ahead", { time });
+        case "unreadable":
+            return t("second_factor.refused-unreadable");
+        case "removed":
+            return t("second_factor.refused-removed");
+        default:
+            // `getRefusedFactor()` in `setup.tsx` matches this text, "Incorrect password" and
+            // "TOTP token is required", so the three stay English.
+            return "Incorrect TOTP token";
     }
 }
 
 export type LoginFactor = "password" | "totp";
 
 /**
- * Verifies submitted login credentials, returning the factor that failed or `null` when they are all
- * valid.
+ * Why a second factor was refused other than a wrong code: a wait after wrong codes, a stored time
+ * step ahead of the clock, a factor that cannot be checked, or a factor that
+ * `TRILIUM_RESET_SECOND_FACTOR` removed at an earlier start.
+ */
+export type SecondFactorRefusal = "wait" | "step-ahead" | "unreadable" | "removed";
+
+export interface LoginRefusal {
+    factor: LoginFactor;
+    reason?: SecondFactorRefusal;
+    /**
+     * When codes are accepted again, for `wait` and `step-ahead`, in milliseconds since the epoch.
+     */
+    waitUntil?: number;
+}
+
+/**
+ * Verifies submitted login credentials, returning what was refused or `null` when they are all
+ * valid. A right password sent without a right code is recorded for the security records card.
  *
  * The password is checked BEFORE the TOTP / recovery-code second factor on purpose: verifying a
  * recovery code consumes it (codes are single-use, see {@link recoveryCodeService.verifyRecoveryCode}).
@@ -233,24 +376,63 @@ export type LoginFactor = "password" | "totp";
  * wrong password — silently wasting one of the user's limited codes. Password-first guarantees a
  * recovery code is only ever consumed once the rest of the login is known to succeed.
  */
-export async function verifyLoginCredentials(password: string, totpToken: string): Promise<LoginFactor | null> {
-    if (!(await passwordEncryptionService.verifyPassword(password))) {
-        return "password";
+export async function verifyLoginCredentials(
+    password: unknown,
+    totpToken: unknown
+): Promise<LoginRefusal | null> {
+    if (typeof password !== "string" || !(await passwordEncryptionService.verifyPassword(password))) {
+        return { factor: "password" };
     }
 
-    if (totp.isTotpEnabled() && !verifyTOTP(totpToken)) {
-        return "totp";
+    const answer = typeof totpToken === "string" ? totpToken : "";
+    const refusal = verifySecondFactor(answer);
+    if (refusal) {
+        recordSignInAttempt(!answer ? "no-code"
+            : RECOVERY_CODE_SHAPE.test(answer) ? "wrong-recovery-code" : "wrong-code");
     }
-
-    return null;
+    return refusal;
 }
 
-function verifyTOTP(submittedTotpToken: string) {
-    if (totp.validateTOTP(submittedTotpToken)) {
-        return true;
+/**
+ * Checks what the login asks for after a right password. Wrong TOTP codes are counted for the whole
+ * server, and five in a row start a wait. A value shaped like a recovery code is neither counted
+ * nor held back by a wait, since it carries 128 bits.
+ */
+function verifySecondFactor(answer: string): LoginRefusal | null {
+    const check = getSecondFactorCheck();
+    if (check === "none") {
+        return null;
+    }
+    if (check === "unreadable") {
+        return { factor: "totp", reason: "unreadable" };
+    }
+    if (check === "words" && !hasResetWords()) {
+        return { factor: "totp", reason: "removed" };
+    }
+    if (!answer) {
+        return { factor: "totp" };
+    }
+    if (check === "code" && RECOVERY_CODE_SHAPE.test(answer)) {
+        return recoveryCodeService.verifyRecoveryCode(answer) ? null : { factor: "totp" };
     }
 
-    return recoveryCodeService.verifyRecoveryCode(submittedTotpToken);
+    const waitUntil = getWaitUntil(readWrongCodes());
+    if (waitUntil !== null) {
+        return { factor: "totp", reason: "wait", waitUntil };
+    }
+
+    if (check === "words" ? matchesResetWords(answer) : totp.verifyTOTP(answer)) {
+        return null;
+    }
+
+    // No time step was tried, so the code is not counted as a guess.
+    const stepWaitUntil = check === "code" ? totp.getStepWaitUntil() : null;
+    if (stepWaitUntil !== null) {
+        return { factor: "totp", reason: "step-ahead", waitUntil: stepWaitUntil };
+    }
+
+    countWrongCode();
+    return { factor: "totp" };
 }
 
 export default {
@@ -260,7 +442,9 @@ export default {
     checkPasswordSet,
     checkPasswordNotSet,
     checkAppNotInitialized,
+    checkSetupAuth,
     checkApiAuthOrElectron,
+    checkSyncAuth,
     checkEtapiToken,
     checkCredentials
 };

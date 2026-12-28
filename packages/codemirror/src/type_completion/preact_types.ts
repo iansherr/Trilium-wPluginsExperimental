@@ -19,8 +19,7 @@ import preactDom from "../../../../node_modules/preact/src/dom.d.ts?raw";
 import preactIndex from "../../../../node_modules/preact/src/index.d.ts?raw";
 import preactJsx from "../../../../node_modules/preact/src/jsx.d.ts?raw";
 // The Trilium-specific `trilium:preact` surface (components + defineWidget) is the
-// shared single source of truth in commons — the same definition the script-deployer
-// uses, drift-guarded against the real `preactAPI`.
+// shared single source of truth in commons, drift-guarded against the real `preactAPI`.
 import triliumPreactSurface from "../../../commons/src/lib/script_api_preact.ts?raw";
 
 /**
@@ -84,6 +83,7 @@ declare module "trilium:api" {
         getNoteContexts, getMainNoteContexts, getActiveContextTextEditor, getActiveContextCodeEditor,
         getActiveNoteDetailWidget, getActiveContextNotePath, getComponentByEl,
         showMessage, showError, showInfoDialog, showConfirmDialog, showPromptDialog,
+        pickSingleItem,
         createLink, createNoteLink, triggerCommand, triggerEvent, setupElementTooltip,
         protectNote, protectSubTree,
         getTodayNote, getDayNote, getWeekFirstDayNote, getWeekNote, getMonthNote, getQuarterNote, getYearNote,

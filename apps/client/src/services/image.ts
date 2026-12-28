@@ -1,4 +1,7 @@
+import { imageExtensionForMime } from "@triliumnext/commons/src/lib/image_mimes.js";
+
 import { t } from "./i18n.js";
+import { getImageDownloadUrl } from "./image_urls.js";
 import open, { getUrlForDownload } from "./open.js";
 import toastService, { showError } from "./toast.js";
 import utils from "./utils.js";
@@ -72,21 +75,6 @@ export async function downloadImage(src: string) {
     }
 }
 
-/** Maps an embedded image's `src` to the download endpoint of its backing note or attachment. */
-export function getImageDownloadUrl(src: string) {
-    const noteMatch = src.match(/(?:^|\/)api\/images\/([^/?#]+)\//);
-    if (noteMatch) {
-        return `api/notes/${noteMatch[1]}/download`;
-    }
-
-    const attachmentMatch = src.match(/(?:^|\/)api\/attachments\/([^/?#]+)\/image\//);
-    if (attachmentMatch) {
-        return `api/attachments/${attachmentMatch[1]}/download`;
-    }
-
-    return null;
-}
-
 /** Fetches the image as a blob, throwing on a non-OK response so error pages aren't copied/saved. */
 async function fetchImageBlob(src: string) {
     const response = await fetch(src);
@@ -132,9 +120,12 @@ export function getFileNameFromSrc(src: string, mimeType?: string) {
         name = lastSegment || "image";
     }
 
-    // Ensure an extension, since a blob: URL carries none: derive it from the MIME type.
+    // Ensure an extension, since a blob: URL carries none: derive it from the MIME type. No
+    // fallback — a media type too malformed to name a format is left to say nothing, rather than
+    // having a guess appended to the file the user is about to save.
     if (mimeType && !name.includes(".")) {
-        const extension = mimeType.split("/")[1]?.split("+")[0]; // e.g. "image/svg+xml" → "svg"
+        const extension = imageExtensionForMime(mimeType, "");
+
         if (extension) {
             name += `.${extension}`;
         }

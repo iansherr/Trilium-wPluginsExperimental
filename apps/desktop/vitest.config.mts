@@ -26,7 +26,7 @@ export default defineConfig(() => ({
             // mock value is still what the code receives, so the value is never used.
             ELECTRON_OVERRIDE_DIST_PATH: "/nonexistent/electron-dist-test-override"
         },
-        include: ["src/**/*.spec.ts"],
+        include: ["src/**/*.spec.ts", "electron-forge/**/*.spec.ts"],
         reporters: [
             "verbose",
             ["junit", { outputFile: "./test-output/vitest/junit.xml", addFileAttribute: true }]
@@ -41,7 +41,13 @@ export default defineConfig(() => ({
             // every path is unambiguous.
             reporter: ["text", "html", ["lcov", { projectRoot: resolve(__dirname, "../..") }]],
             include: ["src/**/*.{ts,tsx}"],
-            exclude: ["**/*.{test,spec}.{ts,mts,cts,tsx,js,jsx}", "**/*.d.ts"]
+            exclude: ["**/*.{test,spec}.{ts,mts,cts,tsx,js,jsx}", "**/*.d.ts"],
+            thresholds: {
+                lines: 100,
+                statements: 100,
+                functions: 100,
+                branches: 100
+            }
         }
     }
 }));

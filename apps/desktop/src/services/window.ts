@@ -1,18 +1,22 @@
-import { app_info, cls, events, getLog, keyboard_actions as keyboardActionsService, options as optionService, sql_init, utils as coreUtils } from "@triliumnext/core";
+import { app_info, becca_loader, cls, events, getLog, isNextBasedTheme, isSetupRequested, keyboard_actions as keyboardActionsService, options as optionService, sql_init, utils as coreUtils } from "@triliumnext/core";
 import { RESOURCE_DIR } from "@triliumnext/server/src/services/resource_dir.js";
 import { supportsBackgroundMaterial } from "@triliumnext/server/src/services/utils.js";
 import { type BrowserWindow, type BrowserWindowConstructorOptions, default as electron, type Session, type WebContents } from "electron";
+import { t } from "i18next";
 import path from "path";
+import { fileURLToPath } from "url";
 
+import { armFirstPaintGate, releaseFirstPaint } from "./first_paint_gate.js";
 import { markStartupMetric } from "./startup_metrics.js";
-import { TRILIUM_APP_BASE_URL } from "./trilium_app_origin.js";
+import { isTriliumAppShellUrl, TRILIUM_APP_BASE_URL } from "./trilium_app_origin.js";
 import { setupWebContentsSecurity } from "./web_contents_security.js";
+import { createWindowStateKeeper, keepInsideWorkArea } from "./window_state.js";
 
 // Preload bundle path. Two layouts:
 //   - Dev: this file lives at apps/desktop/src/services/window.ts, and the
 //     preload bundle is one level up at apps/desktop/src/preload.compiled.cjs
 //     (built in place by scripts/electron-start.mts).
-//   - Prod: this file is bundled into apps/desktop/dist/main.cjs, with
+//   - Prod: this file is bundled into apps/desktop/dist/main.mjs, with
 //     preload.cjs sitting next to it in dist/ (NOT one level up — getting
 //     this wrong leaves the renderer without `window.electronApi`).
 //
@@ -31,12 +35,20 @@ function getPreloadScript(): string {
     return preloadScriptCache;
 }
 
+/** How long an app window stays hidden at most while waiting for the renderer's first frame. */
+const WINDOW_REVEAL_TIMEOUT_MS = 3000;
+
 // Prevent the window being garbage collected
 let mainWindow: BrowserWindow | null;
 let setupWindow: BrowserWindow | null;
 let allWindows: BrowserWindow[] = []; // Used to store all windows, sorted by the order of focus.
 const loadedSpellcheckSessions = new WeakSet<Session>();
 const exportRevealSessions = new WeakSet<Session>();
+const deferredWindowStateManagers = new WeakMap<BrowserWindow, () => void>();
+/** Windows created with background effects, whose material follows the `theme` and `layoutOrientation` options. */
+const backgroundEffectWindows = new Set<BrowserWindow>();
+/** The options {@link getBackgroundMaterial} and {@link getVibrancy} derive the material from. */
+const BACKGROUND_MATERIAL_OPTIONS = new Set([ "theme", "layoutOrientation" ]);
 
 // Set to `true` once the app is genuinely quitting (via `before-quit`, which fires
 // for every real quit path: Cmd+Q, the tray "Quit" item, the app menu, OS shutdown).
@@ -62,15 +74,30 @@ function trackWindowFocus(win: BrowserWindow) {
     });
 }
 
+/**
+ * Opens an extra window from the main process, for callers with no renderer to
+ * open it from (the `--new-window` command line). The client opens its own
+ * extra windows through `window.open`, which `installWindowOpenPolicy` turns
+ * into a window in the opener's renderer process; both paths end in
+ * `adoptExtraWindow()`.
+ */
 async function createExtraWindow(extraWindowHash: string) {
-    const spellcheckEnabled = optionService.getOptionBool("spellCheckEnabled");
-
     const { BrowserWindow } = await import("electron");
 
-    const win = new BrowserWindow({
+    const win = new BrowserWindow(getExtraWindowOptions());
+    // Before the page loads, so that its first paint is held from its first request on.
+    adoptExtraWindow(win);
+    win.loadURL(`${TRILIUM_APP_BASE_URL}?extraWindow=1${extraWindowHash}`);
+}
+
+/** Constructor options shared by both ways an extra window is created. */
+function getExtraWindowOptions(): BrowserWindowConstructorOptions {
+    return {
         width: 1000,
         height: 800,
         title: "Trilium Notes",
+        // Shown on the renderer's first frame, which `armFirstPaintGate()` holds until the interface is rendered.
+        show: false,
         webPreferences: {
             nodeIntegration: false,
             contextIsolation: true,
@@ -84,13 +111,17 @@ async function createExtraWindow(extraWindowHash: string) {
         },
         ...getWindowExtraOpts(),
         icon: getIcon()
-    });
+    };
+}
 
+/** Per-window wiring for an extra window, whichever way it was created. */
+function adoptExtraWindow(win: BrowserWindow) {
+    keepInsideWorkArea(win);
     win.setMenuBarVisibility(false);
-    win.loadURL(`${TRILIUM_APP_BASE_URL}?extraWindow=1${extraWindowHash}`);
-
-    configureWebContents(win.webContents, spellcheckEnabled);
-
+    armFirstPaintGate(win.webContents);
+    revealOnFirstPaint(win);
+    trackBackgroundEffects(win);
+    configureWebContents(win.webContents, optionService.getOptionBool("spellCheckEnabled"));
     trackWindowFocus(win);
 }
 
@@ -108,9 +139,7 @@ async function createMainWindow(startHidden = false) {
         ]);
     }
 
-    const windowStateKeeper = (await import("electron-window-state")).default; // should not be statically imported
-
-    const mainWindowState = windowStateKeeper({
+    const mainWindowState = createWindowStateKeeper({
         // default window width & height, so it's usable on a 1600 * 900 display (including some extra panels etc.)
         defaultWidth: 1200,
         defaultHeight: 800
@@ -128,10 +157,8 @@ async function createMainWindow(startHidden = false) {
         minWidth: 500,
         minHeight: 400,
         title: "Trilium Notes",
-        // Start hidden (launched at login with hide-on-autostart) means the window
-        // is never shown until the user summons it from the tray. Constructing it
-        // hidden avoids a visible flash that show()-then-hide() would cause.
-        show: !startHidden,
+        // Shown on the renderer's first frame, or never when started hidden in the tray.
+        show: false,
         webPreferences: {
             nodeIntegration: false,
             contextIsolation: true,
@@ -147,15 +174,30 @@ async function createMainWindow(startHidden = false) {
         ...getWindowExtraOpts()
     });
 
+    trackBackgroundEffects(mainWindow);
     markStartupMetric("main-window-created");
     // First time the renderer has produced a frame of the page — the closest
     // main-process signal to "the window displays something".
     mainWindow.once("ready-to-show", () => markStartupMetric("main-window-first-paint"));
     mainWindow.webContents.once("did-finish-load", () => markStartupMetric("main-window-load-finished"));
 
-    mainWindowState.manage(mainWindow);
+    // `manage()` maximizes, which reveals a hidden window, so it runs on the reveal.
+    const win = mainWindow;
+    const manageWindowState = () => {
+        if (deferredWindowStateManagers.delete(win)) {
+            mainWindowState.manage(win);
+        }
+    };
+    deferredWindowStateManagers.set(win, manageWindowState);
+    // This event is a fallback for a reveal that does not use showWindow().
+    win.once("show", manageWindowState);
+
+    if (!startHidden) {
+        revealOnFirstPaint(win);
+    }
 
     mainWindow.setMenuBarVisibility(false);
+    armFirstPaintGate(mainWindow.webContents);
     mainWindow.loadURL(TRILIUM_APP_BASE_URL);
     // Close-to-tray: when enabled, closing the main window hides it to the tray
     // instead of quitting. Only intercepts a genuine window close (not an app
@@ -170,6 +212,22 @@ async function createMainWindow(startHidden = false) {
 
     configureWebContents(mainWindow.webContents, spellcheckEnabled);
     trackWindowFocus(mainWindow);
+}
+
+/**
+ * Shows a window created hidden on the renderer's first frame, which the first-paint gate holds
+ * until the interface is rendered, or after {@link WINDOW_REVEAL_TIMEOUT_MS} if the renderer never
+ * paints (a crash, a hung server).
+ */
+function revealOnFirstPaint(win: BrowserWindow) {
+    const reveal = () => {
+        clearTimeout(revealTimeout);
+        if (!win.isDestroyed() && !win.isVisible()) {
+            showWindow(win);
+        }
+    };
+    const revealTimeout = setTimeout(reveal, WINDOW_REVEAL_TIMEOUT_MS);
+    win.once("ready-to-show", reveal);
 }
 
 function getWindowExtraOpts() {
@@ -189,19 +247,73 @@ function getWindowExtraOpts() {
             extraOpts.frame = false;
         }
 
-        // Window effects (Mica on Windows and Vibrancy on macOS)
-        // These only work if native title bar is not enabled.
-        if (optionService.getOptionBool("backgroundEffects")) {
+        // The material is set at creation so that the first frame the window shows already has it.
+        if (hasBackgroundEffects()) {
             if (coreUtils.isMac()) {
                 extraOpts.transparent = true;
-                extraOpts.visualEffectState = "active";
-            } else if (coreUtils.isWindows() && supportsBackgroundMaterial) {
-                extraOpts.backgroundMaterial = "auto";
+                extraOpts.visualEffectState = "followWindow";
+                const vibrancy = getVibrancy();
+                if (vibrancy) {
+                    extraOpts.vibrancy = vibrancy;
+                }
+            } else {
+                extraOpts.backgroundMaterial = getBackgroundMaterial();
             }
         }
     }
 
     return extraOpts;
+}
+
+/**
+ * Whether windows are created with background effects (Mica on Windows, vibrancy on macOS). They
+ * need the window controls overlay, so the native title bar turns them off.
+ */
+function hasBackgroundEffects() {
+    return !optionService.getOptionBool("nativeTitleBarVisible")
+        && optionService.getOptionBool("backgroundEffects")
+        && !optionService.getOptionBool("eInkMode")
+        && (coreUtils.isMac() || (coreUtils.isWindows() && supportsBackgroundMaterial));
+}
+
+/**
+ * The Windows backdrop under the translucent background of the Next themes: `tabbed` behind the
+ * tab bar of the horizontal layout, `mica` otherwise. Other themes paint an opaque background and
+ * get `auto`, which draws no backdrop.
+ */
+function getBackgroundMaterial(): "auto" | "mica" | "tabbed" {
+    if (!isNextBasedTheme(optionService.getOption("theme"))) {
+        return "auto";
+    }
+    return optionService.getOption("layoutOrientation") === "horizontal" ? "tabbed" : "mica";
+}
+
+/** The macOS counterpart of {@link getBackgroundMaterial}; `null` removes the vibrancy. */
+function getVibrancy(): "under-window" | "hud" | null {
+    if (!isNextBasedTheme(optionService.getOption("theme"))) {
+        return null;
+    }
+    return optionService.getOption("layoutOrientation") === "horizontal" ? "hud" : "under-window";
+}
+
+/** Registers `win` for {@link updateBackgroundMaterials} if it was created with background effects. */
+function trackBackgroundEffects(win: BrowserWindow) {
+    if (!hasBackgroundEffects()) {
+        return;
+    }
+    backgroundEffectWindows.add(win);
+    win.once("closed", () => backgroundEffectWindows.delete(win));
+}
+
+/** Applies the material of the current theme and layout to every window created with background effects. */
+function updateBackgroundMaterials() {
+    for (const win of backgroundEffectWindows) {
+        if (coreUtils.isMac()) {
+            win.setVibrancy(getVibrancy());
+        } else {
+            win.setBackgroundMaterial(getBackgroundMaterial());
+        }
+    }
 }
 
 async function configureWebContents(webContents: WebContents, spellcheckEnabled: boolean) {
@@ -211,6 +323,11 @@ async function configureWebContents(webContents: WebContents, spellcheckEnabled:
 
     setupSpellcheckForSession(webContents.session, spellcheckEnabled);
     setupExportRevealForSession(webContents.session);
+
+    // `window.open` from this renderer creates an extra window in the same
+    // process (see installWindowOpenPolicy); it needs the same wiring as one
+    // the main process created.
+    webContents.on("did-create-window", (child) => adoptExtraWindow(child));
 
     // Forward full-screen events to the renderer via IPC.
     const win = electron.BrowserWindow.fromWebContents(webContents);
@@ -367,11 +484,19 @@ async function createSetupWindow() {
         useContentSize: true,
         resizable: false,
         autoHideMenuBar: true,
-        title: "Trilium Notes Setup",
+        // What the window is for, which differs by how it was reached: a first run is getting the
+        // user started, while an instance sent here by a marker is starting over on a knowledge base
+        // it already has. Translated in the language the marker carried, which `initializeCore` has
+        // already loaded by this point.
+        title: isSetupRequested() ? t("setup-window.start-over") : t("setup-window.getting-started"),
         icon: getIcon(),
         // Background effects (Mica on Windows 11 22H2+, vibrancy on macOS)
         ...(coreUtils.isWindows() && supportsBackgroundMaterial && { backgroundMaterial: "mica" as const }),
-        ...(coreUtils.isMac() && { transparent: true, visualEffectState: "active" as const, vibrancy: "under-window" as const, titleBarStyle: "hiddenInset" as const }),
+        ...(coreUtils.isMac() && { transparent: true, visualEffectState: "followWindow" as const, vibrancy: "under-window" as const }),
+        // The window controls draw over the page, as in the main window with its default
+        // `nativeTitleBarVisible`; the page reserves `env(titlebar-area-height)` for them.
+        titleBarStyle: coreUtils.isMac() ? "hiddenInset" : "hidden",
+        titleBarOverlay: true,
         webPreferences: {
             nodeIntegration: false,
             contextIsolation: true,
@@ -379,6 +504,9 @@ async function createSetupWindow() {
         }
     });
     setupWindow.removeMenu();
+    // The wizard is served by the application's own page, whose `<title>` Electron would otherwise
+    // apply to the window the moment it loads, replacing the one set above with the plain app name.
+    setupWindow.on("page-title-updated", (e) => e.preventDefault());
     setupWindow.loadURL(TRILIUM_APP_BASE_URL);
     setupWindow.on("closed", () => (setupWindow = null));
 }
@@ -433,6 +561,13 @@ async function registerGlobalShortcuts() {
     }
 }
 
+function showWindow(window: BrowserWindow) {
+    // Restoring the maximized state of a hidden window reveals it.
+    // Restore immediately before an intentional reveal so the window starts hidden.
+    deferredWindowStateManagers.get(window)?.();
+    window.show();
+}
+
 function showAndFocusWindow(window: BrowserWindow) {
     /* v8 ignore next -- defensive guard; every caller passes a non-null window narrowed beforehand */
     if (!window) return;
@@ -441,7 +576,7 @@ function showAndFocusWindow(window: BrowserWindow) {
         window.restore();
     }
 
-    window.show();
+    showWindow(window);
     window.focus();
 }
 
@@ -469,7 +604,7 @@ export function setupWindowing() {
     // to every WebContents the app creates. Installed here rather than left to
     // each entry point so a new Electron launcher cannot silently ship without
     // the renderer/main security boundary.
-    setupWebContentsSecurity();
+    setupWebContentsSecurity({ extraWindowOptions: getExtraWindowOptions });
 
     // Mark a genuine quit so the close-to-tray interceptor lets windows close for
     // real. Fires for every quit path (Cmd+Q, tray "Quit", app menu, OS shutdown).
@@ -477,13 +612,18 @@ export function setupWindowing() {
         isQuitting = true;
     });
 
-    electron.ipcMain.on("create-extra-window", (_event, arg) => {
-        createExtraWindow(arg.extraWindowHash);
+    // This runs at `ready`, before the first window exists. A menu set after a framed window is
+    // created shows the menu bar of that window again. The log service can be unready here.
+    electron.app.whenReady().then(setupApplicationMenu).catch((e) => {
+        console.error(`Could not set the application menu: ${e}`);
     });
 
+    // Only app windows: reloading the hidden transcription capture page would end its capture.
     electron.ipcMain.on("reload-all-windows", () => {
         for (const win of electron.BrowserWindow.getAllWindows()) {
-            win.reload();
+            if (isTriliumAppShellUrl(win.webContents.getURL())) {
+                win.reload();
+            }
         }
     });
 
@@ -492,23 +632,42 @@ export function setupWindowing() {
         electron.app.exit();
     });
 
-    electron.ipcMain.on("copy-image-to-clipboard", (_event, buffer: Uint8Array) => {
+    electron.ipcMain.on("copy-image-to-clipboard", async (_event, buffer: Uint8Array) => {
         try {
             const image = electron.nativeImage.createFromBuffer(Buffer.from(buffer));
             if (image.isEmpty()) {
                 getLog().error("copy-image-to-clipboard: nativeImage is empty, unsupported format?");
                 return;
             }
-            electron.clipboard.writeImage(image);
+            // `clipboard.write()` takes MIME-typed payloads, and PNG is the format every
+            // platform clipboard accepts, so the decoded image is re-encoded to PNG.
+            const png = new Uint8Array(image.toPNG());
+            await electron.clipboard.write([new electron.ClipboardItem({ "image/png": new Blob([png], { type: "image/png" }) })]);
         } catch (e) {
             getLog().error(`copy-image-to-clipboard failed: ${coreUtils.safeExtractMessageAndStackFromError(e)}`);
         }
     });
 
-    electron.ipcMain.handle("read-clipboard-text", () => electron.clipboard.readText());
+    electron.ipcMain.handle("read-clipboard-text", readClipboardText);
+    electron.ipcMain.handle("read-clipboard-html", async () => {
+        for (const item of await electron.clipboard.read()) {
+            if (item.types.includes("text/html")) {
+                const html = await item.getType("text/html");
+                return html instanceof Blob ? html.text() : "";
+            }
+        }
+        return "";
+    });
+
+    electron.ipcMain.on("release-first-paint", (event) => {
+        releaseFirstPaint(event.sender.id);
+    });
 
     electron.ipcMain.on("show-window", (event) => {
-        electron.BrowserWindow.fromWebContents(event.sender)?.show();
+        const window = electron.BrowserWindow.fromWebContents(event.sender);
+        if (window) {
+            showWindow(window);
+        }
     });
 
     electron.ipcMain.handle("clear-cache", async (event) => {
@@ -518,9 +677,12 @@ export function setupWindowing() {
     electron.ipcMain.on("toggle-all-windows", () => {
         const windows = electron.BrowserWindow.getAllWindows();
         const isVisible = windows.every((w) => w.isVisible());
-        const action = isVisible ? "hide" : "show";
         for (const win of windows) {
-            win[action]();
+            if (isVisible) {
+                win.hide();
+            } else {
+                showWindow(win);
+            }
         }
     });
 
@@ -543,16 +705,6 @@ export function setupWindowing() {
 
     electron.ipcMain.on("set-window-button-position", (event, position: { x: number; y: number }) => {
         electron.BrowserWindow.fromWebContents(event.sender)?.setWindowButtonPosition(position);
-    });
-
-    electron.ipcMain.on("set-background-material", (event, material: string) => {
-        const win = electron.BrowserWindow.fromWebContents(event.sender);
-        win?.setBackgroundMaterial(material as Parameters<typeof win.setBackgroundMaterial>[0]);
-    });
-
-    electron.ipcMain.on("set-vibrancy", (event, vibrancy: string) => {
-        const win = electron.BrowserWindow.fromWebContents(event.sender);
-        win?.setVibrancy(vibrancy as Parameters<typeof win.setVibrancy>[0]);
     });
 
     electron.ipcMain.on("clear-navigation-history", (event) => {
@@ -634,6 +786,12 @@ export function setupWindowing() {
         event.sender.navigationHistory.goToIndex(index);
     });
 
+    events.subscribe(events.ENTITY_CHANGED, ({ entityName, entity }) => {
+        if (entityName === "options" && BACKGROUND_MATERIAL_OPTIONS.has(entity.name)) {
+            updateBackgroundMaterials();
+        }
+    });
+
     // Swap the setup wizard window for the main app window once the DB
     // transitions to initialized mid-session (fresh install / sync-from-server
     // flow). Idempotent: if no setup window exists (e.g., DB was already
@@ -641,6 +799,9 @@ export function setupWindowing() {
     events.subscribe(events.DB_INITIALIZED, async () => {
         if (!setupWindow) return;
         try {
+            // `createMainWindow()` reads options that `initStartupOptions()` creates during the
+            // becca load, which a database created for sync reaches only after this event.
+            await becca_loader.beccaLoaded;
             await createMainWindow();
             closeSetupWindow();
         } catch (err) {
@@ -649,12 +810,67 @@ export function setupWindowing() {
     });
 }
 
+/**
+ * Reads the text flavor of the clipboard or, without one, the files on it as paths, one per line.
+ * GNOME Files puts the path of a copied file in `text/plain` itself, while Dolphin offers only
+ * `text/uri-list`. Any other URI, or a `file:` URL of a remote host, stays as it is.
+ */
+async function readClipboardText() {
+    const text = await electron.clipboard.readText();
+    if (text) return text;
+
+    for (const item of await electron.clipboard.read()) {
+        if (!item.types.includes("text/uri-list")) continue;
+        const uriList = await item.getType("text/uri-list");
+        if (!(uriList instanceof Blob)) continue;
+
+        // RFC 2483: one URI per CRLF-terminated line, and `#` starts a comment line.
+        return (await uriList.text())
+            .split(/\r?\n/)
+            .map((line) => line.trim())
+            .filter((line) => line && !line.startsWith("#"))
+            .map(toPathIfFileUrl)
+            .join("\n");
+    }
+    return "";
+}
+
+/** The local path of a `file:` URL, or `uri` itself for another URI or a remote host. */
+function toPathIfFileUrl(uri: string) {
+    if (!uri.startsWith("file:")) return uri;
+    try {
+        return fileURLToPath(uri);
+    } catch {
+        return uri;
+    }
+}
+
+/**
+ * Installs an application menu without the `minimize` role. `setMenuBarVisibility(false)` keeps
+ * the menu accelerators active, and `minimize` binds Ctrl+M, the text editor's math shortcut.
+ */
+function setupApplicationMenu() {
+    // Cmd+M is standard on macOS. The app can be ready before `initializeCore()` makes
+    // `coreUtils.isMac()` usable, so this reads `process.platform`.
+    if (process.platform === "darwin") {
+        return;
+    }
+
+    electron.Menu.setApplicationMenu(electron.Menu.buildFromTemplate([
+        { role: "fileMenu" },
+        { role: "editMenu" },
+        { role: "viewMenu" },
+        { role: "windowMenu", submenu: [{ role: "close" }] }
+    ]));
+}
+
 export default {
     createMainWindow,
     createExtraWindow,
     createSetupWindow,
     closeSetupWindow,
     registerGlobalShortcuts,
+    showAndFocusWindow,
     getMainWindow,
     getLastFocusedWindow,
     getAllWindows

@@ -5,7 +5,7 @@ import FNote from "../entities/fnote.js";
 import BasicWidget, { ReactWrappedWidget } from "../widgets/basic_widget.js";
 import RightPanelWidget from "../widgets/right_panel_widget.js";
 import { BackendScriptingDisabledError } from "./backend_scripting.js";
-import type { Entity } from "./frontend_script_api.js";
+import type { Entity, ScriptApiParams } from "./frontend_script_api.js";
 import { WidgetDefinitionWithType } from "./frontend_script_api_preact.js";
 import { t } from "./i18n.js";
 import ScriptContext from "./script_context.js";
@@ -29,6 +29,9 @@ type WithNoteId<T> = T & {
 };
 export type Widget = WithNoteId<(LegacyWidget | WidgetDefinitionWithType)>;
 
+/** What a `#widget` note's script is allowed to return: one widget, or several. */
+export type WidgetBundleResult = Widget | Widget[] | null | undefined;
+
 async function getAndExecuteBundle(noteId: string, originEntity: FNote | null = null, script: string | null = null, params: ScriptParams | null = null, opts?: ExecuteBundleOpts) {
     const bundle = await server.post<Bundle>(`script/bundle/${noteId}`, {
         script,
@@ -40,11 +43,18 @@ async function getAndExecuteBundle(noteId: string, originEntity: FNote | null = 
 
 export type ParentName = WidgetDefinitionWithType["parent"];
 
-export async function executeBundleWithoutErrorHandling(bundle: Bundle, originEntity?: Entity | null, $container?: JQuery<HTMLElement>) {
-    const apiContext = await ScriptContext(bundle.noteId, bundle.allNoteIds, originEntity, $container);
-    return await function () {
-        return eval(`const apiContext = this; (async function() { ${bundle.script}\r\n})()`);
-    }.call(apiContext);
+/**
+ * @param params what a run of a frontend notification channel adds to the API of its note.
+ */
+export async function executeBundleWithoutErrorHandling(
+    bundle: Bundle, originEntity?: Entity | null, $container?: JQuery<HTMLElement>,
+    params?: ScriptApiParams
+) {
+    const apiContext = await ScriptContext(
+        bundle.noteId, bundle.allNoteIds, originEntity, $container, params);
+    return await new Function(
+        `"use strict"; const apiContext = this; return (async function() { ${bundle.script}\r\n})();`
+    ).call(apiContext);
 }
 
 export interface ExecuteBundleOpts {
@@ -150,11 +160,10 @@ async function getWidgetBundlesByParent() {
         const scriptBundles = await server.get<Bundle[]>("script/widgets");
 
         for (const bundle of scriptBundles) {
-            let widget;
-
             try {
-                widget = await executeBundle(bundle);
-                if (widget) {
+                const result = await executeBundle(bundle);
+
+                for (const widget of asWidgetList(result)) {
                     widget._noteId = bundle.noteId;
                     widgetsByParent.add(widget);
                 }
@@ -184,6 +193,18 @@ export default {
     executeStartupBundles,
     getWidgetBundlesByParent
 };
+
+/**
+ * Normalizes what a widget bundle returned into a list, so a single `#widget` note can contribute
+ * several widgets. Falsy entries are dropped: a script that renders nothing returns `undefined`.
+ */
+function asWidgetList(result: WidgetBundleResult): Widget[] {
+    if (!result) {
+        return [];
+    }
+
+    return (Array.isArray(result) ? result : [result]).filter((widget) => !!widget);
+}
 
 /**
  * Whether the failure was a disabled backend script (anywhere in its cause chain). Those already

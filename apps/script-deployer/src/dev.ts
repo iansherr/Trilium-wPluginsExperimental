@@ -12,9 +12,13 @@ import { extname,join, resolve } from "node:path";
 import { asNoteService,codeNoteId, deployScript, MIME_BY_EXT, parseScriptMeta, renderNoteId, SCRIPTS_NOTE_ID, transpile } from "./deploy";
 
 // ── Environment — must be set before any server module is imported ──────────
-const DATA_DIR = resolve(__dirname, "../data");
+const DATA_DIR = resolve(process.env.TRILIUM_DEV_DATA_DIR || resolve(__dirname, "../data"));
 const TOKEN_PATH = join(DATA_DIR, ".etapi-token");
-const PORT = 37842;
+const rawPort = process.env.TRILIUM_DEV_PORT ?? "37842";
+const PORT = Number(rawPort);
+if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
+    throw new Error(`TRILIUM_DEV_PORT must be an integer between 1 and 65535, got "${rawPort}"`);
+}
 
 mkdirSync(DATA_DIR, { recursive: true });
 
@@ -23,15 +27,13 @@ process.env.TRILIUM_PORT = String(PORT);
 process.env.TRILIUM_RESOURCE_DIR = resolve(__dirname, "../../server/src");
 process.env.NODE_ENV = "development";
 process.env.TRILIUM_ENV = "dev";
+// Deploying backend scripts is what this harness is for, and `scripting_guard` refuses to run them
+// unless the instance opts in.
+process.env.TRILIUM_SECURITY_BACKEND_SCRIPTING_ENABLED = "true";
 
 // ── Constants ───────────────────────────────────────────────────────────────
-const SCRIPTS_DIR = resolve(__dirname, "../scripts");
+const SCRIPTS_DIR = resolve(process.env.TRILIUM_SCRIPT_SOURCE_DIR || resolve(__dirname, "../scripts"));
 const needsInit = !existsSync(join(DATA_DIR, "document.db"));
-
-async function ensureTranslations() {
-    const i18n = await import("@triliumnext/server/src/services/i18n.js");
-    await i18n.initializeTranslations();
-}
 
 async function ensureDatabase() {
     if (!needsInit) return;
@@ -126,7 +128,9 @@ function watchScripts() {
         if (timers.has(filename)) clearTimeout(timers.get(filename));
         timers.set(filename, setTimeout(() => {
             timers.delete(filename);
-            syncFile(filename);
+            // A script that fails to transpile rejects here; logging keeps the watcher alive so the
+            // next save can fix it.
+            syncFile(filename).catch((err) => console.error(`  [watch] ${filename}:`, err));
         }, 100));
     });
 
@@ -187,7 +191,10 @@ function watchScripts() {
 }
 
 async function main() {
-    await ensureTranslations();
+    // Every step below reaches for `cls` or `becca`, so core has to come up first.
+    const { initializeServerCore } = await import("@triliumnext/server/src/core_init.js");
+    await initializeServerCore();
+
     await ensureDatabase();
     await ensureEtapiToken();
 

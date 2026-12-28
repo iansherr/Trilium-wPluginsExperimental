@@ -2,9 +2,11 @@ import {
     ActionButton, Button, LinkButton,
     Admonition, Collapsible,
     FormCheckbox, FormDropdownList, FormFileUploadButton, FormGroup, FormRadioGroup, FormTextArea,
-    FormTextBox, FormToggle, Slider, RawHtml, LoadingSpinner, Icon,
+    FormTextBox, FormToggle, SegmentedChoice, Slider, RawHtml, LoadingSpinner, Icon,
+    ColorPicker, DatePicker, MonthCalendar,
     Dropdown, FormListItem, FormDropdownDivider, FormDropdownSubmenu,
     NoteAutocomplete, NoteLink, Modal,
+    Table,
     CKEditor,
     useEffect, useState
 } from "trilium:preact";
@@ -17,7 +19,7 @@ export default function() {
         const interval = setInterval(() => setTime(new Date().toLocaleString()), 1000);
         return () => clearInterval(interval);
     }, []);
-    
+
     return (
         <div style={{ padding: 20, display: "flex", flexDirection: "column", gap: "1em" }}>
             <h1>Widget showcase</h1>
@@ -27,29 +29,31 @@ export default function() {
                 <strong>Admonition</strong><br />
                 {lorem}
             </Admonition>
-            
+
             <Collapsible title="Collapsible" initiallyExpanded>
                 {lorem}
             </Collapsible>
 
             <FormElements />
+            <DateElements />
             <NoteElements />
             <ModalSample />
             <DropdownSample />
-        </div>        
+            <CollectionViews />
+        </div>
     );
 }
 
 function Buttons() {
     const onClick = () => showMessage("A button was pressed");
-    
+
     return (
         <>
             <h2>Buttons</h2>
             <div style={{ display: "flex", gap: "1em", alignItems: "center" }}>
                 <ActionButton icon="bx bx-rocket" text="Action button" onClick={onClick} />
                 <Button icon="bx bx-rocket" text="Simple button" onClick={onClick} />
-                <LinkButton text="Link button" onClick={onClick} />                
+                <LinkButton text="Link button" onClick={onClick} />
             </div>
         </>
     )
@@ -60,7 +64,9 @@ function FormElements() {
     const [ dropdownValue, setDropdownValue ] = useState("key-1");
     const [ radioGroupValue, setRadioGroupValue ] = useState("key-1");
     const [ sliderValue, setSliderValue ] = useState(50);
-    
+    const [ segmentedValue, setSegmentedValue ] = useState("list");
+    const [ color, setColor ] = useState("#43a047");
+
     return (
         <>
             <h2>Form elements</h2>
@@ -91,23 +97,36 @@ function FormElements() {
                         ]}
                         currentValue={radioGroupValue} onChange={setRadioGroupValue}
                     />
-                </FormGroup>                
+                </FormGroup>
                 <FormGroup name="text-box" label="Text box">
                     <FormTextBox
                         placeholder="Type something..."
                         currentValue="" onChange={(newValue) => {}}
-                    />                
-                </FormGroup>        
+                    />
+                </FormGroup>
                 <FormGroup name="text-area" label="Text area">
                     <FormTextArea
                         placeholder="Type something bigger..."
                         currentValue="" onChange={(newValue) => {}}
                     />
                 </FormGroup>
+                <FormGroup name="color-picker" label="Color picker">
+                    <ColorPicker currentValue={color} onChange={setColor} />
+                </FormGroup>
                 <FormGroup name="slider" label="Slider">
                     <Slider
                         min={1} max={100}
                         value={sliderValue} onChange={setSliderValue}
+                    />
+                </FormGroup>
+                <FormGroup name="segmented-choice" label="Segmented choice">
+                    <SegmentedChoice
+                        options={[
+                            { value: "list", label: "List", icon: "bx-list-ul" },
+                            { value: "grid", label: "Grid", icon: "bx-grid-alt" },
+                            { value: "table", label: "Table", icon: "bx-table" },
+                        ]}
+                        currentValue={segmentedValue} onChange={setSegmentedValue}
                     />
                 </FormGroup>
                 <FormGroup name="file-upload" label="File upload">
@@ -118,8 +137,8 @@ function FormElements() {
                             if (!file) return;
                             showMessage(`Got file "${file.name}" of size ${file.size} B and type ${file.type}.`);
                         }}
-                    /> 
-                </FormGroup>                
+                    />
+                </FormGroup>
                 <FormGroup name="icon" label="Icon">
                     <Icon icon="bx bx-smile" />
                 </FormGroup>
@@ -134,9 +153,59 @@ function FormElements() {
     )
 }
 
+function DateElements() {
+    const [ date, setDate ] = useState();
+    const [ time, setTime ] = useState("09:00");
+    const [ rangeMode, setRangeMode ] = useState("rangeStart");
+    const [ startDate, setStartDate ] = useState();
+    const [ endDate, setEndDate ] = useState();
+
+    function onRangeDateClicked(clickedDate) {
+        if (rangeMode === "rangeStart") {
+            setStartDate(clickedDate);
+            setRangeMode("rangeEnd");
+        } else {
+            setEndDate(clickedDate);
+        }
+    }
+
+    return (
+        <>
+            <h2>Date elements</h2>
+            <div style={{ display: "flex", flexWrap: "wrap", gap: "1em" }}>
+                <FormGroup name="month-calendar" label="Month calendar">
+                    <MonthCalendar activeDate={date} onDateClicked={setDate} />
+                </FormGroup>
+                <FormGroup name="date-picker" label="Date picker">
+                    <DatePicker value={date} onChange={setDate} onClear={() => setDate(undefined)} />
+                </FormGroup>
+                <FormGroup name="date-range" label="Date range">
+                    <SegmentedChoice
+                        options={[
+                            { value: "rangeStart", label: "Start" },
+                            { value: "rangeEnd", label: "End" }
+                        ]}
+                        currentValue={rangeMode} onChange={setRangeMode}
+                    />
+                    <MonthCalendar
+                        mode={rangeMode} startDate={startDate} endDate={endDate}
+                        onDateClicked={onRangeDateClicked}
+                    />
+                </FormGroup>
+                <FormGroup name="date-time" label={`Date and time: ${date ?? "no date"} ${time}`}>
+                    <MonthCalendar
+                        hasTime activeDate={date} onDateClicked={setDate}
+                        time={time} onTimeChanged={setTime}
+                    />
+                </FormGroup>
+            </div>
+        </>
+    );
+}
+
 function NoteElements() {
     const [ noteId, setNoteId ] = useState("");
-    
+
     return (
         <div>
             <h2>Note elements</h2>
@@ -158,12 +227,12 @@ function NoteElements() {
 }
 
 function ModalSample() {
-    const [ shown, setShown ] = useState(false);    
-    
+    const [ shown, setShown ] = useState(false);
+
     return (
         <>
             <h2>Modal</h2>
-            <Button text="Open modal" onClick={() => setShown(true)} />            
+            <Button text="Open modal" onClick={() => setShown(true)} />
             <Modal title="Modal title" size="md" show={shown} onHidden={() => setShown(false)}>
                 Modal goes here.
             </Modal>
@@ -184,6 +253,30 @@ function DropdownSample() {
                     <FormListItem>More items</FormListItem>
                 </FormDropdownSubmenu>
             </Dropdown>
+        </>
+    )
+}
+
+function CollectionViews() {
+    return (
+        <>
+            <h2>Collection views</h2>
+            <p>
+                A generic <code>Table</code> (Tabulator) is available. A <code>Calendar</code>
+                {" "}(FullCalendar) component is also exposed, but it requires you to pass a
+                {" "}<code>plugins</code> array to render a view, so it is not demonstrated here.
+            </p>
+            <Table
+                layout="fitColumns"
+                columns={[
+                    { title: "Name", field: "name" },
+                    { title: "Progress", field: "progress" }
+                ]}
+                data={[
+                    { id: 1, name: "First task", progress: "80%" },
+                    { id: 2, name: "Second task", progress: "20%" }
+                ]}
+            />
         </>
     )
 }

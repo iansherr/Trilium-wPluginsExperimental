@@ -1,4 +1,5 @@
 import { t } from "../../services/i18n.js";
+import { ROUTINE_OCCURRENCES_PER_WEEK } from "../collections/calendar/recurrence.js";
 
 export interface AttrHelpEntry {
     description: string;
@@ -6,6 +7,12 @@ export interface AttrHelpEntry {
 }
 
 type AttrHelpMap = Record<string, Record<string, string | AttrHelpEntry>>;
+
+/** The help page that the labels of reminders open. */
+const REMINDERS_HELP_PAGE = "xhLVfLVOrFRw";
+
+/** The help page that the labels of task lists open. */
+const TASK_LIST_HELP_PAGE = "l5l4ga4e857F";
 
 export const ATTR_HELP: AttrHelpMap = {
     label: {
@@ -24,14 +31,20 @@ export const ATTR_HELP: AttrHelpMap = {
         hidePromotedAttributes: t("attribute_detail.hide_promoted_attributes"),
         readOnly: t("attribute_detail.read_only"),
         autoReadOnlyDisabled: t("attribute_detail.auto_read_only_disabled"),
+        vimMode: t("attribute_detail.vim_mode"),
         appCss: t("attribute_detail.app_css"),
         appTheme: t("attribute_detail.app_theme"),
         appThemeBase: t("attribute_detail.app_theme_base"),
+        customFont: t("attribute_detail.custom_font"),
         cssClass: t("attribute_detail.css_class"),
         iconClass: t("attribute_detail.icon_class"),
         pageSize: t("attribute_detail.page_size"),
         customRequestHandler: { description: t("attribute_detail.custom_request_handler"), helpPage: "J5Ex1ZrMbyJ6" },
         customResourceProvider: { description: t("attribute_detail.custom_resource_provider"), helpPage: "J5Ex1ZrMbyJ6" },
+        notificationChannel: {
+            description: t("attribute_detail.notification_channel"), helpPage: "hEKnvzPYgJsx"
+        },
+        secret: { description: t("attribute_detail.secret"), helpPage: "e2SOG45X5ca2" },
         widget: t("attribute_detail.widget"),
         workspace: t("attribute_detail.workspace"),
         workspaceIconClass: t("attribute_detail.workspace_icon_class"),
@@ -41,9 +54,11 @@ export const ATTR_HELP: AttrHelpMap = {
         searchHome: t("attribute_detail.search_home"),
         workspaceSearchHome: t("attribute_detail.workspace_search_home"),
         inbox: t("attribute_detail.inbox"),
+        meetingRecording: t("attribute_detail.meeting_recording"),
         workspaceInbox: t("attribute_detail.workspace_inbox"),
         sqlConsoleHome: t("attribute_detail.sql_console_home"),
         bookmarkFolder: t("attribute_detail.bookmark_folder"),
+        bookmarkOpenMode: t("attribute_detail.bookmark_open_mode"),
         shareHiddenFromTree: t("attribute_detail.share_hidden_from_tree"),
         shareExternalLink: t("attribute_detail.share_external_link"),
         shareAlias: t("attribute_detail.share_alias"),
@@ -57,22 +72,21 @@ export const ATTR_HELP: AttrHelpMap = {
         displayRelations: t("attribute_detail.display_relations"),
         hideRelations: t("attribute_detail.hide_relations"),
         titleTemplate: t("attribute_detail.title_template"),
+        "template:titleTemplate": t("attribute_detail.template_title_template"),
         template: t("attribute_detail.template"),
-        toc: t("attribute_detail.toc"),
         color: t("attribute_detail.color"),
         keyboardShortcut: t("attribute_detail.keyboard_shortcut"),
         keepCurrentHoisting: t("attribute_detail.keep_current_hoisting"),
         executeButton: t("attribute_detail.execute_button"),
         executeDescription: t("attribute_detail.execute_description"),
         excludeFromNoteMap: t("attribute_detail.exclude_from_note_map"),
+        excludeFromLlm: t("attribute_detail.exclude_from_llm"),
         newNotesOnTop: t("attribute_detail.new_notes_on_top"),
-        hideHighlightWidget: t("attribute_detail.hide_highlight_widget"),
         printLandscape: t("attribute_detail.print_landscape"),
         printPageSize: t("attribute_detail.print_page_size"),
         printScale: t("attribute_detail.print_scale"),
         printMargins: t("attribute_detail.print_margins"),
         versioningLimit: t("attribute_detail.versioning_limit"),
-        similarNotesWidgetDisabled: t("attribute_detail.similar_notes_widget_disabled"),
         llmChatHome: t("attribute_detail.llm_chat_home"),
         workspaceLlmChatHome: t("attribute_detail.workspace_llm_chat_home"),
         datePattern: t("attribute_detail.date_pattern"),
@@ -91,10 +105,13 @@ export const ATTR_HELP: AttrHelpMap = {
         mapRootNoteId: t("attribute_detail.map_root_note_id"),
         mapExcludeRelation: t("attribute_detail.map_exclude_relation"),
         mapIncludeRelation: t("attribute_detail.map_include_relation"),
+        mapDepth: t("attribute_detail.map_depth"),
+        mapShowAllNotes: t("attribute_detail.map_show_all_notes"),
         sortNatural: t("attribute_detail.sort_natural"),
         sortLocale: t("attribute_detail.sort_locale"),
         bottom: t("attribute_detail.bottom"),
         fullContentWidth: t("attribute_detail.full_content_width"),
+        alwaysLight: t("attribute_detail.always_light"),
         subtreeHidden: t("attribute_detail.subtree_hidden"),
         expanded: t("attribute_detail.expanded"),
         shareExternal: t("attribute_detail.share_external"),
@@ -110,6 +127,7 @@ export const ATTR_HELP: AttrHelpMap = {
         snippetDescription: t("attribute_detail.snippet_description"),
         textSnippet: t("attribute_detail.text_snippet"),
         textSnippetDescription: t("attribute_detail.text_snippet_description"),
+        aiQuickAction: t("attribute_detail.ai_quick_action"),
         executeTitle: t("attribute_detail.execute_title"),
         clipperInbox: t("attribute_detail.clipper_inbox"),
         clipType: t("attribute_detail.clip_type"),
@@ -124,6 +142,10 @@ export const ATTR_HELP: AttrHelpMap = {
         language: t("attribute_detail.language"),
         originalFileName: t("attribute_detail.original_file_name"),
         pageUrl: t("attribute_detail.page_url"),
+        pageDescription: t("attribute_detail.page_description"),
+        pageAuthor: t("attribute_detail.page_author"),
+        publishedDate: t("attribute_detail.published_date"),
+        modifiedDate: t("attribute_detail.modified_date"),
         command: t("attribute_detail.command"),
         displayMode: t("attribute_detail.display_mode"),
         searchString: t("attribute_detail.search_string"),
@@ -150,17 +172,37 @@ export const ATTR_HELP: AttrHelpMap = {
         "board:groupBy": t("attribute_detail.board_group_by"),
         stateId: t("attribute_detail.state_id"),
         markdownSymbol: t("attribute_detail.markdown_symbol"),
+        taskState: { description: t("attribute_detail.task_state"), helpPage: TASK_LIST_HELP_PAGE },
+        taskCompletedDate: { description: t("attribute_detail.task_completed_date"), helpPage: TASK_LIST_HELP_PAGE },
+        dueDate: { description: t("attribute_detail.due_date"), helpPage: TASK_LIST_HELP_PAGE },
+        dueTime: { description: t("attribute_detail.due_time"), helpPage: TASK_LIST_HELP_PAGE },
+        taskRecurrence: { description: t("attribute_detail.task_recurrence"), helpPage: TASK_LIST_HELP_PAGE },
+        taskSeries: {
+            description: t("attribute_detail.task_series"), helpPage: TASK_LIST_HELP_PAGE
+        },
+        taskPriority: { description: t("attribute_detail.task_priority"), helpPage: TASK_LIST_HELP_PAGE },
+        "tasks:groupBy": { description: t("attribute_detail.tasks_group_by"), helpPage: TASK_LIST_HELP_PAGE },
+        "tasks:sortBy": { description: t("attribute_detail.tasks_sort_by"), helpPage: TASK_LIST_HELP_PAGE },
         isCompleted: t("attribute_detail.is_completed"),
         isHidden: t("attribute_detail.is_hidden"),
         maxNestingDepth: t("attribute_detail.max_nesting_depth"),
         includeArchived: t("attribute_detail.include_archived"),
+        "board:showInbox": t("attribute_detail.board_show_inbox"),
+        "board:hideAddColumn": t("attribute_detail.board_hide_add_column"),
+        "board:columnWidth": t("attribute_detail.board_column_width"),
+        "board:sortColumns": t("attribute_detail.board_sort_columns"),
+        "board:sortColumnsDescending": t("attribute_detail.board_sort_columns_descending"),
         "calendar:view": t("attribute_detail.calendar_view"),
         "calendar:initialDate": t("attribute_detail.calendar_initial_date"),
         "calendar:hideWeekends": t("attribute_detail.calendar_hide_weekends"),
         "calendar:weekNumbers": t("attribute_detail.calendar_week_numbers"),
+        "calendar:hideRoutineEvents": t("attribute_detail.calendar_hide_routine_events", {
+            days: ROUTINE_OCCURRENCES_PER_WEEK
+        }),
         "calendar:slotDuration": t("attribute_detail.calendar_slot_duration"),
         "calendar:slotLabelInterval": t("attribute_detail.calendar_slot_label_interval"),
         "calendar:title": t("attribute_detail.calendar_title"),
+        "calendar:titleTemplate": t("attribute_detail.calendar_title_template"),
         "calendar:displayedAttributes": t("attribute_detail.calendar_displayed_attributes"),
         "calendar:startDate": t("attribute_detail.calendar_start_date"),
         "calendar:endDate": t("attribute_detail.calendar_end_date"),
@@ -172,19 +214,89 @@ export const ATTR_HELP: AttrHelpMap = {
         startTime: t("attribute_detail.start_time"),
         endTime: t("attribute_detail.end_time"),
         recurrence: t("attribute_detail.recurrence"),
+        recurrenceException: t("attribute_detail.recurrence_exception"),
         geolocation: t("attribute_detail.geolocation"),
+        geoShape: t("attribute_detail.geo_shape"),
+        mapPosition: t("attribute_detail.map_position"),
+        mapShape: t("attribute_detail.map_shape"),
+        "map:imageBounds": t("attribute_detail.map_image_bounds"),
         mapType: t("attribute_detail.map_type"),
         "map:style": t("attribute_detail.map_style"),
+        "map:darkStyle": t("attribute_detail.map_dark_style"),
         "map:scale": t("attribute_detail.map_scale"),
         "map:hideLabels": t("attribute_detail.map_hide_labels"),
+        "map:cluster": t("attribute_detail.map_cluster"),
         "presentation:theme": t("attribute_detail.presentation_theme"),
         "slide:background": t("attribute_detail.slide_background"),
+        reminder: { description: t("attribute_detail.reminder"), helpPage: REMINDERS_HELP_PAGE },
+        "reminder:notifyBeforeStart": {
+            description: t("attribute_detail.reminder_notify_before_start"),
+            helpPage: REMINDERS_HELP_PAGE
+        },
+        // The old name of `reminder:notifyBeforeStart`, read until the release.
+        "reminder:notifyInAdvance": {
+            description: t("attribute_detail.reminder_notify_before_start"),
+            helpPage: REMINDERS_HELP_PAGE
+        },
+        "reminder:notifyBeforeEnd": {
+            description: t("attribute_detail.reminder_notify_before_end"),
+            helpPage: REMINDERS_HELP_PAGE
+        },
+        "reminder:priority": {
+            description: t("attribute_detail.reminder_priority"), helpPage: REMINDERS_HELP_PAGE
+        },
+        "reminder:snooze": {
+            description: t("attribute_detail.reminder_snooze"), helpPage: REMINDERS_HELP_PAGE
+        },
+        "reminder:askForReschedule": {
+            description: t("attribute_detail.reminder_ask_for_reschedule"),
+            helpPage: REMINDERS_HELP_PAGE
+        },
+        "reminder:trackOngoingProgress": {
+            description: t("attribute_detail.reminder_track_ongoing_progress"),
+            helpPage: REMINDERS_HELP_PAGE
+        },
+        "reminder:description": {
+            description: t("attribute_detail.reminder_description"), helpPage: REMINDERS_HELP_PAGE
+        },
+        notificationGroup: {
+            description: t("attribute_detail.notification_group"), helpPage: REMINDERS_HELP_PAGE
+        },
+        "reminder:state": {
+            description: t("attribute_detail.reminder_state"), helpPage: REMINDERS_HELP_PAGE
+        },
+        "reminder:activated": {
+            description: t("attribute_detail.reminder_activated"), helpPage: REMINDERS_HELP_PAGE
+        },
+        "reminder:mark": {
+            description: t("attribute_detail.reminder_mark"), helpPage: REMINDERS_HELP_PAGE
+        },
+        due: { description: t("attribute_detail.due"), helpPage: REMINDERS_HELP_PAGE },
+        "due:notifyBeforeStart": {
+            description: t("attribute_detail.due_notify_before_start"),
+            helpPage: REMINDERS_HELP_PAGE
+        },
+        "due:priority": {
+            description: t("attribute_detail.reminder_priority"), helpPage: REMINDERS_HELP_PAGE
+        },
+        "due:snooze": {
+            description: t("attribute_detail.reminder_snooze"), helpPage: REMINDERS_HELP_PAGE
+        },
+        "due:askForReschedule": {
+            description: t("attribute_detail.reminder_ask_for_reschedule"),
+            helpPage: REMINDERS_HELP_PAGE
+        },
+        "due:description": {
+            description: t("attribute_detail.due_description"), helpPage: REMINDERS_HELP_PAGE
+        },
         tabWidth: t("attribute_detail.tab_width"),
         indentWithTabs: t("attribute_detail.indent_with_tabs"),
         wrapLines: t("attribute_detail.wrap_lines"),
         internalBookmark: t("attribute_detail.internal_bookmark")
     },
     relation: {
+        "board:cardRedirectTo": t("attribute_detail.board_card_redirect_to"),
+        boardCardRedirectTo: t("attribute_detail.board_card_redirect_to"),
         runOnNoteCreation: t("attribute_detail.run_on_note_creation"),
         runOnChildNoteCreation: t("attribute_detail.run_on_child_note_creation"),
         runOnNoteTitleChange: t("attribute_detail.run_on_note_title_change"),
@@ -197,16 +309,22 @@ export const ATTR_HELP: AttrHelpMap = {
         runOnAttributeCreation: t("attribute_detail.run_on_attribute_creation"),
         runOnAttributeChange: t("attribute_detail.run_on_attribute_change"),
         template: t("attribute_detail.relation_template"),
+        "template:newNoteDefaultParent": t("attribute_detail.template_new_note_default_parent"),
         inherit: t("attribute_detail.inherit"),
         renderNote: t("attribute_detail.render_note"),
         widget: t("attribute_detail.widget_relation"),
+        configWidget: t("attribute_detail.config_widget"),
         shareCss: t("attribute_detail.share_css"),
         shareJs: t("attribute_detail.share_js"),
         shareTemplate: t("attribute_detail.share_template"),
         shareFavicon: t("attribute_detail.share_favicon"),
+        docxTemplate: {
+            description: t("attribute_detail.docx_template"), helpPage: "mHbBMPDPkVV5"
+        },
         internalLink: t("attribute_detail.internal_link"),
         imageLink: t("attribute_detail.image_link"),
         relationMapLink: t("attribute_detail.relation_map_link"),
+        "map:image": t("attribute_detail.map_image"),
         includeNoteLink: t("attribute_detail.include_note_link"),
         dateTemplate: t("attribute_detail.date_template"),
         weekTemplate: t("attribute_detail.week_template"),

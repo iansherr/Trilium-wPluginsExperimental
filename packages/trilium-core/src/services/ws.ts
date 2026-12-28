@@ -1,11 +1,14 @@
-import { type EntityChange, WebSocketMessage } from "@triliumnext/commons";
+import { type EntityChange, type SyncPullProgress, WebSocketMessage } from "@triliumnext/commons";
 
 import becca from "../becca/becca.js";
 import * as cls from "./context.js";
 import { getLog } from "./log.js";
+import { getNotificationService } from "./notifications/index.js";
+import { getNotificationErrorCode, isNotificationEntityName } from "./notifications/model.js";
 import protectedSessionService from "./protected_session.js";
 import syncMutexService from "./sync_mutex.js";
 import { getSql } from "./sql/index.js";
+import sqlInit from "./sql_init.js";
 import { getMessagingProvider, MessagingProvider } from "./messaging/index.js";
 import AbstractBeccaEntity from "../becca/entities/abstract_becca_entity.js";
 
@@ -94,6 +97,8 @@ function fillInAdditionalProperties(entityChange: EntityChange) {
         if (!entityChange.entity) {
             entityChange.entity = sql.getRow(/*sql*/`SELECT * FROM options WHERE name = ?`, [entityChange.entityId]);
         }
+    } else if (isNotificationEntityName(entityChange.entityName)) {
+        fillInNotificationEntity(entityChange);
     } else if (entityChange.entityName === "attachments") {
         entityChange.entity = becca.getAttachment(entityChange.entityId);
 
@@ -117,6 +122,24 @@ function fillInAdditionalProperties(entityChange: EntityChange) {
     }
 }
 
+/**
+ * Attaches a row of the four tables of notifications only once it is complete, so that the error
+ * line of `buildFrontendUpdateMessage()` has no row to print. A failure is logged by its code.
+ */
+function fillInNotificationEntity(entityChange: EntityChange) {
+    try {
+        const entity = getNotificationService()
+            .getClientEntity(entityChange.entityName, entityChange.entityId);
+        if (entity) {
+            entityChange.entity = entity;
+        }
+    } catch (e) {
+        const code = getNotificationErrorCode(e);
+        getLog().error(`Could not attach ${entityChange.entityName} `
+            + `${JSON.stringify(entityChange.entityId.substring(0, 40))} for clients: ${code}.`);
+    }
+}
+
 // entities with higher number can reference the entities with lower number
 const ORDERING: Record<string, number> = {
     etapi_tokens: 0,
@@ -128,6 +151,10 @@ const ORDERING: Record<string, number> = {
     attachments: 3,
     notes: 1,
     options: 0,
+    notifications: 2,
+    notification_marks: 3,
+    notification_private_texts: 3,
+    notification_channel_records: 2
 };
 
 /**
@@ -176,16 +203,35 @@ function buildFrontendUpdateMessage(entityChangeIds: number[]): WebSocketMessage
 function sendTransactionEntityChangesToAllClients() {
     if (messagingProvider) {
         const entityChangeIds = cls.getAndClearEntityChangeIds();
+        // No page holding froca loads before the first sync has converged, and one that loads
+        // afterwards reads the database, so an initial sync builds no update for each pulled chunk.
+        if (entityChangeIds.length > 0 && !sqlInit.isDbInitialized()) {
+            return;
+        }
+
         const message = buildFrontendUpdateMessage(entityChangeIds);
 
         if (message) {
             messagingProvider.sendMessageToAllClients(message);
         }
+        if (entityChangeIds.length > 0) {
+            notifyNotificationListeners();
+        }
     }
 }
 
-function syncPullInProgress() {
-    sendMessageToAllClients({ type: "sync-pull-in-progress", lastSyncedPush });
+/** Has the notification service look at the committed changes. A failure is logged by its code. */
+function notifyNotificationListeners() {
+    try {
+        getNotificationService().notifyChanged();
+    } catch (e) {
+        const code = getNotificationErrorCode(e);
+        getLog().error(`Could not tell the notification listeners of a change: ${code}.`);
+    }
+}
+
+function syncPullInProgress(progress?: SyncPullProgress) {
+    sendMessageToAllClients({ type: "sync-pull-in-progress", lastSyncedPush, ...(progress && { progress }) });
 }
 
 function syncPushInProgress() {
@@ -200,8 +246,26 @@ function syncFailed() {
     sendMessageToAllClients({ type: "sync-failed", lastSyncedPush });
 }
 
+/**
+ * Tells the user that syncing has stopped because the given sectors kept diverging from the sync
+ * server's, which no amount of retrying will fix. The sync status icon only ever shows a generic
+ * failure (indistinguishable from an unreachable server), so this state — which needs the user to
+ * act — is raised as a notification of its own.
+ */
+function syncHashCheckFailed(sectors: string[]) {
+    sendMessageToAllClients({ type: "sync-hash-check-failed", sectors });
+}
+
 function reloadFrontend(reason: string) {
     sendMessageToAllClients({ type: "reload-frontend", reason });
+}
+
+/**
+ * Has the clients reload their froca cache in place, for a change made outside the entity layer
+ * that emits no entity changes for the frontend to apply.
+ */
+function reloadFroca(reason: string) {
+    sendMessageToAllClients({ type: "reload-froca", reason });
 }
 
 function setLastSyncedPush(entityChangeId: number) {
@@ -215,7 +279,9 @@ export default {
     syncPullInProgress,
     syncFinished,
     syncFailed,
+    syncHashCheckFailed,
     sendTransactionEntityChangesToAllClients,
     setLastSyncedPush,
-    reloadFrontend
+    reloadFrontend,
+    reloadFroca
 };

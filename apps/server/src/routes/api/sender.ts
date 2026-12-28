@@ -1,8 +1,12 @@
-import { note_service as noteService, special_notes as specialNotesService,utils } from "@triliumnext/core";
+import { isAcceptedImageMime } from "@triliumnext/commons";
+import {
+    type BNote, imageService, importedAttributeName, note_service as noteService,
+    special_notes as specialNotesService, utils
+} from "@triliumnext/core";
 import type { Request } from "express";
 import imageType from "image-type";
 
-import imageService from "../../services/image.js";
+import etapiTokenService from "../../services/etapi_tokens.js";
 
 async function uploadImage(req: Request) {
     const file = req.file;
@@ -14,7 +18,7 @@ async function uploadImage(req: Request) {
         };
     }
 
-    if (!["image/png", "image/jpeg", "image/gif", "image/webp", "image/svg+xml"].includes(file.mimetype)) {
+    if (!isAcceptedImageMime(file.mimetype)) {
         return [400, `Unknown image type: ${file.mimetype}`];
     }
     if (typeof file.buffer === "string") {
@@ -35,14 +39,13 @@ async function uploadImage(req: Request) {
 
     const { note, noteId } = imageService.saveImage(parentNote.noteId, file.buffer, originalName, true);
 
+    // The sender opens the note it is told about, so the picture should be in it by then.
+    await imageService.awaitImageWrite(noteId);
+
     const labelsStr = req.headers["x-labels"];
 
     if (labelsStr?.trim()) {
-        const labels = JSON.parse(labelsStr);
-
-        for (const { name, value } of labels) {
-            note.setLabel(utils.sanitizeAttributeName(name), value);
-        }
+        setSentLabels(req, note, JSON.parse(labelsStr));
     }
 
     note.setLabel("sentFromSender");
@@ -69,9 +72,7 @@ async function saveNote(req: Request) {
     });
 
     if (req.body.labels) {
-        for (const { name, value } of req.body.labels) {
-            note.setLabel(utils.sanitizeAttributeName(name), value);
-        }
+        setSentLabels(req, note, req.body.labels);
     }
 
     return {
@@ -84,3 +85,21 @@ export default {
     uploadImage,
     saveNote
 };
+
+/**
+ * Sets the labels sent with a note under the names that an import gives them: no label of the
+ * reminder service, and a label that defines a reminder disabled for a token without
+ * `notifications:write`.
+ */
+function setSentLabels(req: Request, note: BNote, labels: { name: string; value: string }[]) {
+    const token = etapiTokenService.getTokenByAuthHeader(req.headers.authorization);
+    const canSetReminders = etapiTokenService.getPermissions(token).has("notifications:write");
+
+    for (const { name, value } of labels) {
+        const savedName = importedAttributeName(
+            "label", utils.sanitizeAttributeName(name), { canSetReminders });
+        if (savedName !== null) {
+            note.setLabel(savedName, value);
+        }
+    }
+}

@@ -25,6 +25,11 @@ vi.mock("./ws.js", () => {
     };
 });
 
+// Echoes the key and its options, so the tooltip spec can check what is interpolated.
+vi.mock("./i18n.js", () => ({
+    t: (key: string, options?: object) => `${key} ${JSON.stringify(options)}`
+}));
+
 import appContext from "../components/app_context.js";
 import { buildNote } from "../test/easy-froca.js";
 import froca from "./froca.js";
@@ -234,6 +239,18 @@ describe("getNotePathTitleComponents / getNotePathTitle / getNoteTitleWithPathAs
         expect($result.find(".note-path").text()).toContain("Alpha2");
     });
 
+    it("shows a given title with the whole path as its suffix, for what a note owns", async () => {
+        const a = buildNote({ title: "Alpha3" });
+        const b = buildNote({ title: "Beta3" });
+
+        const notePath = `${a.noteId}/${b.noteId}`;
+        const $result = await treeService
+            .getNoteTitleWithPathAsSuffix(notePath, "report.pdf") as JQuery<HTMLElement>;
+
+        expect($result.find(".note-title").text()).toBe("report.pdf");
+        expect($result.find(".note-path").text()).toBe(" (Alpha3 / Beta3)");
+    });
+
     // The empty-components guard inside getNoteTitleWithPathAsSuffix is unreachable through the
     // public API: getNotePathTitleComponents always pushes at least one component (the loop runs
     // for "" via split("/") -> [""]), and the internal call is to the local function (not the
@@ -410,5 +427,19 @@ describe("resolveNotePathToSegments error/else branches", () => {
         // so the ternary returns the originally-resolved effectivePathSegments ([noteId]).
         const result = await treeService.resolveNotePathToSegments(note.noteId, "hoist-NOPE");
         expect(result).toEqual([note.noteId]);
+    });
+});
+
+describe("getCloneIndicatorTooltip", () => {
+    it("names the single other parent, or lists every parent with their count", () => {
+        const parents = [ "First", "Second", "Third" ].map((title) => buildNote({ title }));
+
+        const single = JSON.stringify({ parent: "Second" });
+        const several = JSON.stringify({ count: 3, parents: "First, Second, Third" });
+
+        expect(treeService.getCloneIndicatorTooltip(parents.slice(0, 2)))
+            .toBe(`note_tree.clone-indicator-tooltip-single ${single}`);
+        expect(treeService.getCloneIndicatorTooltip(parents))
+            .toBe(`note_tree.clone-indicator-tooltip ${several}`);
     });
 });

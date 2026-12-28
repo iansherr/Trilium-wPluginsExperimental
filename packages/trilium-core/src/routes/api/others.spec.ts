@@ -1,5 +1,8 @@
+import type { IconRegistry } from "@triliumnext/commons";
 import { beforeAll, describe, expect, it } from "vitest";
 
+import { getIconConfig } from "../../services/bootstrap_utils";
+import { md5 } from "../../services/utils/index";
 import { createTextNote } from "../../test/api_fixtures";
 import { CoreApiTester } from "../../test/api_tester";
 
@@ -56,6 +59,30 @@ describe("Others API (core)", () => {
         });
     });
 
+    describe("icon registry", () => {
+        it("lists every icon of each pack with its search terms", async () => {
+            const res = await api.get<IconRegistry>("/api/other/icon-registry");
+            expect(res.status).toBe(200);
+
+            const boxicons = res.body.sources.find((source) => source.prefix === "bx");
+            expect(boxicons).toMatchObject({ name: expect.any(String), icon: expect.any(String) });
+            expect(boxicons?.icons.length).toBeGreaterThan(100);
+            expect(boxicons?.icons[0]).toEqual({ id: expect.stringMatching(/^bx /), terms: expect.any(Array) });
+        });
+    });
+
+    describe("icon pack glyphs", () => {
+        it("serves the glyph of every icon as a stylesheet the bootstrap names by its content", async () => {
+            const { iconPackGlyphCssUrl } = getIconConfig(".");
+            const res = await api.get<string>(`/${iconPackGlyphCssUrl}`);
+            expect(res.status).toBe(200);
+            expect(res.headers["Content-Type"]).toBe("text/css");
+            expect(res.headers["Cache-Control"]).toContain("immutable");
+            expect(res.body).toMatch(/\.bx\.bx-[\w-]+::before \{ content: /);
+            expect(iconPackGlyphCssUrl).toBe(`api/icon-packs.css?v=${md5(res.body)}`);
+        });
+    });
+
     describe("render markdown", () => {
         it("renders markdown content to HTML", async () => {
             const res = await api.post<{ htmlContent: string }>("/api/other/render-markdown", {
@@ -99,6 +126,29 @@ describe("Others API (core)", () => {
         it("400s when htmlContent is not a string", async () => {
             const res = await api.post("/api/other/to-markdown", {
                 body: { htmlContent: 123 }
+            });
+            expect(res.status).toBe(400);
+        });
+
+        it("renders a headerless table as markdown under emptyHeader mode", async () => {
+            const htmlContent = "<table><tbody><tr><td>a</td><td>b</td></tr></tbody></table>";
+
+            const res = await api.post<{ markdownContent: string }>("/api/other/to-markdown", {
+                body: { htmlContent, headerlessTables: "emptyHeader" }
+            });
+            expect(res.status).toBe(200);
+            expect(res.body.markdownContent).toBe("|  |  |\n| --- | --- |\n| a | b |");
+
+            // Without the flag the same table stays raw HTML, for a faithful reimport.
+            const plain = await api.post<{ markdownContent: string }>("/api/other/to-markdown", {
+                body: { htmlContent }
+            });
+            expect(plain.body.markdownContent).toContain("<table>");
+        });
+
+        it("400s on an unknown headerlessTables value", async () => {
+            const res = await api.post("/api/other/to-markdown", {
+                body: { htmlContent: "<p>x</p>", headerlessTables: "bogus" }
             });
             expect(res.status).toBe(400);
         });

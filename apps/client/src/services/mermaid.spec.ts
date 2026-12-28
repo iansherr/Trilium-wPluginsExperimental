@@ -1,7 +1,15 @@
-import type { Mermaid } from "mermaid";
+import { trimIndentation } from "@triliumnext/commons/src/lib/test-utils.js";
 import { describe, expect, it, vi } from "vitest";
-import { getMermaidConfig, loadElkIfNeeded, postprocessMermaidSvg } from "./mermaid.js";
-import { trimIndentation } from "@triliumnext/commons";
+
+const mermaidMock = vi.hoisted(() => ({
+    initialize: vi.fn(),
+    render: vi.fn(async (_id: string, _source: string) => ({ svg: "<svg><br>&nbsp;</svg>" }))
+}));
+vi.mock("mermaid", () => ({ default: mermaidMock }));
+
+import {
+    getMermaidConfig, getMermaidTheme, postprocessMermaidSvg, renderMermaidSvg
+} from "./mermaid.js";
 
 describe("Mermaid", () => {
     it("converts <br> properly", () => {
@@ -41,12 +49,14 @@ describe("Mermaid", () => {
 });
 
 describe("getMermaidConfig", () => {
-    it("reads the --mermaid-theme CSS variable (trimmed) and keeps the static useMaxWidth flags", () => {
+    it("reads the --mermaid-theme CSS variable (trimmed), pins the pre-12 layout and look, and keeps the static useMaxWidth flags", () => {
         document.documentElement.style.setProperty("--mermaid-theme", "  dark  ");
 
         const config = getMermaidConfig();
 
         expect(config.theme).toBe("dark");
+        expect(config.layout).toBe("dagre");
+        expect(config.look).toBe("classic");
         expect(config.securityLevel).toBe("antiscript");
         expect(config.flowchart).toEqual({ useMaxWidth: false });
         expect(config.sequence).toEqual({ useMaxWidth: false });
@@ -59,61 +69,54 @@ describe("getMermaidConfig", () => {
 
         document.documentElement.style.removeProperty("--mermaid-theme");
     });
+
+    it("takes a theme given to it over the --mermaid-theme of the page", () => {
+        document.documentElement.style.setProperty("--mermaid-theme", "default");
+        expect(getMermaidConfig("dark").theme).toBe("dark");
+        document.documentElement.style.removeProperty("--mermaid-theme");
+    });
 });
 
-describe("loadElkIfNeeded", () => {
-    function fakeMermaid(parseResult: unknown) {
-        return {
-            parse: vi.fn(async () => parseResult),
-            registerLayoutLoaders: vi.fn()
-        } as unknown as Mermaid & {
-            parse: ReturnType<typeof vi.fn>;
-            registerLayoutLoaders: ReturnType<typeof vi.fn>;
-        };
-    }
+describe("getMermaidTheme", () => {
+    it("reads --mermaid-theme where an element is, and from the page for a detached one", () => {
+        document.documentElement.style.setProperty("--mermaid-theme", "dark");
+        const host = document.createElement("div");
+        host.style.setProperty("--mermaid-theme", "neutral");
+        document.body.append(host);
 
-    // NOTE: the module-level `elkLoaded` flag flips to true the first time an
-    // elk diagram is parsed, and the source exposes no way to reset it. The
-    // "does not register" cases must therefore run while the flag is still false.
-    // The "already loaded" early-exit test flips the flag itself (so it does not
-    // depend on a sibling test having run first) before asserting the early exit.
+        expect(getMermaidTheme(host)).toBe("neutral");
+        expect(getMermaidTheme(document.createElement("div"))).toBe("dark");
 
-    it("does not register loaders when parsing yields nothing", async () => {
-        const mermaid = fakeMermaid(null);
-        await loadElkIfNeeded(mermaid, "graph TD; A-->B");
-        expect(mermaid.parse).toHaveBeenCalledWith("graph TD; A-->B", { suppressErrors: true });
-        expect(mermaid.registerLayoutLoaders).not.toHaveBeenCalled();
+        host.remove();
+        document.documentElement.style.removeProperty("--mermaid-theme");
+    });
+});
+
+describe("renderMermaidSvg", () => {
+    it("renders nothing for blank source without loading Mermaid", async () => {
+        expect(await renderMermaidSvg("  \n ")).toBe("");
+        expect(mermaidMock.render).not.toHaveBeenCalled();
     });
 
-    it("does not register loaders when the layout is not elk", async () => {
-        const mermaid = fakeMermaid({ config: { layout: "dagre" } });
-        await loadElkIfNeeded(mermaid, "graph TD; A-->B");
-        expect(mermaid.registerLayoutLoaders).not.toHaveBeenCalled();
+    it("renders under a fresh id each time and post-processes the SVG", async () => {
+        expect(await renderMermaidSvg("graph TD; A-->B")).toBe("<svg><br/>&#160;</svg>");
+        await renderMermaidSvg("graph TD; B-->C");
+
+        expect(mermaidMock.initialize).toHaveBeenCalledWith(
+            expect.objectContaining({ startOnLoad: false, layout: "dagre" }));
+        const [ firstId, firstSource ] = mermaidMock.render.mock.calls[0];
+        const [ secondId ] = mermaidMock.render.mock.calls[1];
+        expect(firstSource).toBe("graph TD; A-->B");
+        expect(firstId).toMatch(/^mermaid-graph-\d+$/);
+        expect(secondId).not.toBe(firstId);
     });
 
-    it("does not register loaders when there is no config at all", async () => {
-        const mermaid = fakeMermaid({});
-        await loadElkIfNeeded(mermaid, "graph TD; A-->B");
-        expect(mermaid.registerLayoutLoaders).not.toHaveBeenCalled();
-    });
-
-    it("registers the elk layout loader when the diagram requests elk", async () => {
-        const mermaid = fakeMermaid({ config: { layout: "elk" } });
-        await loadElkIfNeeded(mermaid, "---\nconfig:\n  layout: elk\n---\ngraph TD; A-->B");
-        expect(mermaid.registerLayoutLoaders).toHaveBeenCalledTimes(1);
-        expect(mermaid.registerLayoutLoaders.mock.calls[0][0]).toBeTruthy();
-    });
-
-    it("exits immediately without parsing once elk has already been loaded", async () => {
-        // Make this test self-contained rather than relying on a sibling test having
-        // already flipped the module-level `elkLoaded` flag: first flip it ourselves by
-        // parsing an elk diagram, then assert the early-exit on a fresh mermaid instance.
-        const firstMermaid = fakeMermaid({ config: { layout: "elk" } });
-        await loadElkIfNeeded(firstMermaid, "---\nconfig:\n  layout: elk\n---\ngraph TD; A-->B");
-
-        const mermaid = fakeMermaid({ config: { layout: "elk" } });
-        await loadElkIfNeeded(mermaid, "---\nconfig:\n  layout: elk\n---\ngraph TD; A-->B");
-        expect(mermaid.parse).not.toHaveBeenCalled();
-        expect(mermaid.registerLayoutLoaders).not.toHaveBeenCalled();
+    it("renders in the theme given to it", async () => {
+        document.documentElement.style.setProperty("--mermaid-theme", "default");
+        mermaidMock.initialize.mockClear();
+        await renderMermaidSvg("graph TD; A-->B", "dark");
+        document.documentElement.style.removeProperty("--mermaid-theme");
+        expect(mermaidMock.initialize)
+            .toHaveBeenCalledWith(expect.objectContaining({ theme: "dark" }));
     });
 });

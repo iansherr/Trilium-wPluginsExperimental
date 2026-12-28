@@ -1,19 +1,28 @@
-import { BUILTIN_ATTRIBUTES } from "@triliumnext/commons";
+import BUILTIN_ATTRIBUTES, {
+    isReminderGrantLabel
+} from "@triliumnext/commons/src/lib/builtin_attributes.js";
 import clsx from "clsx";
 import { useEffect, useState } from "preact/hooks";
 
 import FNote from "../../entities/fnote";
 import attributes from "../../services/attributes";
 import { t } from "../../services/i18n";
-import { isElectron, openInAppHelpFromUrl } from "../../services/utils";
+import { isElectron } from "../../services/utils";
 import { BadgeWithDropdown } from "../react/Badge";
 import { FormDropdownDivider, FormListItem } from "../react/FormList";
 import FormToggle from "../react/FormToggle";
-import { useNoteContext, useNoteProperty, useTriliumEvent } from "../react/hooks";
-import { BookProperty, ViewProperty } from "../react/NotePropertyMenu";
+import { openHelpPageFor } from "../react/HelpButton";
+import { useTriliumEvent } from "../react/hooks/events";
+import { useNoteProperty } from "../react/hooks/note";
+import { useNoteContext } from "../react/hooks/note_context";
+import { WithLazyModule } from "../react/LazyComponent";
+import type { BookProperty } from "../react/NotePropertyMenu";
 
 const NON_DANGEROUS_ACTIVE_CONTENT = [ "appCss", "appTheme" ];
-const DANGEROUS_ATTRIBUTES = BUILTIN_ATTRIBUTES.filter(a => a.isDangerous || NON_DANGEROUS_ACTIVE_CONTENT.includes(a.name));
+// Reminder labels are dangerous but are not code, so the switch does not toggle them.
+const DANGEROUS_ATTRIBUTES = BUILTIN_ATTRIBUTES.filter((a) =>
+    (a.isDangerous && !isReminderGrantLabel(a.name))
+    || NON_DANGEROUS_ACTIVE_CONTENT.includes(a.name));
 const activeContentLabels = [ "iconPack", "widget", "appCss", "appTheme" ] as const;
 
 interface ActiveContentInfo {
@@ -22,14 +31,17 @@ interface ActiveContentInfo {
     canToggleEnabled: boolean;
 }
 
-const executeOption: BookProperty = {
+const loadNotePropertyMenu = () => import("../react/NotePropertyMenu");
+
+const buildExecuteOption = (): BookProperty => ({
     type: "button",
     icon: "bx bx-play",
     label: t("active_content_badges.menu_execute_now"),
-    onClick: context => context.triggerCommand("runActiveNote")
-};
+    onClick: context => context.triggerCommand("runActiveNote", { ntxId: context.ntxId })
+});
 
-const typeMappings: Record<ActiveContentInfo["type"], {
+/** Built as the badge renders, once the translations its labels take have loaded. */
+const buildTypeMappings = (): Record<ActiveContentInfo["type"], {
     title: string;
     icon: string;
     helpPage: string;
@@ -37,7 +49,7 @@ const typeMappings: Record<ActiveContentInfo["type"], {
     electronApiDocsPage?: string;
     isExecutable?: boolean;
     additionalOptions?: BookProperty[];
-}> = {
+}> => ({
     iconPack: {
         title: t("active_content_badges.type_icon_pack"),
         icon: "bx bx-package",
@@ -50,13 +62,12 @@ const typeMappings: Record<ActiveContentInfo["type"], {
         apiDocsPage: "MEtfsqa5VwNi",
         isExecutable: true,
         additionalOptions: [
-            executeOption,
+            buildExecuteOption(),
             {
                 type: "combobox",
                 bindToLabel: "run",
                 label: t("active_content_badges.menu_run"),
                 icon: "bx bx-rss",
-                dropStart: true,
                 options: [
                     { value: null, label: t("active_content_badges.menu_run_disabled") },
                     { value: "backendStartup", label: t("active_content_badges.menu_run_backend_startup") },
@@ -80,13 +91,12 @@ const typeMappings: Record<ActiveContentInfo["type"], {
         electronApiDocsPage: "GFXVHyblVN3d",
         isExecutable: true,
         additionalOptions: [
-            executeOption,
+            buildExecuteOption(),
             {
                 type: "combobox",
                 bindToLabel: "run",
                 label: t("active_content_badges.menu_run"),
                 icon: "bx bx-rss",
-                dropStart: true,
                 options: [
                     { value: null, label: t("active_content_badges.menu_run_disabled") },
                     { value: "frontendStartup", label: t("active_content_badges.menu_run_frontend_startup") },
@@ -106,6 +116,8 @@ const typeMappings: Record<ActiveContentInfo["type"], {
         title: t("active_content_badges.type_widget"),
         icon: "bx bxs-widget",
         helpPage: "MgibgPcfeuGz",
+        apiDocsPage: "Q2z6av6JZVWm",
+        electronApiDocsPage: "GFXVHyblVN3d",
         additionalOptions: [
             {
                 type: "button",
@@ -125,7 +137,7 @@ const typeMappings: Record<ActiveContentInfo["type"], {
     },
     renderNote: {
         title: t("active_content_badges.type_render_note"),
-        icon: "bx bx-extension",
+        icon: "bx bx-detail",
         helpPage: "HcABDtFCkbFN"
     },
     webView: {
@@ -143,7 +155,6 @@ const typeMappings: Record<ActiveContentInfo["type"], {
                 bindToLabel: "appThemeBase",
                 label: t("active_content_badges.menu_theme_base"),
                 icon: "bx bx-layer",
-                dropStart: true,
                 options: [
                     { label: t("theme.auto_theme"), value: null },
                     { type: "separator" },
@@ -154,61 +165,60 @@ const typeMappings: Record<ActiveContentInfo["type"], {
             }
         ]
     }
-};
+});
 
 export function ActiveContentBadges() {
-    const { note } = useNoteContext();
+    const { note, ntxId } = useNoteContext();
     const info = useActiveContentInfo(note);
 
     return (note && info &&
         <>
             {info.canToggleEnabled && <ActiveContentToggle info={info} note={note} />}
-            <ActiveContentBadge info={info} note={note} />
+            <ActiveContentBadge info={info} note={note} ntxId={ntxId} />
         </>
     );
 }
 
-function ActiveContentBadge({ info, note }: { note: FNote, info: ActiveContentInfo }) {
-    const { title, icon, helpPage, apiDocsPage, electronApiDocsPage, additionalOptions } = typeMappings[info.type];
+function ActiveContentBadge({ info, note, ntxId }: { note: FNote, info: ActiveContentInfo, ntxId: string | null | undefined }) {
+    const { title, icon, helpPage, apiDocsPage, electronApiDocsPage, additionalOptions } = buildTypeMappings()[info.type];
     return (
         <BadgeWithDropdown
             className={clsx("active-content-badge", info.canToggleEnabled && !info.isEnabled && "disabled")}
             icon={icon}
             text={title}
-            dropdownOptions={{
-                dropdownContainerClassName: "mobile-bottom-menu",
-                mobileBackdrop: true
-            }}
+            dropdownProps={{ mobileBottomSheet: true }}
         >
             {additionalOptions?.length && (
                 <>
-                    {additionalOptions?.map((property, i) => (
-                        <ViewProperty key={i} note={note} property={property} />
-                    ))}
+                    <WithLazyModule load={loadNotePropertyMenu}>
+                        {({ ViewProperty }) => additionalOptions.map((property, i) => (
+                            <ViewProperty key={i} note={note} property={property} />
+                        ))}
+                    </WithLazyModule>
                     <FormDropdownDivider />
                 </>
             )}
 
             <FormListItem
                 icon="bx bx-help-circle"
-                onClick={() => openInAppHelpFromUrl(helpPage)}
+                onClick={() => openHelpPageFor(helpPage, ntxId)}
             >{t("active_content_badges.menu_docs")}</FormListItem>
 
             {apiDocsPage && <FormListItem
                 icon="bx bx-book-content"
-                onClick={() => openInAppHelpFromUrl(apiDocsPage)}
+                onClick={() => openHelpPageFor(apiDocsPage, ntxId)}
             >{t("code_buttons.trilium_api_docs_button_title")}</FormListItem>}
 
             {electronApiDocsPage && isElectron() && <FormListItem
                 icon="bx bx-window-alt"
-                onClick={() => openInAppHelpFromUrl(electronApiDocsPage)}
+                onClick={() => openHelpPageFor(electronApiDocsPage, ntxId)}
             >{t("code_buttons.electron_api_docs_button_title")}</FormListItem>}
         </BadgeWithDropdown>
     );
 }
 
 function ActiveContentToggle({ note, info }: { note: FNote, info: ActiveContentInfo }) {
-    const { title } = typeMappings[info.type];
+    const { title } = buildTypeMappings()[info.type];
 
     return info && <FormToggle
         switchOnName="" switchOffName=""

@@ -21,7 +21,6 @@ script_dir=$(realpath $(dirname $0))
 source_icon_dir="$script_dir/../../apps/server/src/assets/images"
 desktop_forge_dir="$script_dir/../../apps/desktop/electron-forge"
 cd "$desktop_forge_dir/app-icon"
-inkscape -w 180 -h 180 "$source_icon_dir/icon-color.svg" -o "./ios/apple-touch-icon.png"
 
 # Build PNGs
 inkscape -w 128 -h 128 "$source_icon_dir/icon-color.svg" -o "./png/128x128.png"
@@ -39,14 +38,28 @@ for size in "${sizes[@]}"; do
   inkscape -w $size -h $size "$source_icon_dir/icon-color.svg" -o "./png/${size}x${size}.png"
 done
 
-rm -r mac/*
-mkdir -p fakeapp.app
-npx iconsur set fakeapp.app -l -i "png/1024x1024.png" -o "mac/1024x1024.png" -s 0.8
-declare -a sizes=("16x16" "32x32" "128x128" "512x512")
-for size in "${sizes[@]}"; do
-  magick "mac/1024x1024.png" -resize "${size}" "mac/${size}.png"
-done
-icnsutil compose -f "icon.icns" ./mac/*.png
+# The .icns slots, as "chunk OSType:pixel size" pairs. icnsutil takes the OSType from the file
+# name, so the intermediates must be named by OSType rather than by size: a 16px or 32px PNG named
+# after its size is stored as icp4/icp5, which macOS IconServices decodes as raw pixel data and
+# draws as colored noise. macOS synthesizes the 16pt slot by downscaling ic11.
+icns_slots=( ic11:32 ic12:64 ic07:128 ic13:256 ic08:256 ic09:512 ic10:1024 )
+
+# Packs one .icns from a 1024x1024 master, using $work as scratch space for the resized slots.
+build_icns() {
+  local master="$1" out="$2" work="$3" slot key px
+  mkdir -p "$work"
+  for slot in "${icns_slots[@]}"; do
+    key=${slot%%:*}
+    px=${slot##*:}
+    magick "$master" -resize "${px}x${px}" "$work/${key}.png"
+  done
+  icnsutil compose -f "$out" "$work"/ic*.png
+}
+
+rm -rf mac
+mkdir -p mac fakeapp.app
+npx iconsur set fakeapp.app -l -i "png/1024x1024.png" -o "mac/master.png" -s 0.8
+build_icns "mac/master.png" "icon.icns" "mac/default"
 
 # Build Mac dev .icns
 declare -a sizes=("16" "32" "512" "1024")
@@ -54,12 +67,11 @@ for size in "${sizes[@]}"; do
   inkscape -w $size -h $size "$source_icon_dir/icon-purple.svg" -o "./png/${size}x${size}-dev.png"
 done
 
-npx iconsur set fakeapp.app -l -i "png/1024x1024-dev.png" -o "mac/1024x1024-dev.png" -s 0.8
-declare -a sizes=("16x16" "32x32" "128x128" "512x512")
-for size in "${sizes[@]}"; do
-  magick "mac/1024x1024-dev.png" -resize "${size}" "mac/${size}-dev.png"
-done
-icnsutil compose -f "icon-dev.icns" ./mac/*-dev.png
+npx iconsur set fakeapp.app -l -i "png/1024x1024-dev.png" -o "mac/master-dev.png" -s 0.8
+build_icns "mac/master-dev.png" "icon-dev.icns" "mac/dev"
+
+# The Icon Composer leaves in icon.icon/Assets and icon-dev.icon/Assets are hand-copied path groups of
+# icon-color.svg and icon-purple.svg, so edit them whenever those source SVGs change.
 
 # Build Windows icon
 magick -background none "$source_icon_dir/icon-color.svg" -define icon:auto-resize=16,32,48,64,128,256 "./icon.ico"
@@ -106,6 +118,15 @@ magick "$ios_appicon_dir/_tmp_fg.png" -background "$background_color" \
   -gravity center -extent ${ios_canvas}x${ios_canvas} -alpha remove -alpha off \
   "$ios_appicon_dir/AppIcon-512@2x.png"
 rm "$ios_appicon_dir/_tmp_fg.png"
+
+# Build the Home Screen icon of the web app (apple-touch-icon), on the same opaque background:
+# iOS fills a transparent one with black.
+touch_icon="$script_dir/../../apps/client/src/assets/apple-touch-icon.png"
+touch_canvas=180
+touch_logo=$(( touch_canvas * 2 / 3 ))
+inkscape -w $touch_logo -h $touch_logo "$source_icon_dir/icon-color.svg" -o "$touch_icon"
+magick "$touch_icon" -background "$background_color" \
+  -gravity center -extent ${touch_canvas}x${touch_canvas} -alpha remove -alpha off "$touch_icon"
 
 declare -A launcher_sizes=( [mdpi]=48 [hdpi]=72 [xhdpi]=96 [xxhdpi]=144 [xxxhdpi]=192 )
 declare -A foreground_sizes=( [mdpi]=108 [hdpi]=162 [xhdpi]=216 [xxhdpi]=324 [xxxhdpi]=432 )

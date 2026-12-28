@@ -118,6 +118,11 @@ class WasmStatement implements Statement {
                 }
                 stmt.reset();
                 return { value: undefined, done: true };
+            },
+            // Called by `break` or `return` inside a `for...of` loop.
+            return(): IteratorResult<unknown> {
+                stmt.reset();
+                return { value: undefined, done: true };
             }
         };
     }
@@ -369,8 +374,14 @@ export default class BrowserSqlProvider implements DatabaseProvider {
             this.db = new this.sahPoolUtil.OpfsSAHPoolDb(dbName);
             this.sahPoolDbName = dbName;
 
-            // SAHPool supports WAL mode
-            this.db.exec("PRAGMA journal_mode = WAL");
+            // SAHPool has no shared memory, so SQLite accepts WAL only in exclusive locking mode,
+            // which must be set before the first read. Without WAL, every commit waits for the disk.
+            // A build that does not take the lock cannot open the database once it is in WAL mode.
+            this.db.exec("PRAGMA locking_mode = EXCLUSIVE");
+            const journalMode = this.db.selectValue("PRAGMA journal_mode = WAL");
+            if (journalMode !== "wal") {
+                console.warn(`[BrowserSqlProvider] The database stays in "${String(journalMode)}" journal mode instead of WAL.`);
+            }
             this.db.exec("PRAGMA synchronous = NORMAL");
 
             // Performance tuning — SAHPool/OPFS writes on iOS WKWebView are
@@ -477,6 +488,8 @@ export default class BrowserSqlProvider implements DatabaseProvider {
             // Cached statements reference the previous DB and become invalid
             // once we swap connections. Drop them so callers re-prepare.
             this.clearStatementCache();
+            // Closing the replaced database frees the memory of its copy in the WASM heap.
+            this.db?.close();
             this.db = new this.sqlite3!.oo1.DB({ filename: ":memory:", flags: "c" });
             this.sahPoolDbName = undefined;
 
@@ -540,33 +553,37 @@ export default class BrowserSqlProvider implements DatabaseProvider {
 
         // Helper function to execute within a transaction
         const executeTransaction = (beginStatement: string, ...args: unknown[]): T => {
+            const db = self.ensureDb();
+
             // If we're already in a transaction (either tracked via JS flag or via actual SQLite
             // autocommit state), use SAVEPOINTs for nesting — this handles the case where a manual
             // BEGIN was issued directly (e.g. transactionalAsync) without going through transaction().
-            const sqliteInTransaction = self.db?.pointer !== undefined
-                && (self.sqlite3!.capi as any).sqlite3_get_autocommit(self.db!.pointer) === 0;
+            const sqliteInTransaction = db.pointer !== undefined
+                && (self.sqlite3!.capi as any).sqlite3_get_autocommit(db.pointer) === 0;
             if (self._inTransaction || sqliteInTransaction) {
                 const savepointName = `sp_${++savepointCounter}_${Date.now()}`;
-                self.db!.exec(`SAVEPOINT ${savepointName}`);
+                db.exec(`SAVEPOINT ${savepointName}`);
                 try {
                     const result = func.apply(null, args as [Statement]);
-                    self.db!.exec(`RELEASE SAVEPOINT ${savepointName}`);
+                    db.exec(`RELEASE SAVEPOINT ${savepointName}`);
                     return result;
                 } catch (e) {
-                    self.db!.exec(`ROLLBACK TO SAVEPOINT ${savepointName}`);
+                    // A rollback leaves its savepoint open, and an enclosing one can have its name.
+                    db.exec(`ROLLBACK TO SAVEPOINT ${savepointName}`);
+                    db.exec(`RELEASE SAVEPOINT ${savepointName}`);
                     throw e;
                 }
             }
 
             // Not in a transaction, start a new one
             self._inTransaction = true;
-            self.db!.exec(beginStatement);
+            db.exec(beginStatement);
             try {
                 const result = func.apply(null, args as [Statement]);
-                self.db!.exec("COMMIT");
+                db.exec("COMMIT");
                 return result;
             } catch (e) {
-                self.db!.exec("ROLLBACK");
+                db.exec("ROLLBACK");
                 throw e;
             } finally {
                 self._inTransaction = false;
@@ -626,6 +643,22 @@ export default class BrowserSqlProvider implements DatabaseProvider {
     }
 
     /**
+     * Lets go of the database so the pool entry behind it can be replaced or unlinked.
+     *
+     * The same thing as {@link close} here, since there is no file handle to release beyond the
+     * connection itself. It exists under this name so the erase and the swap can go through the SQL
+     * service, which holds prepared statements of its own that belong to the connection being let
+     * go of and have to be dropped with it.
+     */
+    detach(): void {
+        this.close();
+    }
+
+    isAttached(): boolean {
+        return this.db !== undefined;
+    }
+
+    /**
      * Get the number of rows changed by the last INSERT, UPDATE, or DELETE statement.
      */
     changes(): number {
@@ -648,7 +681,7 @@ export default class BrowserSqlProvider implements DatabaseProvider {
         }
     }
 
-    private ensureDb(): void {
+    private ensureDb(): Sqlite3Database {
         this.ensureSqlite3();
         if (!this.db) {
             throw new Error(
@@ -656,5 +689,103 @@ export default class BrowserSqlProvider implements DatabaseProvider {
                 "loadFromSahPool() first."
             );
         }
+
+        return this.db;
     }
+}
+
+/**
+ * Where `installOpfsSAHPoolVfs()` keeps the pool files under the default options
+ * {@link BrowserSqlProvider.installSahPool} uses: `"." + name` under the OPFS root, with the
+ * files in its `.opaque` subdirectory.
+ */
+const SAH_POOL_OPAQUE_PATH = ".opfs-sahpool/.opaque";
+
+export interface SahPoolReleaseWait {
+    /** How long to keep probing before reporting the pool as still held. */
+    deadlineMs?: number;
+    /** Pause between two probe rounds. */
+    pollMs?: number;
+    /** Stands in for `navigator.storage.getDirectory` in tests. */
+    getRoot?: () => Promise<FileSystemDirectoryHandle>;
+}
+
+/**
+ * Waits until no file of the SAHPool directory is held by another context.
+ *
+ * A page reload starts a new worker while the browser is still releasing the previous worker's
+ * exclusive OPFS access handles, so an immediate {@link BrowserSqlProvider.installSahPool} can
+ * find the pool files locked. That failure must not simply be retried:
+ * `installOpfsSAHPoolVfs()` reacts to it by deleting the pool directory, database included, so
+ * the pool has to be acquirable before it runs at all.
+ *
+ * Resolves `true` once every pool file accepts a (immediately closed) probe access handle, and
+ * without waiting when the pool does not exist yet or the OPFS API is missing — in both cases
+ * `installSahPool()` is the one with the authoritative answer. Resolves `false` when a file is
+ * still locked after `deadlineMs`.
+ */
+export async function waitForSahPoolRelease(
+    { deadlineMs = 15_000, pollMs = 150, getRoot }: SahPoolReleaseWait = {}
+): Promise<boolean> {
+    if (!getRoot) {
+        if (!navigator?.storage?.getDirectory) {
+            return true;
+        }
+        getRoot = () => navigator.storage.getDirectory();
+    }
+
+    let dir: FileSystemDirectoryHandle;
+    try {
+        dir = await getRoot();
+        for (const segment of SAH_POOL_OPAQUE_PATH.split("/")) {
+            dir = await dir.getDirectoryHandle(segment);
+        }
+    } catch {
+        return true;
+    }
+
+    const deadline = Date.now() + deadlineMs;
+    let announced = false;
+    for (;;) {
+        const heldFile = await findHeldPoolFile(dir);
+        if (!heldFile) {
+            if (announced) {
+                console.log("[BrowserSqlProvider] The SAHPool files have been released");
+            }
+            return true;
+        }
+        if (!announced) {
+            console.log(
+                `[BrowserSqlProvider] Pool file "${heldFile}" is still held, usually by the `
+                + "worker of the page this one replaced — waiting for its release..."
+            );
+            announced = true;
+        }
+        if (Date.now() >= deadline) {
+            return false;
+        }
+        await new Promise(resolve => setTimeout(resolve, pollMs));
+    }
+}
+
+/** The name of a pool file whose exclusive access handle another context still holds, if any. */
+async function findHeldPoolFile(dir: FileSystemDirectoryHandle): Promise<string | null> {
+    for await (const [name, handle] of dir.entries()) {
+        if (handle.kind !== "file") {
+            continue;
+        }
+        try {
+            const probe = await (handle as FileSystemFileHandle).createSyncAccessHandle();
+            probe.close();
+        } catch (e) {
+            // `createSyncAccessHandle()` throws NoModificationAllowedError for exactly the case
+            // worth waiting out: a lock another context holds. Every other failure is a broken
+            // environment that waiting cannot fix, and reporting it as held would keep the boot
+            // from starting at all.
+            if ((e as DOMException)?.name === "NoModificationAllowedError") {
+                return name;
+            }
+        }
+    }
+    return null;
 }

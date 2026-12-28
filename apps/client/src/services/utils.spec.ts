@@ -1,3 +1,5 @@
+import { dayjs } from "@triliumnext/commons/src/lib/dayjs.js";
+import type { ViteHotContext } from "vite/types/hot.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import utils, {
@@ -8,6 +10,7 @@ import utils, {
     escapeHtml,
     escapeQuotes,
     escapeRegExp,
+    fileAccept,
     formatDateTime,
     formatSize,
     getErrorMessage,
@@ -17,20 +20,31 @@ import utils, {
     isElectron,
     isHtmlEmpty,
     isLaunchBarConfig,
+    isLinux,
     isMac,
     isMobileApp,
+    isNarrowLayout,
     isPreAuthScreen,
     isPWA,
-    isUpdateAvailable,
+    isTreeStacked,
+    isWindows,
+    loadOnce,
     mapToKeyValueArray,
+    menuName,
+    NARROW_LAYOUT,
     numberObjectsInPlace,
+    onNarrowLayoutChange,
+    onTabletChange,
     openInAppHelpFromUrl,
     openInReusableSplit,
+    randomSecret,
     randomString,
     reloadFrontendApp,
     replaceHtmlEscapedSlashes,
     restartDesktopApp,
+    reuseAcrossHotReloads,
     rootCauseMessage,
+    STACKED_TREE_LAYOUT,
     toggleBodyClass
 } from "./utils.js";
 
@@ -67,6 +81,12 @@ describe("getSizeFromSvg", () => {
         });
     });
 
+    it("returns null when the dimensions are not numbers", () => {
+        vi.spyOn(console, "warn").mockImplementation(() => {});
+        expect(getSizeFromSvg(`<svg width="wide" height="50"></svg>`)).toBeNull();
+        expect(getSizeFromSvg(`<svg width="50" height="tall"></svg>`)).toBeNull();
+    });
+
     it("returns null and warns when neither dimensions nor viewBox are present", () => {
         const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
         const svg = `<svg xmlns="http://www.w3.org/2000/svg"></svg>`;
@@ -86,6 +106,10 @@ describe("string escaping helpers", () => {
 
     it("escapeRegExp escapes regex metacharacters", () => {
         expect(escapeRegExp("a.b*c+(d)")).toBe("a\\.b\\*c\\+\\(d\\)");
+    });
+
+    it("menuName escapes a name into a clipped span", () => {
+        expect(menuName("<b>")).toBe("<span class=\"tn-menu-name\">&lt;b&gt;</span>");
     });
 
     it("replaceHtmlEscapedSlashes turns &#x2F; back into /", () => {
@@ -109,22 +133,55 @@ describe("formatSize", () => {
         expect(formatSize(5 * 1024 * 1024)).toBe("5 MiB");
         expect(formatSize(3 * 1024 * 1024 * 1024)).toBe("3 GiB");
     });
+
+    it("stays in the largest unit it knows rather than running off the end of them", () => {
+        // Past the last unit this used to name it "undefined", since it indexed straight into the
+        // list with whatever power of 1024 the size came to.
+        expect(formatSize(3 * 1024 ** 4)).toBe("3 TiB");
+        expect(formatSize(5 * 1024 ** 5)).toBe("5120 TiB");
+    });
+
+    it("shows a size in another size's unit, for figures read down a column", () => {
+        const total = 711_000_000;
+        expect(formatSize(643_854, 2, total)).toBe("0.61 MiB");
+        expect(formatSize(40_257_283, 2, total)).toBe("38.39 MiB");
+        expect(formatSize(0, 2, total)).toBe("0.00 MiB");
+    });
+
+    it("shows a size too small for the places of its unit as below the smallest step", () => {
+        const total = 2.5 * 1024 ** 3;
+        expect(formatSize(643_854, 2, total)).toBe("<0.01 GiB");
+        expect(formatSize(643_854, 0, total)).toBe("<1 GiB");
+        expect(formatSize(0, 2, total)).toBe("0.00 GiB");
+        expect(formatSize(1, undefined, total)).toBe("<0.01 GiB");
+    });
+
+    it("keeps the places it is given, trailing zeros and all", () => {
+        // For a counter that is still climbing: dropping the zero shortens the text on every other
+        // update, and the line shifts about while it is being read.
+        expect(formatSize(1.5 * 1024 ** 3, 2)).toBe("1.50 GiB");
+        expect(formatSize(1.55 * 1024 ** 3, 2)).toBe("1.55 GiB");
+        expect(formatSize(2 * 1024 ** 3, 2)).toBe("2.00 GiB");
+        expect(formatSize(10 * 1024 ** 2, 1)).toBe("10.0 MiB");
+        // Nothing below a byte to show, however many places were asked for.
+        expect(formatSize(512, 2)).toBe("512 B");
+    });
+
+    it("moves to the next unit when the size rounds up to 1024 of its own", () => {
+        expect(formatSize(1024 * 1024 - 1)).toBe("1 MiB");
+        expect(formatSize(1024 ** 3 - 1024)).toBe("1 GiB");
+        expect(formatSize(1024 * 1024 - 1, 1)).toBe("1.0 MiB");
+        expect(formatSize(1023, 2)).toBe("1023 B");
+        expect(formatSize(1024 * 1024 - 6000)).toBe("1018.14 KiB");
+        // a unit given by unitOf stays, as the column shares it
+        expect(formatSize(1024 * 1024 - 1, 0, 1024 * 1024 - 1)).toBe("1024 KiB");
+    });
 });
 
 describe("formatDateTime / date helpers", () => {
     it("uses the default ISO date + time format when no custom format is given", () => {
         const date = new Date(2024, 0, 5, 9, 7); // local time -> 2024-01-05 09:07
         expect(formatDateTime(date)).toBe("2024-01-05 09:07");
-    });
-
-    it("uses a user-supplied dayjs format when provided", () => {
-        const date = new Date(2024, 0, 5, 9, 7);
-        expect(formatDateTime(date, "YYYY")).toBe("2024");
-    });
-
-    it("treats a whitespace-only custom format as absent", () => {
-        const date = new Date(2024, 11, 31, 23, 59);
-        expect(formatDateTime(date, "   ")).toBe("2024-12-31 23:59");
     });
 
     it("formatDateISO (via default export) pads month and day", () => {
@@ -137,12 +194,28 @@ describe("formatDateTime / date helpers", () => {
         expect(utils.formatTime(date)).toBe("03:04");
     });
 
+    it("localNowDateTime() signs the offset west and east of UTC", () => {
+        const offset = vi.spyOn(Date.prototype, "getTimezoneOffset");
+        offset.mockReturnValue(300);
+        expect(utils.localNowDateTime()).toMatch(/-0500$/);
+        offset.mockReturnValue(-330);
+        expect(utils.localNowDateTime()).toMatch(/\+0530$/);
+    });
+
     it("now() returns a HH:MM:SS string", () => {
         expect(utils.now()).toMatch(/^\d{2}:\d{2}:\d{2}$/);
     });
 
-    it("localNowDateTime() returns a dayjs formatted timestamp", () => {
-        expect(utils.localNowDateTime()).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\./);
+    it("localNowDateTime() matches dayjs' YYYY-MM-DD HH:mm:ss.SSSZZ, offset included", () => {
+        vi.useFakeTimers();
+        try {
+            for (const time of [ new Date(2024, 0, 5, 9, 7, 3, 45), new Date(2024, 6, 15, 23, 59, 59, 999) ]) {
+                vi.setSystemTime(time);
+                expect(utils.localNowDateTime()).toBe(dayjs(time).format("YYYY-MM-DD HH:mm:ss.SSSZZ"));
+            }
+        } finally {
+            vi.useRealTimers();
+        }
     });
 });
 
@@ -198,14 +271,33 @@ describe("isHtmlEmpty", () => {
         expect(isHtmlEmpty("<p>  </p>")).toBe(true);
     });
 
-    it("detects content via img / section / link-mention", () => {
+    it("detects content via img / section / include / link-mention", () => {
         expect(isHtmlEmpty("<IMG src='x'>")).toBe(false);
         expect(isHtmlEmpty("<SECTION></section>")).toBe(false);
+        expect(isHtmlEmpty("<figure class=\"include-note\" data-note-id=\"n1\">&nbsp;</figure>"))
+            .toBe(false);
         expect(isHtmlEmpty("<span class='link-mention'></span>")).toBe(false);
     });
 
     it("detects plain text content", () => {
         expect(isHtmlEmpty("<p>hello</p>")).toBe(false);
+    });
+
+    it("counts a block with an id as content, which references point at", () => {
+        expect(isHtmlEmpty(`<p data-trilium-block-id="p">&nbsp;</p>`)).toBe(false);
+        expect(isHtmlEmpty(`<hr data-trilium-block-id="r">`)).toBe(false);
+        expect(isHtmlEmpty("<p>&nbsp;</p><hr>")).toBe(true);
+    });
+
+    it("parses the markup outside the page, where it loads no media and runs no handlers", () => {
+        const setInnerHtml = vi.spyOn(Element.prototype, "innerHTML", "set");
+        expect(isHtmlEmpty("<image src=x onerror=alert(1)><audio src=x onerror=alert(1)></audio>"))
+            .toBe(true);
+        expect(isHtmlEmpty("<audio src=x></audio>text")).toBe(false);
+        const usesPage = setInnerHtml.mock.contexts
+            .some((element) => (element as Element).ownerDocument === document);
+        expect(usesPage).toBe(false);
+        setInnerHtml.mockRestore();
     });
 
     it("logs and returns false for a non-string input", () => {
@@ -228,11 +320,64 @@ describe("randomString", () => {
     });
 });
 
+describe("randomSecret", () => {
+    it("makes a secret of letters and digits from the crypto API", () => {
+        const getRandomValues = vi.spyOn(crypto, "getRandomValues");
+        expect(randomSecret(32)).toMatch(/^[A-Za-z0-9]{32}$/);
+        expect(getRandomValues).toHaveBeenCalledOnce();
+    });
+});
+
 describe("platform / device detection", () => {
     it("isElectron reflects presence of window.electronApi", () => {
         expect(isElectron()).toBe(false);
         (window as any).electronApi = {};
         expect(isElectron()).toBe(true);
+    });
+
+    it("isLinux / isWindows read the platform the server reports", () => {
+        const original = window.glob.platform;
+        try {
+            window.glob.platform = "linux";
+            expect([ isLinux(), isWindows() ]).toEqual([ true, false ]);
+            window.glob.platform = "win32";
+            expect([ isLinux(), isWindows() ]).toEqual([ false, true ]);
+        } finally {
+            window.glob.platform = original;
+        }
+    });
+
+    it("reads the layout media queries and follows their changes until unsubscribed", () => {
+        const queries = new Map<string, { matches: boolean, listeners: Set<() => void> }>();
+        vi.spyOn(window, "matchMedia").mockImplementation((query) => {
+            const state = queries.get(query) ?? { matches: false, listeners: new Set() };
+            queries.set(query, state);
+            return {
+                get matches() {
+                    return state.matches;
+                },
+                addEventListener: (_type: string, listener: () => void) => state.listeners.add(listener),
+                removeEventListener: (_type: string, listener: () => void) => state.listeners.delete(listener)
+            } as unknown as MediaQueryList;
+        });
+
+        expect([ isNarrowLayout(), isTreeStacked() ]).toEqual([ false, false ]);
+        const narrow = queries.get(NARROW_LAYOUT);
+        const stacked = queries.get(STACKED_TREE_LAYOUT);
+        if (narrow) narrow.matches = true;
+        if (stacked) stacked.matches = true;
+        expect([ isNarrowLayout(), isTreeStacked() ]).toEqual([ true, true ]);
+
+        const onNarrow = vi.fn();
+        const onTablet = vi.fn();
+        const stopNarrow = onNarrowLayoutChange(onNarrow);
+        const stopTablet = onTabletChange(onTablet);
+        expect([ narrow?.listeners.has(onNarrow), stacked?.listeners.has(onTablet) ])
+            .toEqual([ true, true ]);
+
+        stopNarrow();
+        stopTablet();
+        expect([ narrow?.listeners.size, stacked?.listeners.size ]).toEqual([ 0, 0 ]);
     });
 
     it("isMac reads navigator.platform", () => {
@@ -287,6 +432,45 @@ describe("platform / device detection", () => {
         delete (window as any).Capacitor;
     });
 
+    it("fileAccept widens the filter on Android and iOS only", () => {
+        const uaSpy = vi.spyOn(navigator, "userAgent", "get");
+
+        uaSpy.mockReturnValue("Mozilla/5.0 (X11; Linux x86_64) Chrome/120.0.0.0");
+        expect(fileAccept(".gpx,application/gpx+xml")).toBe(".gpx,application/gpx+xml");
+
+        uaSpy.mockReturnValue("Mozilla/5.0 (Linux; Android 14; SM-S911B) Chrome/120.0.0.0 Mobile");
+        expect(fileAccept(".gpx,application/gpx+xml")).toBe("*/*");
+
+        uaSpy.mockReturnValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) Safari/605.1");
+        expect(fileAccept(".enex")).toBe("*/*");
+    });
+
+    it("takes a mobile viewport that docks the tree for a tablet's, which shows the desktop launchers", () => {
+        const original = window.glob.device;
+        let isTreeStacked = true;
+        vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
+            matches: query === STACKED_TREE_LAYOUT && isTreeStacked
+        }) as MediaQueryList);
+        try {
+            window.glob.device = "mobile";
+            expect([ utils.isTablet(), utils.hasDesktopLaunchBar(), utils.getLaunchBarRootId() ])
+                .toEqual([ false, false, "_lbMobileRoot" ]);
+
+            // A foldable, as it unfolds.
+            isTreeStacked = false;
+            expect([ utils.isTablet(), utils.hasDesktopLaunchBar(), utils.getLaunchBarRootId() ])
+                .toEqual([ true, true, "_lbRoot" ]);
+
+            window.glob.device = "desktop";
+            isTreeStacked = true;
+            expect([ utils.isTablet(), utils.hasDesktopLaunchBar(), utils.getLaunchBarRootId() ])
+                .toEqual([ false, true, "_lbRoot" ]);
+        } finally {
+            window.glob.device = original;
+            vi.restoreAllMocks();
+        }
+    });
+
     it("isMobile / isDesktop respond to glob.device", () => {
         const original = window.glob.device;
         window.glob.device = "mobile";
@@ -336,6 +520,18 @@ describe("isIOS (named export)", () => {
         uaSpy.mockReturnValue("iPad");
         expect(isIOS()).toBe(true);
         uaSpy.mockReturnValue("Windows");
+        expect(isIOS()).toBe(false);
+    });
+
+    it("tells an iPad, which reports a Mac user agent, from a Mac by its touch points", async () => {
+        const { isIOS } = await import("./utils.js");
+        vi.spyOn(navigator, "userAgent", "get").mockReturnValue(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) "
+            + "Version/26.5 Safari/605.1.15"
+        );
+        const touchPoints = vi.spyOn(navigator, "maxTouchPoints", "get").mockReturnValue(5);
+        expect(isIOS()).toBe(true);
+        touchPoints.mockReturnValue(0);
         expect(isIOS()).toBe(false);
     });
 });
@@ -471,6 +667,21 @@ describe("DOM / clipboard helpers (default export)", () => {
         delete (document as any).execCommand;
     });
 
+    it("copyHtmlToClipboard leaves later copies alone after execCommand throws", () => {
+        (document as any).execCommand = () => {
+            throw new Error("execCommand failed");
+        };
+        expect(() => utils.copyHtmlToClipboard("<b>old</b>")).toThrow("execCommand failed");
+        delete (document as any).execCommand;
+
+        const setData = vi.fn();
+        const later: any = new Event("copy", { cancelable: true });
+        later.clipboardData = { setData };
+        document.dispatchEvent(later);
+        expect(later.defaultPrevented).toBe(false);
+        expect(setData).not.toHaveBeenCalled();
+    });
+
     it("copyHtmlToClipboard tolerates a copy event without clipboardData", () => {
         const execSpy = vi.fn(() => {
             document.dispatchEvent(new Event("copy"));
@@ -549,10 +760,10 @@ describe("timeLimit (default export)", () => {
         expect(utils.timeLimit(42 as any, 1000)).toBe(42);
     });
 
-    it("resolves when the promise settles before the limit (timer sees it as resolved)", async () => {
+    it("resolves when the promise settles before the limit", async () => {
         const result = utils.timeLimit(Promise.resolve("done"), 1000);
         await expect(result).resolves.toBe("done");
-        // Advance past the limit so the timeout callback runs and observes `resolved === true`.
+        // Advancing past the limit checks that the timeout does not turn the result into a rejection.
         await vi.advanceTimersByTimeAsync(1000);
         await expect(result).resolves.toBe("done");
     });
@@ -562,6 +773,14 @@ describe("timeLimit (default export)", () => {
         const limited = utils.timeLimit(never, 50, "too slow");
         const assertion = expect(limited).rejects.toThrow("too slow");
         await vi.advanceTimersByTimeAsync(60);
+        await assertion;
+    });
+
+    it("forwards a rejection immediately instead of waiting for the limit", async () => {
+        const failing = Promise.reject(new Error("boom"));
+        const limited = utils.timeLimit(failing, 30000);
+        const assertion = expect(limited).rejects.toThrow("boom");
+        await vi.advanceTimersByTimeAsync(0);
         await assertion;
     });
 
@@ -750,41 +969,32 @@ describe("SVG downloads (default export)", () => {
         expect(downloads).toEqual([ { name: "diagram.png", href: "data:image/png;base64,BBB" } ]);
     });
 
+    it("downloadSvgAsPng rejects when the canvas cannot be drawn on", async () => {
+        captureObjectUrls();
+        vi.stubGlobal("Image", class {
+            src = "";
+            decode = vi.fn(async () => {});
+        });
+        const getContext = vi.spyOn(HTMLCanvasElement.prototype, "getContext");
+
+        try {
+            getContext.mockReturnValue(null);
+            await expect(utils.downloadSvgAsPng("diagram", `<svg width="10" height="10"></svg>`))
+                .rejects.toThrow("drawable");
+
+            getContext.mockReturnValue({ drawImage: vi.fn() } as unknown as RenderingContext);
+            for (const svg of [ `<svg width="0" height="10"></svg>`, `<svg width="10" height="0"></svg>` ]) {
+                await expect(utils.downloadSvgAsPng("diagram", svg)).rejects.toThrow("drawable");
+            }
+        } finally {
+            vi.unstubAllGlobals();
+        }
+    });
+
     it("downloadSvgAsPng rejects when the SVG has no usable dimensions", async () => {
         vi.spyOn(console, "warn").mockImplementation(() => {});
         await expect(utils.downloadSvgAsPng("diagram", `<svg xmlns="http://www.w3.org/2000/svg"/>`))
             .rejects.toThrow("dimensions");
-    });
-});
-
-describe("version comparison", () => {
-    it("compareVersions handles greater/less/equal and prefixes", () => {
-        expect(utils.compareVersions("v2.0.0", "1.9.9")).toBe(1);
-        expect(utils.compareVersions("1.0.0", "2.0.0")).toBe(-1);
-        expect(utils.compareVersions("1.0.0", "1.0.1")).toBe(-1);
-        expect(utils.compareVersions("1.2.3", "1.2.3")).toBe(0);
-        expect(utils.compareVersions("1.3.0", "1.2.0")).toBe(1);
-        expect(utils.compareVersions("1.2.0", "1.3.0")).toBe(-1);
-        expect(utils.compareVersions("1.2.4", "1.2.3")).toBe(1);
-        expect(utils.compareVersions("1.0.0-beta", "1.0.0")).toBe(0);
-    });
-
-    it("pads shorter version strings with zeros before comparing", () => {
-        // "1.2" -> [1,2,0] and "1" -> [1,0,0], exercising the zero-padding loops on both sides.
-        expect(utils.compareVersions("1.2", "1.2.0")).toBe(0);
-        expect(utils.compareVersions("1", "1.0.1")).toBe(-1);
-        // Pad the second (right) version too.
-        expect(utils.compareVersions("1.0.1", "1")).toBe(1);
-    });
-
-    it("isUpdateAvailable returns false for missing latest version", () => {
-        expect(isUpdateAvailable(null, "1.0.0")).toBe(false);
-        expect(isUpdateAvailable(undefined, "1.0.0")).toBe(false);
-    });
-
-    it("isUpdateAvailable compares the two versions", () => {
-        expect(isUpdateAvailable("1.1.0", "1.0.0")).toBe(true);
-        expect(isUpdateAvailable("1.0.0", "1.0.0")).toBe(false);
     });
 });
 
@@ -977,5 +1187,36 @@ describe("isPreAuthScreen", () => {
     it("does NOT flag an unset glob (unit-test / unknown state) — strict === false keeps eager loads working", () => {
         setGlob({});
         expect(isPreAuthScreen()).toBe(false);
+    });
+});
+
+describe("loadOnce", () => {
+    it("keeps what it loads, and loads again only after a failure", async () => {
+        const load = vi.fn(async () => ({}));
+        load.mockRejectedValueOnce(new Error("offline"));
+        const loadModule = loadOnce(load);
+        expect(load).not.toHaveBeenCalled();
+
+        await expect(Promise.all([ loadModule(), loadModule() ])).rejects.toThrow("offline");
+        expect(load).toHaveBeenCalledTimes(1);
+        const module = await loadModule();
+        expect(await loadModule()).toBe(module);
+        expect(load).toHaveBeenCalledTimes(2);
+    });
+});
+
+describe("reuseAcrossHotReloads", () => {
+    it("returns the stored instance on re-evaluation, and a fresh one without `hot.data`", () => {
+        const hot = { data: {} } as unknown as ViteHotContext;
+        const create = vi.fn(() => ({}));
+
+        const first = reuseAcrossHotReloads(hot, create);
+        expect(reuseAcrossHotReloads(hot, create)).toBe(first);
+        expect(create).toHaveBeenCalledTimes(1);
+
+        // Vitest's `import.meta.hot` stub has no `data`.
+        const stub = {} as unknown as ViteHotContext;
+        expect(reuseAcrossHotReloads(stub, create)).not.toBe(reuseAcrossHotReloads(stub, create));
+        expect(reuseAcrossHotReloads(undefined, create)).not.toBe(first);
     });
 });

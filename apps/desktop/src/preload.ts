@@ -1,4 +1,26 @@
-import type { ElectronApi, ElectronContextMenuParams, NativeImportOptions, OneNoteLoginResult, RendererStartupMetric } from "@triliumnext/commons";
+import type {
+    ActionOutcome,
+    AppLinkTarget,
+    BackupPassphraseChange,
+    BackupPassphraseStatus,
+    ElectronApi,
+    ElectronContextMenuParams,
+    NativeDirectoryPickResult,
+    NativeImportOptions,
+    NoteShortcutRequest,
+    NoteShortcutResult,
+    NotificationIconRequest,
+    NotificationRenderFilter,
+    NotificationRenderPatch,
+    NotificationRenderRequest,
+    OneNoteLoginResult,
+    RelayedPress,
+    RendererStartupMetric,
+    SystemNotificationStatus,
+    SystemNotificationTestOutcome,
+    TranscriptionState,
+    TranscriptSource
+} from "@triliumnext/commons";
 import { contextBridge, ipcRenderer, webFrame, webUtils } from "electron";
 
 contextBridge.exposeInMainWorld("electronApi", {
@@ -54,9 +76,6 @@ contextBridge.exposeInMainWorld("electronApi", {
         closeWindow() {
             ipcRenderer.send("close-window");
         },
-        createExtraWindow(extraWindowHash: string) {
-            ipcRenderer.send("create-extra-window", { extraWindowHash });
-        },
         isAlwaysOnTop(): boolean {
             return ipcRenderer.sendSync("is-always-on-top");
         },
@@ -86,16 +105,11 @@ contextBridge.exposeInMainWorld("electronApi", {
         showWindow() {
             ipcRenderer.send("show-window");
         },
+        releaseFirstPaint() {
+            ipcRenderer.send("release-first-paint");
+        },
         reportStartupMetric(metric: RendererStartupMetric) {
             ipcRenderer.send("report-startup-metric", metric);
-        },
-
-        // Background effects
-        setBackgroundMaterial(material: string) {
-            ipcRenderer.send("set-background-material", material);
-        },
-        setVibrancy(vibrancy: string) {
-            ipcRenderer.send("set-vibrancy", vibrancy);
         },
 
         // Main → renderer events
@@ -104,6 +118,10 @@ contextBridge.exposeInMainWorld("electronApi", {
         },
         onOpenInSameTab(callback: (noteId: string) => void) {
             ipcRenderer.on("openInSameTab", (_event, noteId) => callback(noteId));
+        },
+        onOpenAppLink(callback: (target: AppLinkTarget) => void) {
+            ipcRenderer.on("open-app-link", (_event, target: AppLinkTarget) => callback(target));
+            ipcRenderer.send("app-links-ready");
         },
         onDevToolsDockChanged(callback: (docked: boolean) => void) {
             ipcRenderer.on("dev-tools-dock-changed", (_event, docked: boolean) => callback(docked));
@@ -116,6 +134,9 @@ contextBridge.exposeInMainWorld("electronApi", {
         },
         readText() {
             return ipcRenderer.invoke("read-clipboard-text");
+        },
+        readHTML() {
+            return ipcRenderer.invoke("read-clipboard-html");
         }
     },
 
@@ -126,14 +147,17 @@ contextBridge.exposeInMainWorld("electronApi", {
         openPath(path: string): Promise<string> {
             return ipcRenderer.invoke("open-path", path);
         },
+        showItemInFolder(path: string) {
+            ipcRenderer.send("show-item-in-folder", path);
+        },
         openFileUrl(fileUrl: string): Promise<string> {
             return ipcRenderer.invoke("open-file-url", fileUrl);
         },
         downloadURL(url: string) {
             ipcRenderer.send("download-url", url);
         },
-        openCustom(filePath: string) {
-            ipcRenderer.send("open-custom", filePath);
+        openCustom(filePath: string): Promise<boolean> {
+            return ipcRenderer.invoke("open-custom", filePath);
         }
     },
 
@@ -177,8 +201,8 @@ contextBridge.exposeInMainWorld("electronApi", {
         onPrintProgress(callback: (data: { progress: number; action: string }) => void) {
             ipcRenderer.on("print-progress", (_event, data) => callback(data));
         },
-        onPrintDone(callback: (printReport: unknown) => void) {
-            ipcRenderer.on("print-done", (_event, printReport) => callback(printReport));
+        onPrintDone(callback: (printReport: unknown, liveJobId?: number) => void) {
+            ipcRenderer.on("print-done", (_event, printReport, liveJobId) => callback(printReport, liveJobId));
         },
         removePrintListeners() {
             ipcRenderer.removeAllListeners("print-progress");
@@ -190,7 +214,7 @@ contextBridge.exposeInMainWorld("electronApi", {
         exportAsPdfPreview(opts: Record<string, unknown>) {
             ipcRenderer.send("export-as-pdf-preview", opts);
         },
-        onExportAsPdfPreviewResult(callback: (result: { buffer?: Uint8Array; error?: string }) => void) {
+        onExportAsPdfPreviewResult(callback: (result: { buffer?: Uint8Array; error?: string; requestId?: number }) => void) {
             ipcRenderer.on("export-as-pdf-preview-result", (_event, result) => callback(result));
         },
         removeExportAsPdfPreviewResultListener() {
@@ -227,6 +251,94 @@ contextBridge.exposeInMainWorld("electronApi", {
         }
     },
 
+    dialog: {
+        pickDirectory(opts?: { defaultPath?: string }) {
+            return ipcRenderer.invoke("dialog-pick-directory", opts);
+        },
+        confirmStartOver(): Promise<boolean> {
+            return ipcRenderer.invoke("dialog-confirm-start-over");
+        }
+    },
+
+    restore: {
+        pickBackup() {
+            return ipcRenderer.invoke("restore-pick-backup");
+        }
+    },
+
+    transcription: {
+        isSupported() {
+            return ipcRenderer.invoke("transcription-is-supported");
+        },
+        start(noteId: string) {
+            return ipcRenderer.invoke("transcription-start", noteId);
+        },
+        stop() {
+            return ipcRenderer.invoke("transcription-stop");
+        },
+        getState() {
+            return ipcRenderer.invoke("transcription-get-state");
+        },
+        renameSpeaker(attachmentId: string, key: string, name: string) {
+            return ipcRenderer.invoke("transcription-rename-speaker", attachmentId, key, name);
+        },
+        getRecordingsDirectory() {
+            return ipcRenderer.invoke("transcription-get-recordings-directory");
+        },
+        onStateChanged(callback: (state: TranscriptionState) => void) {
+            const listener = (_event: unknown, state: TranscriptionState) => callback(state);
+            ipcRenderer.on("transcription-state", listener);
+            return () => ipcRenderer.removeListener("transcription-state", listener);
+        },
+        onLevel(callback: (source: TranscriptSource, level: number) => void) {
+            const listener = (_event: unknown, source: TranscriptSource, level: number) =>
+                callback(source, level);
+            ipcRenderer.on("transcription-level", listener);
+            return () => ipcRenderer.removeListener("transcription-level", listener);
+        }
+    },
+
+    notifications: {
+        reportState(state: { handlers: string[]; renderFilters: NotificationRenderFilter[] }) {
+            ipcRenderer.send("notification-surface-state", state);
+        },
+        onPress(callback: (press: RelayedPress) => void) {
+            const listener = (_event: unknown, press: RelayedPress) => callback(press);
+            ipcRenderer.on("notification-press", listener);
+            return () => ipcRenderer.removeListener("notification-press", listener);
+        },
+        reportPressStarted(pressId: string) {
+            ipcRenderer.send("notification-press-start", pressId);
+        },
+        reportPressResult(pressId: string, outcome: ActionOutcome["outcome"]) {
+            ipcRenderer.send("notification-press-result", pressId, outcome);
+        },
+        onIconRequest(callback: (request: NotificationIconRequest) => void) {
+            const listener = (_event: unknown, request: NotificationIconRequest) =>
+                callback(request);
+            ipcRenderer.on("notification-icon-request", listener);
+            return () => ipcRenderer.removeListener("notification-icon-request", listener);
+        },
+        sendIcon(requestId: string, dataUrl: string | null) {
+            ipcRenderer.send("notification-icon-result", requestId, dataUrl);
+        },
+        onRenderRequest(callback: (request: NotificationRenderRequest) => void) {
+            const listener = (_event: unknown, request: NotificationRenderRequest) =>
+                callback(request);
+            ipcRenderer.on("notification-render-request", listener);
+            return () => ipcRenderer.removeListener("notification-render-request", listener);
+        },
+        sendRenderPatch(requestId: string, patch: NotificationRenderPatch | null) {
+            ipcRenderer.send("notification-render-result", requestId, patch);
+        },
+        getStatus(): Promise<SystemNotificationStatus> {
+            return ipcRenderer.invoke("notification-surface-status");
+        },
+        sendTest(): Promise<SystemNotificationTestOutcome> {
+            return ipcRenderer.invoke("notification-surface-test");
+        }
+    },
+
     ws: {
         // Renderer → main process. Mirror channel name with the server-side
         // IpcMessagingProvider constants.
@@ -237,6 +349,15 @@ contextBridge.exposeInMainWorld("electronApi", {
             const listener = (_event: unknown, message: unknown) => callback(message);
             ipcRenderer.on("trilium-ws-message", listener);
             return () => ipcRenderer.removeListener("trilium-ws-message", listener);
+        }
+    },
+
+    noteShortcuts: {
+        getIconSizes(): number[] {
+            return ipcRenderer.sendSync("note-shortcut-icon-sizes");
+        },
+        createOnDesktop(request: NoteShortcutRequest): Promise<NoteShortcutResult> {
+            return ipcRenderer.invoke("note-shortcut-create", request);
         }
     },
 
@@ -283,6 +404,28 @@ contextBridge.exposeInMainWorld("electronApi", {
         },
         setLanAccessEnabled(enabled: boolean): Promise<boolean> {
             return ipcRenderer.invoke("security-set-lan-access", enabled);
+        }
+    },
+
+    backupPassphrase: {
+        getStatus(): Promise<BackupPassphraseStatus> {
+            return ipcRenderer.invoke("backup-passphrase-status");
+        },
+        // No getter by design: the plaintext passphrase never comes back to the renderer.
+        set(passphrase: string): Promise<BackupPassphraseChange> {
+            return ipcRenderer.invoke("backup-passphrase-set", passphrase);
+        },
+        clear(): Promise<BackupPassphraseChange> {
+            return ipcRenderer.invoke("backup-passphrase-clear");
+        }
+    },
+
+    backupLocation: {
+        choose(): Promise<NativeDirectoryPickResult> {
+            return ipcRenderer.invoke("backup-location-choose");
+        },
+        reset(): Promise<void> {
+            return ipcRenderer.invoke("backup-location-reset");
         }
     },
 
