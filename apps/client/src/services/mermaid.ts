@@ -1,48 +1,43 @@
+import {
+    getMermaidConfig as getSharedMermaidConfig, type MermaidTheme, parseMermaidTheme
+} from "@triliumnext/commons/src/lib/mermaid_config.js";
 import type { MermaidConfig } from "mermaid";
-import type { Mermaid } from "mermaid";
 
-let elkLoaded = false;
-
-export function getMermaidConfig(): MermaidConfig {
-    const documentStyle = window.getComputedStyle(document.documentElement);
-    const mermaidTheme = documentStyle.getPropertyValue("--mermaid-theme") as "default";
-
-    return {
-        theme: mermaidTheme.trim() as "default",
-        securityLevel: "antiscript",
-        flowchart: { useMaxWidth: false },
-        sequence: { useMaxWidth: false },
-        gantt: { useMaxWidth: false },
-        class: { useMaxWidth: false },
-        state: { useMaxWidth: false },
-        pie: { useMaxWidth: true },
-        journey: { useMaxWidth: false },
-        gitGraph: { useMaxWidth: false }
-    };
+/** The Mermaid configuration in `theme`, or else in the `--mermaid-theme` of the page. */
+export function getMermaidConfig(theme = getMermaidTheme(document.documentElement)): MermaidConfig {
+    return getSharedMermaidConfig(theme);
 }
 
 /**
- * Determines whether the ELK extension of Mermaid.js needs to be loaded (which is a relatively large library), based on the
- * front-matter of the diagram and loads the library if needed.
- *
- * <p>
- * If the library has already been loaded or the diagram does not require it, the method will exit immediately.
- *
- * @param mermaidContent the plain text of the mermaid diagram, potentially including a frontmatter.
+ * The `--mermaid-theme` that applies at `element`, such as the one a presentation sets on its
+ * shadow host, or the page's one for a detached element.
  */
-export async function loadElkIfNeeded(mermaid: Mermaid, mermaidContent: string) {
-    if (elkLoaded) {
-        // Exit immediately since the ELK library is already loaded.
-        return;
+export function getMermaidTheme(element: Element) {
+    const styledElement = element.isConnected ? element : document.documentElement;
+    const style = window.getComputedStyle(styledElement);
+    return parseMermaidTheme(style.getPropertyValue("--mermaid-theme"));
+}
+
+let renderId = 0;
+
+/**
+ * Renders the Mermaid `source` to an SVG string in `theme` (by default the page's), or `""` for
+ * empty source. Throws on bad syntax.
+ */
+export async function renderMermaidSvg(source: string, theme?: MermaidTheme) {
+    if (!source.trim()) {
+        return "";
     }
 
-    const parsedContent = await mermaid.parse(mermaidContent, {
-        suppressErrors: true
+    const mermaid = (await import("mermaid")).default;
+    mermaid.initialize({
+        startOnLoad: false,
+        ...(getMermaidConfig(theme) as any),
     });
-    if (parsedContent && parsedContent.config?.layout === "elk") {
-        elkLoaded = true;
-        mermaid.registerLayoutLoaders((await import("@mermaid-js/layout-elk")).default);
-    }
+
+    renderId++;
+    const { svg } = await mermaid.render(`mermaid-graph-${renderId}`, source);
+    return postprocessMermaidSvg(svg);
 }
 
 /**

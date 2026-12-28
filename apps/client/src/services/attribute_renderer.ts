@@ -36,17 +36,22 @@ async function renderAttribute(attribute: FAttribute, renderIsInheritable: boole
     return $attr;
 }
 
-function formatValue(val: string) {
+/** A value as the lexer reads it back: bare where it can be, quoted with whichever quote it spares. */
+export function formatValue(val: string) {
     if (/^[\p{L}\p{N}\-_,.]+$/u.test(val)) {
         return val;
-    } else if (!val.includes('"')) {
-        return `"${val}"`;
+    }
+
+    // The lexer reads a backslash as an escape inside quotes too.
+    const escaped = val.replace(/\\/g, "\\\\");
+    if (!val.includes('"')) {
+        return `"${escaped}"`;
     } else if (!val.includes("'")) {
-        return `'${val}'`;
+        return `'${escaped}'`;
     } else if (!val.includes("`")) {
-        return `\`${val}\``;
+        return `\`${escaped}\``;
     } else {
-        return `"${val.replace(/"/g, '\\"')}"`;
+        return `"${escaped.replace(/"/g, '\\"')}"`;
     }
 }
 
@@ -90,21 +95,33 @@ const HIDDEN_ATTRIBUTES = [
     "pageSize",
     "viewType",
     "geolocation",
+    "mapPosition",
     "docName",
     "webViewSrc",
-    "archived"
+    "archived",
+    "clipType",
+    "pageDescription",
+    "pageAuthor",
+    "publishedDate",
+    "modifiedDate"
 ];
 
-async function renderNormalAttributes(note: FNote) {
+/**
+ * The attributes a summary of the note shows: the ones its promoted definitions cover, or else its own
+ * labels and relations short of definitions, auto-links and {@link HIDDEN_ATTRIBUTES}.
+ */
+export function getNormalAttributes(note: FNote) {
     const promotedDefinitionAttributes = note.getPromotedDefinitionAttributes();
-    let attrs = note.getAttributes();
+    const attrs = note.getAttributes();
 
     if (promotedDefinitionAttributes.length > 0) {
-        attrs = attrs.filter((attr) => !!promotedDefinitionAttributes.find((promAttr) => promAttr.isDefinitionFor(attr)));
-    } else {
-        attrs = attrs.filter((attr) => !attr.isDefinition() && !attr.isAutoLink && !HIDDEN_ATTRIBUTES.includes(attr.name) && attr.noteId === note.noteId);
+        return attrs.filter((attr) => !!promotedDefinitionAttributes.find((promAttr) => promAttr.isDefinitionFor(attr)));
     }
+    return attrs.filter((attr) => !attr.isDefinition() && !attr.isAutoLink && !HIDDEN_ATTRIBUTES.includes(attr.name) && attr.noteId === note.noteId);
+}
 
+async function renderNormalAttributes(note: FNote) {
+    const attrs = getNormalAttributes(note);
     const $renderedAttributes = await renderAttributes(attrs, false);
 
     return {

@@ -1,4 +1,4 @@
-import type { HiddenSubtreeItem } from "@triliumnext/commons";
+import { type HiddenSubtreeItem, RESOURCES_NOTE_ID } from "@triliumnext/commons";
 import { t } from "i18next";
 
 import becca from "../becca/becca.js";
@@ -7,7 +7,6 @@ import BBranch from "../becca/entities/bbranch.js";
 import BNote from "../becca/entities/bnote.js";
 import buildLaunchBarConfig from "./hidden_subtree_launcherbar.js";
 import buildHiddenSubtreeTemplates from "./hidden_subtree_templates.js";
-import { cleanUpHelp, getHelpHiddenSubtreeData } from "./in_app_help.js";
 import migrationService from "./migration.js";
 import noteService from "./notes.js";
 import { getLog } from "./log.js";
@@ -31,8 +30,61 @@ export const LBTPL_CUSTOM_WIDGET = "_lbTplCustomWidget";
  */
 
 let hiddenSubtreeDefinition: HiddenSubtreeItem;
+let communityPackagesManagerSource = "";
 
-function buildHiddenSubtreeDefinition(helpSubtree: HiddenSubtreeItem[]): HiddenSubtreeItem {
+export const COMMUNITY_PACKAGES_MANAGER_RENDER_ID = "_sd_community_packages_manager_render";
+export const COMMUNITY_PACKAGES_MANAGER_CODE_ID = "_sd_community_packages_manager";
+
+export function setCommunityPackagesManagerSource(source?: string) {
+    communityPackagesManagerSource = source?.trim() ?? "";
+    hiddenSubtreeDefinition = undefined as unknown as HiddenSubtreeItem;
+}
+
+function buildCommunityPackagesManagerDefinition(): HiddenSubtreeItem[] {
+    if (!communityPackagesManagerSource) return [];
+    // The code note is a sibling declared *before* the render note rather than its child: siblings
+    // are fully created (note, then attributes) in array order, so the renderNote relation below
+    // always finds its target. Nested, it pointed at a note that did not exist yet the first time
+    // this definition was applied, which rolled back the whole hidden-subtree transaction and made
+    // creating a fresh database impossible. `enforceBranches` relocates the note on instances that
+    // already have it nested, so fresh and upgraded databases end up with the same structure.
+    return [{
+        id: "_sd_community-packages-manager",
+        title: "Community Packages Legacy Code",
+        type: "doc",
+        enforceDeleted: true
+    }, {
+        id: "_sd_community-packages-manager_render",
+        title: "Community Packages Legacy Render",
+        type: "doc",
+        enforceDeleted: true
+    }, {
+        id: COMMUNITY_PACKAGES_MANAGER_CODE_ID,
+        title: "Community Packages",
+        type: "code",
+        mime: "text/jsx",
+        content: communityPackagesManagerSource,
+        enforceBranches: true,
+        attributes: [{ type: "label", name: "readOnly" }]
+    }, {
+        id: COMMUNITY_PACKAGES_MANAGER_RENDER_ID,
+        title: "Community Packages",
+        type: "render",
+        attributes: [{ type: "relation", name: "renderNote", value: COMMUNITY_PACKAGES_MANAGER_CODE_ID }]
+    }];
+}
+
+export const TRILIUMDEV_COMPANION_NOTE_ID = "_sd_triliumdev-companion_manifest";
+export const TRILIUMDEV_COMPANION_WIDGET_ID = "_sd_triliumdev-companion_widget";
+
+function buildTriliumDevCompanionDefinition(): HiddenSubtreeItem[] {
+    return [
+        { id: TRILIUMDEV_COMPANION_WIDGET_ID, title: "TriliumDEV Companion Widget", type: "doc", enforceDeleted: true },
+        { id: TRILIUMDEV_COMPANION_NOTE_ID, title: "TriliumDEV Companion", type: "doc", enforceDeleted: true }
+    ];
+}
+
+function buildHiddenSubtreeDefinition(): HiddenSubtreeItem {
     const launchbarConfig = buildLaunchBarConfig();
 
     return {
@@ -131,6 +183,25 @@ function buildHiddenSubtreeDefinition(helpSubtree: HiddenSubtreeItem[]): HiddenS
                 ]
             },
             {
+                id: "_spaceUsage",
+                title: t("hidden-subtree.space-usage-title"),
+                type: "contentWidget",
+                icon: "bx-pie-chart-alt-2",
+                attributes: [
+                    { type: "label", name: "keepCurrentHoisting" },
+                    { type: "label", name: "fullContentWidth" }
+                ]
+            },
+            {
+                id: "_reminderList",
+                title: t("hidden-subtree.reminder-list-title"),
+                type: "contentWidget",
+                icon: "bx-alarm-exclamation",
+                attributes: [
+                    { type: "label", name: "keepCurrentHoisting" }
+                ]
+            },
+            {
                 id: "_backendLog",
                 title: t("hidden-subtree.backend-log-title"),
                 type: "contentWidget",
@@ -145,6 +216,22 @@ function buildHiddenSubtreeDefinition(helpSubtree: HiddenSubtreeItem[]): HiddenS
                 title: t("hidden-subtree.custom-dictionary-title"),
                 type: "code",
                 icon: "bx-book"
+            },
+            ...buildCommunityPackagesManagerDefinition(),
+            ...buildTriliumDevCompanionDefinition(),
+            {
+                // The files of built-in features, such as the custom notification sound, which
+                // the feature creates at its first upload.
+                id: RESOURCES_NOTE_ID,
+                title: t("hidden-subtree.resources-folder-title"),
+                type: "book",
+                icon: "bx-folder"
+            },
+            {
+                id: "_plugins",
+                title: t("hidden-subtree.plugins-title"),
+                type: "book",
+                icon: "bx-extension"
             },
             {
                 // place for user scripts hidden stuff (scripts should not create notes directly under hidden root)
@@ -294,37 +381,56 @@ function buildHiddenSubtreeDefinition(helpSubtree: HiddenSubtreeItem[]): HiddenS
                 title: t("hidden-subtree.options-title"),
                 type: "book",
                 icon: "bx-cog",
+                enforceChildOrder: true,
                 children: [
+                    // The order below is the order the pages are listed in, held to on every
+                    // database rather than only on one being set up: `enforceChildOrder` above
+                    // gives each page the position its place here implies, so one moved since is
+                    // put back at the next start. Reordering them is therefore this list alone.
+                    // A page since withdrawn is left standing beside the one that replaced it.
+
+                    // Personalization
                     { id: "_optionsAppearance", title: t("hidden-subtree.appearance-title"), type: "contentWidget", icon: "bx-layout" },
+                    { id: "_optionsLocalization", title: t("hidden-subtree.localization"), type: "contentWidget", icon: "bx-world" },
                     { id: "_optionsShortcuts", title: t("hidden-subtree.shortcuts-title"), type: "contentWidget", icon: "bxs-keyboard" },
+                    { id: "_optionsDesktop", title: t("hidden-subtree.desktop-title"), type: "contentWidget", icon: "bx-desktop", attributes: [{ type: "label", name: "electronOnly" }] },
+                    
+                    // Content & editing
                     { id: "_optionsTextNotes", title: t("hidden-subtree.text-notes"), type: "contentWidget", icon: "bx-text" },
                     { id: "_optionsCodeNotes", title: t("hidden-subtree.code-notes-title"), type: "contentWidget", icon: "bx-code" },
-                    { id: "_optionsContentManager", title: t("hidden-subtree.content-manager-title"), type: "contentWidget", icon: "bx-package" },
+                    { id: "_optionsHandwriting", title: t("hidden-subtree.handwriting-title"), type: "contentWidget", icon: "bx-pen" },
                     { id: "_optionsPlugins", title: t("hidden-subtree.plugins-title"), type: "contentWidget", icon: "bx-extension" },
                     { id: "_optionsImages", title: "Images", type: "contentWidget", enforceDeleted: true },
                     { id: "_optionsMedia", title: t("hidden-subtree.images-title"), type: "contentWidget", icon: "bx-image" },
+                    { id: "_optionsContentManager", title: t("hidden-subtree.content-manager-title"), type: "contentWidget", icon: "bx-package" },
                     { id: "_optionsSpellcheck", title: t("hidden-subtree.spellcheck-title"), type: "contentWidget", icon: "bx-check-double", attributes: [{ type: "label", name: "electronOnly" }] },
-                    { id: "_optionsDesktop", title: t("hidden-subtree.desktop-title"), type: "contentWidget", icon: "bx-desktop", attributes: [{ type: "label", name: "electronOnly" }] },
-                    { id: "_optionsSecurity", title: t("hidden-subtree.security-title"), type: "contentWidget", icon: "bx-shield" },
-                    { id: "_optionsPassword", title: t("hidden-subtree.password-title"), type: "contentWidget", icon: "bx-lock" },
-                    { id: "_optionsMFA", title: t("hidden-subtree.multi-factor-authentication-title"), type: "contentWidget", enforceDeleted: true },
-                    { id: "_optionsEtapi", title: t("hidden-subtree.etapi-title"), type: "contentWidget", icon: "bx-extension" },
-                    { id: "_optionsBackup", title: t("hidden-subtree.backup-title"), type: "contentWidget", icon: "bx-data" },
-                    { id: "_optionsSync", title: t("hidden-subtree.sync-title"), type: "contentWidget", icon: "bx-wifi" },
-                    { id: "_optionsLlm", title: t("hidden-subtree.llm-title"), type: "contentWidget", icon: "bx-bot" },
+                    { id: "_optionsTranscription", title: t("hidden-subtree.transcription-title"), type: "contentWidget", icon: "bx-microphone", attributes: [{ type: "label", name: "electronOnly" }, { type: "label", name: "beta" }] },
+                    
+                    // Integrations
                     { id: "_optionsAi", title: "AI Chat", type: "contentWidget", enforceDeleted: true },
+                    { id: "_optionsLlm", title: t("hidden-subtree.llm-title"), type: "contentWidget", icon: "bx-bot" },
+                    {
+                        id: "_optionsNotifications", title: t("hidden-subtree.notifications-title"),
+                        type: "contentWidget", icon: "bx-bell"
+                    },
+
+                    // Infrastructure, security
+                    { id: "_optionsSync", title: t("hidden-subtree.sync-title"), type: "contentWidget", icon: "bx-wifi" },
+                    // ETAPI answers a token that another program sends over HTTP, which the
+                    // standalone build cannot receive.
+                    { id: "_optionsEtapi", title: t("hidden-subtree.etapi-title"), type: "contentWidget", icon: "bx-extension", attributes: [{ type: "label", name: "notInStandalone" }] },
+                    { id: "_optionsBackup", title: t("hidden-subtree.backup-title"), type: "contentWidget", icon: "bx-data" },
+                    { id: "_optionsDatabase", title: t("hidden-subtree.database-title"), type: "contentWidget", icon: "bx-hdd" },
+                    { id: "_optionsResources", title: t("hidden-subtree.resources-title"), type: "contentWidget", icon: "bx-download", attributes: [{ type: "label", name: "notInStandalone" }] },
+                    { id: "_optionsSecurity", title: t("hidden-subtree.security-title"), type: "contentWidget", icon: "bx-shield" },
+                    { id: "_optionsMFA", title: t("hidden-subtree.multi-factor-authentication-title"), type: "contentWidget", enforceDeleted: true },
+                    // `enforceAttributes` removes the `#notInStandalone` label that earlier versions wrote.
+                    { id: "_optionsPassword", title: t("hidden-subtree.password-title"), type: "contentWidget", icon: "bx-lock", enforceAttributes: true },
+                    
+                    // Miscellaneous
                     { id: "_optionsOther", title: t("hidden-subtree.other"), type: "contentWidget", icon: "bx-dots-horizontal" },
-                    { id: "_optionsLocalization", title: t("hidden-subtree.localization"), type: "contentWidget", icon: "bx-world" },
                     { id: "_optionsAdvanced", title: t("hidden-subtree.advanced-title"), type: "contentWidget" }
                 ]
-            },
-            {
-                id: "_help",
-                title: t("hidden-subtree.user-guide"),
-                type: "book",
-                icon: "bx-help-circle",
-                children: helpSubtree,
-                isExpanded: true
             },
             buildHiddenSubtreeTemplates()
         ]
@@ -342,9 +448,8 @@ function checkHiddenSubtree(force = false, extraOpts: CheckHiddenExtraOpts = {})
         return;
     }
 
-    const helpSubtree = getHelpHiddenSubtreeData();
     if (!hiddenSubtreeDefinition || force) {
-        hiddenSubtreeDefinition = buildHiddenSubtreeDefinition(helpSubtree);
+        hiddenSubtreeDefinition = buildHiddenSubtreeDefinition();
     }
 
     getSql().transactional(() => {
@@ -356,13 +461,6 @@ function checkHiddenSubtree(force = false, extraOpts: CheckHiddenExtraOpts = {})
         // so that later user deletions stick instead of being recreated on startup.
         if (!taskStatesExisted) {
             seedDefaultTaskStates();
-        }
-
-        try {
-            cleanUpHelp(helpSubtree);
-        } catch (e) {
-            // Non-critical operation should something go wrong.
-            console.error(e);
         }
     });
 }
@@ -378,23 +476,12 @@ function getExpectedParentIds(noteId: string, subtree: HiddenSubtreeItem): strin
             expectedParents.push(parentId);
         }
 
-        if (item.children) {
-            for (const child of item.children) {
-                traverse(child, item.id);
-            }
+        for (const child of item.children ?? []) {
+            traverse(child, item.id);
         }
     }
 
-    // Start traversal from root
-    if (subtree.id === noteId) {
-        expectedParents.push("root");
-    }
-
-    if (subtree.children) {
-        for (const child of subtree.children) {
-            traverse(child, subtree.id);
-        }
-    }
+    traverse(subtree, "root");
 
     return expectedParents;
 }
@@ -408,7 +495,11 @@ function isWithinHiddenSubtree(noteId: string): boolean {
     return noteId.startsWith("_") || noteId === "root";
 }
 
-function checkHiddenSubtreeRecursively(parentNoteId: string, item: HiddenSubtreeItem, extraOpts: CheckHiddenExtraOpts = {}) {
+function checkHiddenSubtreeRecursively(
+    parentNoteId: string, item: HiddenSubtreeItem, extraOpts: CheckHiddenExtraOpts = {},
+    /** Where the parent's own ordering puts this item, for a parent that holds its children in order. */
+    orderedPosition?: number
+) {
     if (!item.id || !item.type || !item.title) {
         throw new Error(`Item does not contain mandatory properties: ${JSON.stringify(item)}`);
     }
@@ -459,7 +550,7 @@ function checkHiddenSubtreeRecursively(parentNoteId: string, item: HiddenSubtree
             }
         }
 
-        if (item.enforceBranches || item.id.startsWith("_help")) {
+        if (item.enforceBranches) {
             // Clean up any branches that shouldn't exist according to the meta definition
             // For hidden subtree notes, we want to ensure they only exist in their designated locations
 
@@ -514,12 +605,12 @@ function checkHiddenSubtreeRecursively(parentNoteId: string, item: HiddenSubtree
         } else if (item.targetNoteId) {
             attrs.push({ type: "relation", name: "template", value: LBTPL_NOTE_LAUNCHER });
             attrs.push({ type: "relation", name: "target", value: item.targetNoteId });
-        } else if (!item.enforceDeleted) {
+        } else {
             throw new Error(`No action defined for launcher ${JSON.stringify(item)}`);
         }
     }
 
-    const shouldRestoreNames = extraOpts.restoreNames || note.noteId.startsWith("_help") || item.id.startsWith("_lb") || item.id.startsWith("_template");
+    const shouldRestoreNames = extraOpts.restoreNames || item.id.startsWith("_lb") || item.id.startsWith("_template");
     if (shouldRestoreNames && note.title !== item.title) {
         note.title = item.title;
         note.save();
@@ -540,8 +631,11 @@ function checkHiddenSubtreeRecursively(parentNoteId: string, item: HiddenSubtree
     if (branch) {
         // in case of launchers the branch ID is not preserved and should not be relied upon - launchers which move between
         // visible and available will change branch since the branch's parent-child relationship is immutable
-        if (item.notePosition !== undefined && branch.notePosition !== item.notePosition) {
-            branch.notePosition = item.notePosition;
+        // What the definition asks for: the item's own position, or the one its place in an ordered
+        // parent implies. Written only where it differs, so a database already in order is untouched.
+        const wantedPosition = item.notePosition ?? orderedPosition;
+        if (wantedPosition !== undefined && branch.notePosition !== wantedPosition) {
+            branch.notePosition = wantedPosition;
             branch.save();
         }
 
@@ -575,6 +669,14 @@ function checkHiddenSubtreeRecursively(parentNoteId: string, item: HiddenSubtree
         }
     }
 
+    // Children are created before this note's own attributes are saved, so that a relation
+    // declared here may target a descendant (e.g. a render note pointing at the code note it
+    // renders). Saving attributes first made such a relation throw on the very first run,
+    // because its target did not exist yet.
+    for (const child of item.children || []) {
+        checkHiddenSubtreeRecursively(item.id, child, extraOpts);
+    }
+
     for (const attr of attrs) {
         const attrId = `${note.noteId}_${attr.type.charAt(0)}${attr.name}`;
 
@@ -589,17 +691,20 @@ function checkHiddenSubtreeRecursively(parentNoteId: string, item: HiddenSubtree
                 value: attr.value,
                 isInheritable: attr.isInheritable
             }).save();
-        } else if (attr.name === "docName" || (existingAttribute.noteId.startsWith("_help") && attr.name === "iconClass")) {
-            if (existingAttribute.value !== attr.value) {
-                log.info(`Updating attribute ${attrId} from "${existingAttribute.value}" to "${attr.value}"`);
-                existingAttribute.value = attr.value ?? "";
+        } else if (attr.name === "docName") {
+            const value = attr.value ?? "";
+            if (existingAttribute.value !== value) {
+                log.info(`Updating attribute ${attrId} from "${existingAttribute.value}" to "${value}"`);
+                existingAttribute.value = value;
                 existingAttribute.save();
             }
         }
     }
 
-    for (const child of item.children || []) {
-        checkHiddenSubtreeRecursively(item.id, child, extraOpts);
+    for (const [ index, child ] of (item.children ?? []).entries()) {
+        // Ten apart, as Trilium spaces positions, so there is room to drop something between two.
+        const position = item.enforceChildOrder ? (index + 1) * 10 : undefined;
+        checkHiddenSubtreeRecursively(item.id, child, extraOpts, position);
     }
 }
 

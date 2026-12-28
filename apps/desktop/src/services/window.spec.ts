@@ -1,3 +1,4 @@
+import type { MenuItemConstructorOptions } from "electron";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 type Handler = (...args: unknown[]) => unknown;
@@ -10,9 +11,14 @@ const state = vi.hoisted(() => ({
     isWindows: false,
     isLinux: false,
     supportsBackgroundMaterial: false,
+    /** Whether a `setup.json` marker sent this start to the wizard, rather than a first run. */
+    isSetupRequested: false,
     appVersion: "1.0.0",
     options: {} as Record<string, string>,
     optionBools: {} as Record<string, boolean>,
+    /** Whether `initStartupOptions()` has run; option reads throw until it has, as they do in core. */
+    startupOptionsCreated: true,
+    beccaLoaded: Promise.resolve() as Promise<void>,
     keyboardActions: [] as unknown[],
     log: { info: vi.fn(), error: vi.fn() },
     // captured IPC handlers
@@ -32,6 +38,7 @@ const state = vi.hoisted(() => ({
     // controllable nativeImage isEmpty / throw
     nativeImageEmpty: false,
     nativeImageThrow: false,
+    windowStateManage: vi.fn(),
     // when set, every new FakeWebContents reuses this session object
     sharedSession: undefined as undefined | FakeSession
 }));
@@ -45,6 +52,7 @@ interface FakeSession {
 }
 
 class FakeWebContents {
+    public id = 101;
     public send = vi.fn();
     public on = vi.fn((event: string, cb: Handler) => {
         const list = this.listeners.get(event) ?? [];
@@ -149,7 +157,7 @@ const fakeBrowserWindowClass = Object.assign(FakeBrowserWindow, {
     }
 });
 
-const fakeShell = { openExternal: vi.fn(() => Promise.resolve()) };
+const fakeShell = { openExternal: vi.fn(() => Promise.resolve()), showItemInFolder: vi.fn() };
 const fakeGlobalShortcut = {
     register: vi.fn((_shortcut: string, _cb: Handler) =>
         (state.registerResults.length ? state.registerResults.shift() : true))
@@ -157,15 +165,29 @@ const fakeGlobalShortcut = {
 const fakeNativeImage = {
     createFromBuffer: vi.fn(() => {
         if (state.nativeImageThrow) throw new Error("bad buffer");
-        return { isEmpty: () => state.nativeImageEmpty };
+        return { isEmpty: () => state.nativeImageEmpty, toPNG: () => Buffer.from([137, 80, 78, 71]) };
     })
 };
+
+class FakeClipboardItem {
+    constructor(readonly items: Record<string, unknown>) {}
+
+    get types() {
+        return Object.keys(this.items);
+    }
+
+    getType(type: string) {
+        return Promise.resolve(this.items[type]);
+    }
+}
+
 const fakeApp = {
     setUserTasks: vi.fn(),
     relaunch: vi.fn(),
     exit: vi.fn(),
     quit: vi.fn(),
-    on: vi.fn((event: string, cb: Handler) => state.appOn.set(event, cb))
+    on: vi.fn((event: string, cb: Handler) => state.appOn.set(event, cb)),
+    whenReady: vi.fn(() => Promise.resolve())
 };
 
 const electronSurface = {
@@ -173,9 +195,18 @@ const electronSurface = {
     shell: fakeShell,
     globalShortcut: fakeGlobalShortcut,
     nativeImage: fakeNativeImage,
-    clipboard: { writeImage: vi.fn() },
+    clipboard: {
+        write: vi.fn((_items: FakeClipboardItem[]) => Promise.resolve()),
+        readText: vi.fn(() => Promise.resolve("")),
+        read: vi.fn((): Promise<FakeClipboardItem[]> => Promise.resolve([]))
+    },
+    ClipboardItem: FakeClipboardItem,
     nativeTheme: { themeSource: "system" },
     BrowserWindow: fakeBrowserWindowClass,
+    Menu: {
+        setApplicationMenu: vi.fn(),
+        buildFromTemplate: vi.fn((template: MenuItemConstructorOptions[]) => ({ template }))
+    },
     ipcMain: {
         on: (channel: string, fn: Handler) => state.ipcOn.set(channel, fn),
         handle: (channel: string, fn: Handler) => state.ipcHandle.set(channel, fn),
@@ -190,8 +221,10 @@ vi.mock("electron", () => ({
     globalShortcut: fakeGlobalShortcut
 }));
 
-vi.mock("electron-window-state", () => ({
-    default: () => ({ x: 0, y: 0, width: 1200, height: 800, manage: vi.fn() })
+// Window state persistence has its own suite (window_state.spec.ts).
+vi.mock("./window_state", () => ({
+    createWindowStateKeeper: () => ({ x: 0, y: 0, width: 1200, height: 800, manage: state.windowStateManage }),
+    keepInsideWorkArea: vi.fn()
 }));
 
 // setupWindowing() installs the WebContents security policy; that behaviour has
@@ -202,6 +235,8 @@ vi.mock("./web_contents_security", () => ({ setupWebContentsSecurity: vi.fn() })
 // Startup timing has its own suite (startup_metrics.spec.ts); here we only
 // verify that window creation marks the right milestones.
 vi.mock("./startup_metrics", () => ({ markStartupMetric: vi.fn() }));
+const firstPaintGate = vi.hoisted(() => ({ armFirstPaintGate: vi.fn(), releaseFirstPaint: vi.fn() }));
+vi.mock("./first_paint_gate", () => firstPaintGate);
 
 // The real value is an import-time constant derived from the OS running the tests;
 // route it through mutable state so Windows 10 and 11 scenarios are both testable.
@@ -229,9 +264,17 @@ vi.mock("@triliumnext/core", async (importOriginal) => {
         options: {
             ...actual.options,
             getOption: (name: string) => state.options[name] ?? "",
-            getOptionBool: (name: string) => state.optionBools[name] ?? false
+            getOptionBool: (name: string) => {
+                if (!state.startupOptionsCreated) {
+                    throw new Error(`Option '${name}' doesn't exist`);
+                }
+                return state.optionBools[name] ?? false;
+            }
         },
+        becca_loader: { ...actual.becca_loader, get beccaLoaded() { return state.beccaLoaded; } },
         sql_init: { ...actual.sql_init, dbReady: Promise.resolve() },
+        isSetupRequested: () => state.isSetupRequested,
+        isNextBasedTheme: (theme: string) => [ "next", "next-light", "next-dark", "custom-on-next" ].includes(theme),
         keyboard_actions: { ...actual.keyboard_actions, getKeyboardActions: () => state.keyboardActions },
         cls: { ...actual.cls, wrap: (fn: Handler) => fn },
         events: {
@@ -245,6 +288,7 @@ vi.mock("@triliumnext/core", async (importOriginal) => {
 const windowService = (await import("./window.js")).default;
 const { setupWindowing } = await import("./window.js");
 const { markStartupMetric } = await import("./startup_metrics.js");
+const { setupWebContentsSecurity } = await import("./web_contents_security.js");
 
 function fireOn(channel: string, event: unknown, ...args: unknown[]) {
     const fn = state.ipcOn.get(channel);
@@ -285,9 +329,12 @@ beforeEach(() => {
     state.isWindows = false;
     state.isLinux = false;
     state.supportsBackgroundMaterial = false;
+    state.isSetupRequested = false;
     state.appVersion = "1.0.0";
     state.options = { spellCheckLanguageCode: "en-US, de , " };
     state.optionBools = {};
+    state.startupOptionsCreated = true;
+    state.beccaLoaded = Promise.resolve();
     state.keyboardActions = [];
     state.windows = [];
     state.fromWebContentsResult = undefined;
@@ -312,6 +359,10 @@ describe("window service", () => {
             const win = state.windows[state.windows.length - 1];
             expect(win.setMenuBarVisibility).toHaveBeenCalledWith(false);
             expect(win.loadURL).toHaveBeenCalledWith("trilium-app://app/");
+            // The first paint is held from the first request of the page on.
+            expect(firstPaintGate.armFirstPaintGate).toHaveBeenCalledWith(win.webContents);
+            expect(firstPaintGate.armFirstPaintGate.mock.invocationCallOrder[0])
+                .toBeLessThan(win.loadURL.mock.invocationCallOrder[0]);
             // closed handler nulls out mainWindow
             win.fire("closed");
             expect(windowService.getMainWindow()).toBeNull();
@@ -325,24 +376,41 @@ describe("window service", () => {
             expect(state.windows.length).toBeGreaterThan(0);
         });
 
-        it("applies macOS hidden-inset title bar + vibrancy effects", async () => {
+        it("applies macOS hidden-inset title bar + the vibrancy of the theme and layout", async () => {
             state.isMac = true;
             state.optionBools = { backgroundEffects: true, spellCheckEnabled: true };
-            await windowService.createMainWindow();
-            const opts = state.windows[state.windows.length - 1].opts as Record<string, unknown>;
+            const createdOpts = async (theme: string, layoutOrientation: string) => {
+                state.options = { theme, layoutOrientation };
+                await windowService.createMainWindow();
+                return state.windows[state.windows.length - 1].opts as Record<string, unknown>;
+            };
+
+            const opts = await createdOpts("next", "vertical");
             expect(opts.titleBarStyle).toBe("hiddenInset");
             expect(opts.transparent).toBe(true);
-            expect(opts.visualEffectState).toBe("active");
+            expect(opts.visualEffectState).toBe("followWindow");
+            expect(opts.vibrancy).toBe("under-window");
+            expect((await createdOpts("next-dark", "horizontal")).vibrancy).toBe("hud");
+            // A theme without the Next stylesheets paints an opaque background.
+            expect((await createdOpts("dark", "vertical")).vibrancy).toBeUndefined();
         });
 
-        it("applies Windows hidden title bar + mica material", async () => {
+        it("applies Windows hidden title bar + the material of the theme and layout", async () => {
             state.isWindows = true;
             state.supportsBackgroundMaterial = true;
             state.optionBools = { backgroundEffects: true };
-            await windowService.createMainWindow();
-            const opts = state.windows[state.windows.length - 1].opts as Record<string, unknown>;
+            const createdOpts = async (theme: string, layoutOrientation: string) => {
+                state.options = { theme, layoutOrientation };
+                await windowService.createMainWindow();
+                return state.windows[state.windows.length - 1].opts as Record<string, unknown>;
+            };
+
+            const opts = await createdOpts("next", "vertical");
             expect(opts.titleBarStyle).toBe("hidden");
-            expect(opts.backgroundMaterial).toBe("auto");
+            expect(opts.backgroundMaterial).toBe("mica");
+            expect((await createdOpts("next-light", "horizontal")).backgroundMaterial).toBe("tabbed");
+            expect((await createdOpts("custom-on-next", "vertical")).backgroundMaterial).toBe("mica");
+            expect((await createdOpts("light", "horizontal")).backgroundMaterial).toBe("auto");
         });
 
         it("omits the window material on Windows builds without backdrop support (Win10 / Win11 21H2)", async () => {
@@ -378,12 +446,85 @@ describe("window service", () => {
             expect(opts.frame).toBeUndefined();
         });
 
-        it("creates the window hidden when startHidden is set, visible otherwise", async () => {
+        it("restores hidden state before reveal and does not manage a window that stays hidden", async () => {
             await windowService.createMainWindow(true);
-            expect((state.windows[state.windows.length - 1].opts as Record<string, unknown>).show).toBe(false);
+            const closedWindow = state.windows[state.windows.length - 1];
 
+            closedWindow.fire("closed");
+            expect(state.windowStateManage).not.toHaveBeenCalled();
+
+            await windowService.createMainWindow(true);
+            const hiddenWindow = state.windows[state.windows.length - 1];
+            expect((hiddenWindow.opts as Record<string, unknown>).show).toBe(false);
+            expect(state.windowStateManage).not.toHaveBeenCalled();
+
+            windowService.showAndFocusWindow(hiddenWindow as never);
+            expect(state.windowStateManage).toHaveBeenCalledOnce();
+            expect(state.windowStateManage).toHaveBeenCalledWith(hiddenWindow);
+            expect(state.windowStateManage.mock.invocationCallOrder[0])
+                .toBeLessThan(hiddenWindow.show.mock.invocationCallOrder[0]);
+
+            hiddenWindow.fire("show");
+            expect(state.windowStateManage).toHaveBeenCalledOnce();
+
+            hiddenWindow.fire("ready-to-show");
+            expect(hiddenWindow.show).toHaveBeenCalledOnce();
+        });
+
+        it("shows the main window on its first frame, so it never appears blank", async () => {
             await windowService.createMainWindow();
-            expect((state.windows[state.windows.length - 1].opts as Record<string, unknown>).show).toBe(true);
+            const win = state.windows[state.windows.length - 1];
+            win.isVisible.mockReturnValue(false);
+            expect((win.opts as Record<string, unknown>).show).toBe(false);
+            expect(win.show).not.toHaveBeenCalled();
+            expect(state.windowStateManage).not.toHaveBeenCalled();
+
+            win.fire("ready-to-show");
+            expect(win.show).toHaveBeenCalledOnce();
+            expect(state.windowStateManage).toHaveBeenCalledWith(win);
+            expect(state.windowStateManage.mock.invocationCallOrder[0])
+                .toBeLessThan(win.show.mock.invocationCallOrder[0]);
+        });
+
+        it("shows the main window after a timeout when the renderer never paints", async () => {
+            vi.useFakeTimers();
+            try {
+                await windowService.createMainWindow();
+                const win = state.windows[state.windows.length - 1];
+                win.isVisible.mockReturnValue(false);
+
+                vi.advanceTimersByTime(2999);
+                expect(win.show).not.toHaveBeenCalled();
+                vi.advanceTimersByTime(1);
+                expect(win.show).toHaveBeenCalledOnce();
+
+                win.isVisible.mockReturnValue(true);
+                win.fire("ready-to-show");
+                expect(win.show).toHaveBeenCalledOnce();
+            } finally {
+                vi.useRealTimers();
+            }
+        });
+
+        it("uses the show event as a one-time fallback", async () => {
+            await windowService.createMainWindow(true);
+            const hiddenWindow = state.windows[state.windows.length - 1];
+
+            hiddenWindow.fire("show");
+            hiddenWindow.fire("show");
+
+            expect(state.windowStateManage).toHaveBeenCalledOnce();
+            expect(state.windowStateManage).toHaveBeenCalledWith(hiddenWindow);
+        });
+
+        it("manages state once when restoration emits show synchronously", async () => {
+            await windowService.createMainWindow(true);
+            const hiddenWindow = state.windows[state.windows.length - 1];
+            state.windowStateManage.mockImplementationOnce(() => hiddenWindow.fire("show"));
+
+            windowService.showAndFocusWindow(hiddenWindow as never);
+
+            expect(state.windowStateManage).toHaveBeenCalledOnce();
         });
 
         it("marks startup metrics for creation, first paint, and load finish", async () => {
@@ -407,6 +548,55 @@ describe("window service", () => {
             const win = state.windows[state.windows.length - 1];
             expect(win.loadURL).toHaveBeenCalledWith("trilium-app://app/?extraWindow=1#root/abc");
             expect(win.webContents.session.setSpellCheckerLanguages).toHaveBeenCalled();
+        });
+
+        it("holds an extra window hidden until its first paint, which the gate holds from its first request on", async () => {
+            await windowService.createExtraWindow("");
+            const win = state.windows[state.windows.length - 1];
+            expect((win.opts as Record<string, unknown>).show).toBe(false);
+            expect(firstPaintGate.armFirstPaintGate).toHaveBeenCalledWith(win.webContents);
+            expect(firstPaintGate.armFirstPaintGate.mock.invocationCallOrder[0])
+                .toBeLessThan(win.loadURL.mock.invocationCallOrder[0]);
+
+            win.isVisible.mockReturnValue(false);
+            expect(win.show).not.toHaveBeenCalled();
+            win.fire("ready-to-show");
+            expect(win.show).toHaveBeenCalledTimes(1);
+        });
+
+        it("shows an extra window whose renderer never paints after a while", async () => {
+            vi.useFakeTimers();
+            try {
+                await windowService.createExtraWindow("");
+                const win = state.windows[state.windows.length - 1];
+                win.isVisible.mockReturnValue(false);
+                vi.advanceTimersByTime(2999);
+                expect(win.show).not.toHaveBeenCalled();
+                vi.advanceTimersByTime(1);
+                expect(win.show).toHaveBeenCalledTimes(1);
+            } finally {
+                vi.useRealTimers();
+            }
+        });
+
+        it("adopts a window the renderer opened through window.open", async () => {
+            state.optionBools = { spellCheckEnabled: false };
+            await windowService.createExtraWindow("#opener");
+            const opener = state.windows[state.windows.length - 1];
+
+            const child = new FakeBrowserWindow();
+            opener.webContents.fire("did-create-window", child);
+
+            expect(child.setMenuBarVisibility).toHaveBeenCalledWith(false);
+            expect(child.webContents.session.setSpellCheckerEnabled).toHaveBeenCalledWith(false);
+            // Hidden by the window-open policy's `show: false`, it is shown on its first paint.
+            expect(firstPaintGate.armFirstPaintGate).toHaveBeenCalledWith(child.webContents);
+            child.isVisible.mockReturnValue(false);
+            child.fire("ready-to-show");
+            expect(child.show).toHaveBeenCalledTimes(1);
+            state.ipcEmit.mockClear();
+            child.fire("focus");
+            expect(state.ipcEmit).toHaveBeenCalledWith("reload-tray");
         });
     });
 
@@ -441,6 +631,41 @@ describe("window service", () => {
             await windowService.createSetupWindow();
             const opts = state.windows[state.windows.length - 1].opts as Record<string, unknown>;
             expect(opts.vibrancy).toBe("under-window");
+            expect(opts.visualEffectState).toBe("followWindow");
+        });
+
+        it("draws the window controls over the page on every platform", async () => {
+            for (const platform of [ "isLinux", "isWindows", "isMac" ] as const) {
+                state.isLinux = state.isWindows = state.isMac = false;
+                state[platform] = true;
+                await windowService.createSetupWindow();
+                const opts = state.windows[state.windows.length - 1].opts as Record<string, unknown>;
+                expect(opts.titleBarStyle).toBe(platform === "isMac" ? "hiddenInset" : "hidden");
+                expect(opts.titleBarOverlay).toBe(true);
+                expect(opts.frame).toBeUndefined();
+            }
+        });
+
+        it("names the window for what it is: getting started, or starting over", async () => {
+            // Asserted as the resolved English rather than as the key, which also proves both
+            // entries are really in the catalog the Electron main process reads.
+            await windowService.createSetupWindow();
+            expect((state.windows[state.windows.length - 1].opts as Record<string, unknown>).title)
+                .toBe("Getting Started - Trilium Notes");
+
+            state.isSetupRequested = true;
+            await windowService.createSetupWindow();
+            expect((state.windows[state.windows.length - 1].opts as Record<string, unknown>).title)
+                .toBe("Start Over - Trilium Notes");
+        });
+
+        it("keeps that title, which the page it loads would otherwise replace with the app name", async () => {
+            await windowService.createSetupWindow();
+            const preventDefault = vi.fn();
+
+            state.windows[state.windows.length - 1].fire("page-title-updated", { preventDefault });
+
+            expect(preventDefault).toHaveBeenCalled();
         });
     });
 
@@ -574,6 +799,36 @@ describe("window service", () => {
         });
     });
 
+    describe("export reveal", () => {
+        it("reveals a completed export download, and leaves other downloads alone", async () => {
+            await windowService.createExtraWindow("#export");
+            const session = state.windows[state.windows.length - 1].webContents.session;
+            const willDownload = session.on.mock.calls.find(([ event ]) => event === "will-download")?.[1] as
+                ((event: unknown, item: unknown) => void) | undefined;
+            expect(willDownload).toBeDefined();
+
+            function download(url: string) {
+                const done: Handler[] = [];
+                const item = {
+                    getURL: () => url,
+                    getSavePath: () => "/downloads/note.html",
+                    once: vi.fn((_event: string, cb: Handler) => { done.push(cb); })
+                };
+                willDownload?.({}, item);
+                return { item, finish: (finalState: string) => { for (const cb of done) cb({}, finalState); } };
+            }
+
+            fakeShell.showItemInFolder.mockClear();
+            download("trilium-app://app/api/branches/abc/export/single/html/1.0/123").finish("cancelled");
+            expect(fakeShell.showItemInFolder).not.toHaveBeenCalled();
+            download("trilium-app://app/api/branches/abc/export/single/html/1.0/123").finish("completed");
+            expect(fakeShell.showItemInFolder).toHaveBeenCalledExactlyOnceWith("/downloads/note.html");
+
+            const attachment = download("trilium-app://app/api/attachments/abc/download");
+            expect(attachment.item.once).not.toHaveBeenCalled();
+        });
+    });
+
     describe("setupSpellcheckForSession WeakSet guard", () => {
         it("loads the session once and skips it on subsequent windows sharing it", async () => {
             state.optionBools = { spellCheckEnabled: true };
@@ -677,6 +932,18 @@ describe("window service", () => {
         it("restores, shows and focuses a minimized window", async () => {
             await windowService.createMainWindow();
             const win = state.windows[state.windows.length - 1];
+            win.isMinimized.mockReturnValue(true);
+
+            windowService.showAndFocusWindow(win as never);
+
+            expect(win.restore).toHaveBeenCalled();
+            expect(win.show).toHaveBeenCalled();
+            expect(win.focus).toHaveBeenCalled();
+            expect(win.restore.mock.invocationCallOrder[0])
+                .toBeLessThan(win.show.mock.invocationCallOrder[0]);
+            expect(win.show.mock.invocationCallOrder[0])
+                .toBeLessThan(win.focus.mock.invocationCallOrder[0]);
+
             win.fire("focus");
             expect(windowService.getLastFocusedWindow()).toBe(win);
             expect(windowService.getAllWindows()).toContain(win);
@@ -737,16 +1004,22 @@ describe("window service", () => {
             new FakeBrowserWindow();
         });
 
-        it("create-extra-window invokes createExtraWindow", async () => {
-            fireOn("create-extra-window", makeEvent(), { extraWindowHash: "#h" });
-            await new Promise((r) => setTimeout(r, 0));
-            expect(state.windows.some(w => w.loadURL.mock.calls.length > 0)).toBe(true);
+        it("hands the window-open policy the extra-window options, preload included", () => {
+            const [options] = vi.mocked(setupWebContentsSecurity).mock.calls.at(-1) ?? [];
+            const extraWindowOptions = options?.extraWindowOptions();
+            expect(extraWindowOptions?.width).toBe(1000);
+            const preload = extraWindowOptions?.webPreferences?.preload;
+            expect(preload).toMatch(/preload\.(compiled\.)?cjs$/);
+            expect(extraWindowOptions?.webPreferences?.nodeIntegration).toBe(false);
         });
 
-        it("reload-all-windows reloads every window", () => {
+        it("reload-all-windows reloads every app window and leaves other pages alone", () => {
             const win = state.windows[state.windows.length - 1];
+            const capture = new FakeBrowserWindow();
+            capture.webContents.getURL.mockReturnValue("file:///tmp/trilium-transcription.html");
             fireOn("reload-all-windows", makeEvent());
             expect(win.reload).toHaveBeenCalled();
+            expect(capture.reload).not.toHaveBeenCalled();
         });
 
         it("restart-app relaunches and exits", () => {
@@ -755,28 +1028,82 @@ describe("window service", () => {
             expect(fakeApp.exit).toHaveBeenCalled();
         });
 
-        it("copy-image-to-clipboard writes a valid image", () => {
-            fireOn("copy-image-to-clipboard", makeEvent(), new Uint8Array([1, 2, 3]));
-            expect(electronSurface.clipboard.writeImage).toHaveBeenCalled();
+        it("copy-image-to-clipboard writes a PNG clipboard item", async () => {
+            await fireOn("copy-image-to-clipboard", makeEvent(), new Uint8Array([1, 2, 3]));
+            const [items] = electronSurface.clipboard.write.mock.calls[0] as [FakeClipboardItem[]];
+            expect(items[0]).toBeInstanceOf(FakeClipboardItem);
+            const blob = items[0].items["image/png"] as Blob;
+            expect(blob.type).toBe("image/png");
+            expect(blob.size).toBe(4);
         });
 
-        it("copy-image-to-clipboard logs when the image is empty", () => {
+        it("copy-image-to-clipboard logs when the image is empty", async () => {
             state.nativeImageEmpty = true;
-            fireOn("copy-image-to-clipboard", makeEvent(), new Uint8Array([1]));
+            await fireOn("copy-image-to-clipboard", makeEvent(), new Uint8Array([1]));
             expect(state.log.error).toHaveBeenCalledWith(expect.stringContaining("nativeImage is empty"));
-            expect(electronSurface.clipboard.writeImage).not.toHaveBeenCalled();
+            expect(electronSurface.clipboard.write).not.toHaveBeenCalled();
         });
 
-        it("copy-image-to-clipboard logs when conversion throws", () => {
+        it("copy-image-to-clipboard logs when conversion throws", async () => {
             state.nativeImageThrow = true;
-            fireOn("copy-image-to-clipboard", makeEvent(), new Uint8Array([1]));
+            await fireOn("copy-image-to-clipboard", makeEvent(), new Uint8Array([1]));
             expect(state.log.error).toHaveBeenCalledWith(expect.stringContaining("failed"));
+        });
+
+        it("read-clipboard-text and read-clipboard-html return the clipboard flavors", async () => {
+            const html = new Blob(["<b>html</b>"], { type: "text/html" });
+            const text = new Blob(["text"], { type: "text/plain" });
+            electronSurface.clipboard.readText.mockReturnValueOnce(Promise.resolve("text"));
+            electronSurface.clipboard.read
+                .mockResolvedValueOnce([
+                    new FakeClipboardItem({ "text/plain": text, "text/html": html })
+                ])
+                .mockResolvedValueOnce([new FakeClipboardItem({ "text/plain": text })]);
+
+            expect(await fireHandle("read-clipboard-text", makeEvent())).toBe("text");
+            expect(await fireHandle("read-clipboard-html", makeEvent())).toBe("<b>html</b>");
+            expect(await fireHandle("read-clipboard-html", makeEvent())).toBe("");
+
+            // An HTML flavour that does not come back as a Blob reads as empty.
+            electronSurface.clipboard.read.mockResolvedValueOnce([ new FakeClipboardItem({ "text/html": "<b>raw</b>" }) ]);
+            expect(await fireHandle("read-clipboard-html", makeEvent())).toBe("");
+        });
+
+        it("read-clipboard-text reads copied files as their paths when there is no text", async () => {
+            // Dolphin offers a copied file only as `text/uri-list`, with no `text/plain`.
+            const uris = "file:///home/user/My%20Notes.txt\r\n# comment\r\nfile:///tmp/b.txt\r\n"
+                + "https://example.com/x\r\nfile://server/share/c.txt\r\n";
+            electronSurface.clipboard.readText.mockReturnValueOnce(Promise.resolve(""));
+            electronSurface.clipboard.read.mockResolvedValueOnce([
+                new FakeClipboardItem({ "text/uri-list": new Blob([uris], { type: "text/uri-list" }) })
+            ]);
+            expect(await fireHandle("read-clipboard-text", makeEvent()))
+                .toBe("/home/user/My Notes.txt\n/tmp/b.txt\nhttps://example.com/x\nfile://server/share/c.txt");
+
+            // The text flavor wins, as GNOME Files offers the path there itself.
+            electronSurface.clipboard.read.mockClear();
+            electronSurface.clipboard.readText.mockReturnValueOnce(Promise.resolve("/home/user/a.txt"));
+            expect(await fireHandle("read-clipboard-text", makeEvent())).toBe("/home/user/a.txt");
+            expect(electronSurface.clipboard.read).not.toHaveBeenCalled();
+
+            electronSurface.clipboard.readText.mockReturnValueOnce(Promise.resolve(""));
+            electronSurface.clipboard.read.mockResolvedValueOnce([ new FakeClipboardItem({}) ]);
+            expect(await fireHandle("read-clipboard-text", makeEvent())).toBe("");
+
+            // An item whose `text/uri-list` is no Blob is skipped for the next one.
+            electronSurface.clipboard.readText.mockReturnValueOnce(Promise.resolve(""));
+            electronSurface.clipboard.read.mockResolvedValueOnce([
+                new FakeClipboardItem({ "text/uri-list": "file:///tmp/skipped.txt" }),
+                new FakeClipboardItem({ "text/uri-list": new Blob([ "file:///tmp/read.txt" ]) })
+            ]);
+            expect(await fireHandle("read-clipboard-text", makeEvent())).toBe("/tmp/read.txt");
         });
 
         it("show-window shows the resolved window (and tolerates null)", () => {
             const win = state.windows[state.windows.length - 1];
             fireOn("show-window", makeEvent());
             expect(win.show).toHaveBeenCalled();
+            expect(win.focus).not.toHaveBeenCalled();
 
             state.fromWebContentsResult = "null";
             fireOn("show-window", makeEvent());
@@ -797,6 +1124,7 @@ describe("window service", () => {
             win.isVisible.mockReturnValue(false);
             fireOn("toggle-all-windows", makeEvent());
             expect(win.show).toHaveBeenCalled();
+            expect(win.focus).not.toHaveBeenCalled();
         });
 
         it("get-available-spellchecker-languages returns the list", () => {
@@ -837,17 +1165,13 @@ describe("window service", () => {
             }
         });
 
-        it("title bar / material / vibrancy / button position setters", () => {
+        it("title bar / button position setters", () => {
             const win = state.windows[state.windows.length - 1];
             fireOn("set-title-bar-overlay", makeEvent(), { color: "#fff", symbolColor: "#000" });
             fireOn("set-window-button-position", makeEvent(), { x: 1, y: 2 });
-            fireOn("set-background-material", makeEvent(), "mica");
-            fireOn("set-vibrancy", makeEvent(), "sidebar");
             fireOn("clear-navigation-history", makeEvent());
             expect(win.setTitleBarOverlay).toHaveBeenCalled();
             expect(win.setWindowButtonPosition).toHaveBeenCalled();
-            expect(win.setBackgroundMaterial).toHaveBeenCalledWith("mica");
-            expect(win.setVibrancy).toHaveBeenCalledWith("sidebar");
             expect(win.webContents.navigationHistory.clear).toHaveBeenCalled();
         });
 
@@ -855,10 +1179,13 @@ describe("window service", () => {
             state.fromWebContentsResult = "null";
             fireOn("set-title-bar-overlay", makeEvent(), { color: "#fff", symbolColor: "#000" });
             fireOn("set-window-button-position", makeEvent(), { x: 1, y: 2 });
-            fireOn("set-background-material", makeEvent(), "mica");
-            fireOn("set-vibrancy", makeEvent(), "sidebar");
             fireOn("clear-navigation-history", makeEvent());
             // no throw
+        });
+
+        it("release-first-paint releases the gate of the sender", () => {
+            fireOn("release-first-paint", makeEvent());
+            expect(firstPaintGate.releaseFirstPaint).toHaveBeenCalledWith(101);
         });
 
         it("set-native-theme-source updates the theme", () => {
@@ -976,6 +1303,71 @@ describe("window service", () => {
         });
     });
 
+    describe("application menu", () => {
+        const realPlatform = process.platform;
+
+        async function setupWindowingOn(platform: NodeJS.Platform) {
+            vi.clearAllMocks();
+            Object.defineProperty(process, "platform", { value: platform, configurable: true });
+            setupWindowing();
+            await Promise.resolve(); // let whenReady().then(...) run
+        }
+
+        function flattenItems(items: MenuItemConstructorOptions[]): MenuItemConstructorOptions[] {
+            return items.flatMap((item) => [
+                item,
+                ...(Array.isArray(item.submenu) ? flattenItems(item.submenu) : [])
+            ]);
+        }
+
+        afterEach(() => {
+            Object.defineProperty(process, "platform", { value: realPlatform, configurable: true });
+        });
+
+        it("installs a menu without the minimize accelerator, except on macOS", async () => {
+            const { buildFromTemplate, setApplicationMenu } = electronSurface.Menu;
+
+            for (const platform of ["linux", "win32"] as const) {
+                await setupWindowingOn(platform);
+
+                expect(buildFromTemplate).toHaveBeenCalledTimes(1);
+                const menu = buildFromTemplate.mock.results[0]?.value;
+                expect(setApplicationMenu.mock.calls).toEqual([[menu]]);
+
+                const items = flattenItems(buildFromTemplate.mock.calls[0]?.[0] ?? []);
+                const roles = items.map((item) => item.role);
+                expect(roles).toEqual(
+                    expect.arrayContaining(["fileMenu", "editMenu", "viewMenu", "close"])
+                );
+                expect(roles).not.toContain("minimize");
+                // Without its own submenu, a `windowMenu` gets Electron's defaults and `minimize`.
+                const defaultWindowMenus = items.filter((item) =>
+                    item.role === "windowMenu" && !Array.isArray(item.submenu));
+                expect(defaultWindowMenus).toEqual([]);
+            }
+
+            await setupWindowingOn("darwin");
+            expect(setApplicationMenu).not.toHaveBeenCalled();
+        });
+
+        it("reports a menu that Electron rejects", async () => {
+            const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+            electronSurface.Menu.buildFromTemplate.mockImplementationOnce(() => {
+                throw new Error("bad template");
+            });
+
+            try {
+                await setupWindowingOn("linux");
+                await new Promise((resolve) => setImmediate(resolve));
+
+                expect(consoleError).toHaveBeenCalledWith(expect.stringContaining("bad template"));
+                expect(electronSurface.Menu.setApplicationMenu).not.toHaveBeenCalled();
+            } finally {
+                consoleError.mockRestore();
+            }
+        });
+    });
+
     describe("DB_INITIALIZED subscription", () => {
         beforeEach(() => {
             state.eventSubs.clear();
@@ -999,6 +1391,33 @@ describe("window service", () => {
             expect(setupWin.close).toHaveBeenCalled();
         });
 
+        it("waits for the startup options before creating the main window", async () => {
+            await windowService.createSetupWindow();
+            const setupWin = state.windows[state.windows.length - 1];
+            const cb = state.eventSubs.get("DB_INITIALIZED");
+            if (!cb) throw new Error("no DB_INITIALIZED subscriber");
+
+            // A database created for sync has no `spellCheckEnabled` row until the becca load runs
+            // `initStartupOptions()`, which happens after `DB_INITIALIZED` is emitted.
+            state.startupOptionsCreated = false;
+            let finishBeccaLoad = () => {};
+            state.beccaLoaded = new Promise<void>((resolve) => {
+                finishBeccaLoad = () => {
+                    state.startupOptionsCreated = true;
+                    resolve();
+                };
+            });
+
+            const swap = cb();
+            await Promise.resolve();
+            expect(setupWin.close).not.toHaveBeenCalled();
+
+            finishBeccaLoad();
+            await swap;
+            expect(state.log.error).not.toHaveBeenCalled();
+            expect(setupWin.close).toHaveBeenCalled();
+        });
+
         it("logs when creating the main window throws", async () => {
             await windowService.createSetupWindow();
             const cb = state.eventSubs.get("DB_INITIALIZED");
@@ -1010,6 +1429,63 @@ describe("window service", () => {
             await cb();
             spy.mockRestore();
             expect(state.log.error).toHaveBeenCalledWith(expect.stringContaining("Failed to swap"));
+        });
+    });
+
+    describe("background material", () => {
+        beforeEach(() => {
+            state.eventSubs.clear();
+            setupWindowing();
+        });
+
+        /** Saves an option the way `BOption` reports it, through the `ENTITY_CHANGED` subscriber. */
+        function changeOption(name: string, value: string) {
+            state.options[name] = value;
+            const cb = state.eventSubs.get("ENTITY_CHANGED");
+            if (!cb) throw new Error("no ENTITY_CHANGED subscriber");
+            cb({ entityName: "options", entity: { name, value } });
+        }
+
+        it("follows the theme and layout on Windows, only in windows created with effects", async () => {
+            state.isWindows = true;
+            state.supportsBackgroundMaterial = true;
+            state.options = { theme: "next", layoutOrientation: "vertical" };
+            state.optionBools = { backgroundEffects: true };
+            await windowService.createMainWindow();
+            const win = state.windows[state.windows.length - 1];
+            state.optionBools = { nativeTitleBarVisible: true };
+            await windowService.createExtraWindow("");
+            const plainWin = state.windows[state.windows.length - 1];
+
+            changeOption("layoutOrientation", "horizontal");
+            expect(win.setBackgroundMaterial).toHaveBeenLastCalledWith("tabbed");
+            changeOption("theme", "dark");
+            expect(win.setBackgroundMaterial).toHaveBeenLastCalledWith("auto");
+            changeOption("theme", "next-light");
+            expect(win.setBackgroundMaterial).toHaveBeenLastCalledWith("tabbed");
+            expect(plainWin.setBackgroundMaterial).not.toHaveBeenCalled();
+
+            // Other options and other entities leave the material alone, as does a closed window.
+            win.setBackgroundMaterial.mockClear();
+            changeOption("zoomFactor", "1.2");
+            state.eventSubs.get("ENTITY_CHANGED")?.({ entityName: "notes", entity: { name: "theme" } });
+            win.fire("closed");
+            changeOption("theme", "next");
+            expect(win.setBackgroundMaterial).not.toHaveBeenCalled();
+        });
+
+        it("follows the theme and layout on macOS through the vibrancy", async () => {
+            state.isMac = true;
+            state.options = { theme: "next", layoutOrientation: "vertical" };
+            state.optionBools = { backgroundEffects: true };
+            await windowService.createMainWindow();
+            const win = state.windows[state.windows.length - 1];
+
+            changeOption("layoutOrientation", "horizontal");
+            expect(win.setVibrancy).toHaveBeenLastCalledWith("hud");
+            changeOption("theme", "light");
+            expect(win.setVibrancy).toHaveBeenLastCalledWith(null);
+            expect(win.setBackgroundMaterial).not.toHaveBeenCalled();
         });
     });
 

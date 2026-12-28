@@ -1,7 +1,11 @@
 "use strict";
 
+import type { HighlightedTokenInfo } from "@triliumnext/commons";
+
+import type BNote from "../../becca/entities/bnote.js";
 import hoistedNoteService from "../hoisted_note.js";
 import optionService from "../options.js";
+import { betterQuality, type ContentMatchQuality } from "./match_quality.js";
 import type { SearchParams } from "./services/types.js";
 
 class SearchContext {
@@ -20,13 +24,35 @@ class SearchContext {
     debugInfo: {} | null;
     fuzzyAttributeSearch: boolean;
     enableFuzzyMatching: boolean; // Controls whether fuzzy matching is enabled for this search phase
-    /** When true, skip the two-phase fuzzy fallback and use the single-token fast path. */
+    /** When true, a single-token flat-text search resolves each match's best note path directly. */
     autocomplete: boolean;
+    rankInTwoPasses: boolean;
+    /** Whether the query can use the `%=` regex operator. */
+    allowRegex: boolean;
+    /** See {@link SearchParams.noteFilter}. */
+    noteFilter?: (note: BNote) => boolean;
+    /** See {@link SearchParams.excludeProtected}. */
+    excludeProtected: boolean;
     highlightedTokens: string[];
+    /**
+     * Subset of {@link highlightedTokens} that came from the `%=` (regex) operator
+     * and must be matched as regular expressions rather than literal text.
+     */
+    regexTokens: Set<string>;
     originalQuery: string;
     fulltextQuery: string;
     dbLoadNeeded: boolean;
     error: string | null;
+    /** The errors reported so far; `error` keeps the first of them. */
+    errorCount: number;
+    /** The search function calls read so far. After one, an error makes the query find nothing. */
+    strictClauseCount: number;
+    /**
+     * Per-note content match quality recorded during expression evaluation and
+     * consumed by scoring. Bounded memory: one small record per matched note.
+     * Cleared at the start of each progressive search phase.
+     */
+    contentMatches: Map<string, ContentMatchQuality>;
 
     constructor(params: SearchParams = {}) {
         this.fastSearch = !!params.fastSearch;
@@ -37,8 +63,6 @@ class SearchContext {
         this.ancestorNoteId = params.ancestorNoteId;
 
         if (!this.ancestorNoteId && !this.ignoreHoistedNote) {
-            // hoisting in hidden subtree should not limit autocomplete
-            // since we want to link (create relations) to the normal non-hidden notes
             this.ancestorNoteId = hoistedNoteService.getHoistedNoteId();
         }
 
@@ -50,21 +74,72 @@ class SearchContext {
         this.debugInfo = null;
         this.fuzzyAttributeSearch = !!params.fuzzyAttributeSearch;
         this.autocomplete = !!params.autocomplete;
+        this.rankInTwoPasses = !!params.rankInTwoPasses;
+        this.allowRegex = params.allowRegex ?? true;
+        this.noteFilter = params.noteFilter;
+        this.excludeProtected = !!params.excludeProtected;
+        let fuzzyMatchingEnabled: boolean;
         try {
-            this.enableFuzzyMatching = optionService.getOptionBool("searchEnableFuzzyMatching");
+            fuzzyMatchingEnabled = optionService.getOptionBool("searchEnableFuzzyMatching");
         } catch {
-            this.enableFuzzyMatching = true; // Default to true if option not yet initialized
+            fuzzyMatchingEnabled = true; // Default to true if option not yet initialized
         }
+        // A caller can only narrow the option, so a surface that opts out stays out whatever the
+        // option says, and one that says nothing follows it.
+        this.enableFuzzyMatching = fuzzyMatchingEnabled && (params.enableFuzzyMatching ?? true);
         this.highlightedTokens = [];
+        this.regexTokens = new Set();
         this.originalQuery = "";
         this.fulltextQuery = ""; // complete fulltext part
         // if true, becca does not have (up-to-date) information needed to process the query
         // and some extra data needs to be loaded before executing
         this.dbLoadNeeded = false;
         this.error = null;
+        this.errorCount = 0;
+        this.strictClauseCount = 0;
+        this.contentMatches = new Map();
+    }
+
+    /**
+     * Records how well a note's content matched, merging with any existing record
+     * for that note so the best quality wins (higher tier, then more tokens).
+     */
+    recordContentMatch(noteId: string, quality: ContentMatchQuality) {
+        const existing = this.contentMatches.get(noteId);
+        this.contentMatches.set(noteId, existing ? betterQuality(existing, quality) : quality);
+    }
+
+    /**
+     * Maps {@link highlightedTokens} to structured token infos, tagging each token
+     * as `regex` when it was collected from a `%=` operator and `plain` otherwise.
+     */
+    getHighlightedTokenInfos(): HighlightedTokenInfo[] {
+        return this.highlightedTokens.map((token) => ({
+            token,
+            type: this.regexTokens.has(token) ? "regex" : "plain"
+        }));
+    }
+
+    /** Whether {@link noteFilter} or {@link excludeProtected} limits the notes the query reads. */
+    get limitsReads() {
+        return !!this.noteFilter || this.excludeProtected;
+    }
+
+    /** Whether the query can read `note`, as {@link limitsReads} describes. */
+    canRead(note: BNote) {
+        if (this.excludeProtected && note.isProtected) {
+            return false;
+        }
+        return !this.noteFilter || this.noteFilter(note);
+    }
+
+    /** The notes of `notes` the query can read. */
+    readable(notes: BNote[]) {
+        return this.limitsReads ? notes.filter((note) => this.canRead(note)) : notes;
     }
 
     addError(error: string) {
+        this.errorCount++;
         // we record only the first error, subsequent ones are usually a consequence of the first
         if (!this.error) {
             this.error = error;

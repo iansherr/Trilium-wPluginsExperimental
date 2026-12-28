@@ -20,6 +20,7 @@ import { type HTMLElement, parse } from "node-html-parser";
 import type BNote from "../../../becca/entities/bnote.js";
 import * as cls from "../../context.js";
 import imageService from "../../image.js";
+import { storeLinkPreviewPictures } from "../../image_download.js";
 import noteService from "../../notes.js";
 import protectedSessionService from "../../protected_session.js";
 import { sanitizeHtml } from "../../sanitizer.js";
@@ -28,7 +29,7 @@ import dateUtils from "../../utils/date.js";
 import { getZipProvider, type ZipSource } from "../../zip_provider.js";
 import mimeService from "../mime.js";
 import { toAttributeName } from "../collection_utils.js";
-import { applyDatabaseSchemas, applyOwnedProperties, applyRelationProperties, extractProperties, reconcileDateColumns, resolveDatabaseContainers } from "./collection.js";
+import { applyDatabaseSchemas, applyOwnedProperties, applyRelationProperties, extractProperties, notionTimeValue, parseNotionDate, reconcileDateColumns, resolveDatabaseContainers } from "./collection.js";
 import { convertNotionHtml } from "./converter.js";
 import type { LinkTarget, ParsedPage } from "./model.js";
 import { getNotionId, stripNotionId } from "./notion_id.js";
@@ -63,7 +64,25 @@ async function importNotion(taskContext: TaskContext<"importNotes">, source: Zip
     reconcileDateColumns(pages);
     taskContext.setTotalCount(pages.length);
 
-    return createNotes(importRootNote, pages, resources, taskContext, csvColumnsByFolder);
+    const rootNote = createNotes(importRootNote, pages, resources, taskContext, csvColumnsByFolder);
+
+    // A Notion export ships no bytes for a bookmark card's icon or cover — only the origin's
+    // address — so those have to be fetched if the cards are to show anything. Done here rather
+    // than inside createNotes, which is synchronous, and only once every page's content is final.
+    for (const { note } of createdNotes(rootNote)) {
+        await storeLinkPreviewPictures(note);
+    }
+
+    return rootNote;
+}
+
+/** Every note the import produced, the root included. */
+function* createdNotes(rootNote: BNote): Generator<{ note: BNote }> {
+    yield { note: rootNote };
+
+    for (const child of rootNote.getChildNotes()) {
+        yield* createdNotes(child);
+    }
 }
 
 /**
@@ -193,6 +212,7 @@ function createNotes(importRootNote: BNote, pages: ParsedPage[], resources: Map<
     /* v8 ignore next -- the protected branch needs a protected import root with an active protected session, which the in-memory test DB has no way to set up */
     const isProtected = importRootNote.isProtected && protectedSessionService.isProtectedSessionAvailable();
     const shrinkImages = !!taskContext.data?.shrinkImages;
+    const safeImport = !!taskContext.data?.safeImport;
 
     const rootNote = noteService.createNewNote({ parentNoteId: importRootNote.noteId, title: t("notion_import.root-title"), content: "", type: "text", mime: "text/html", isProtected }).note;
     rootNote.addLabel("iconClass", "bx bx-import");
@@ -232,7 +252,7 @@ function createNotes(importRootNote: BNote, pages: ParsedPage[], resources: Map<
         // Carry the page's own database property values over (file columns become attachments, the rest
         // labels); relations are deferred to the second pass, once every target note exists. A file column
         // also returns reference-links, prepended to the body so its files are reachable from the content.
-        const fileLinks = applyOwnedProperties(note, page, resources);
+        const fileLinks = applyOwnedProperties(note, page, resources, safeImport);
         const body = fileLinks + page.content;
 
         // Attachments hang off the note, so this must run after creation; it returns the content with the
@@ -253,7 +273,7 @@ function createNotes(importRootNote: BNote, pages: ParsedPage[], resources: Map<
             note.setContent(finalContent);
         }
 
-        applyRelationProperties(note, page, resolveTarget);
+        applyRelationProperties(note, page, resolveTarget, safeImport);
 
         // Preserve Notion's original timestamps. Must run after the content save above, which would
         // otherwise re-stamp the modification date with "now".
@@ -397,12 +417,9 @@ export function rewriteCollectionIncludes(html: string, resolve: (notionId: stri
  * parsed date is missing/invalid.
  */
 function extractDate(root: HTMLElement, rowClass: string): string | undefined {
-    const text = root.querySelector(`tr.${rowClass} time`)?.textContent?.replace(/@/g, "").trim();
-    if (!text) {
-        return undefined;
-    }
-    const date = new Date(text);
-    return Number.isNaN(date.getTime()) ? undefined : dateUtils.utcDateTimeStr(date);
+    const text = notionTimeValue(root.querySelector(`tr.${rowClass} time`));
+    const date = text ? parseNotionDate(text) : undefined;
+    return date ? dateUtils.utcDateTimeStr(date) : undefined;
 }
 
 export default { importNotion };

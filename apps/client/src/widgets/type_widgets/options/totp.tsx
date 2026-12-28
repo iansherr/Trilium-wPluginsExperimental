@@ -1,29 +1,30 @@
 import "./totp.css";
 
-import { TOTPEnableResponse, TOTPGenerate, TOTPRecoveryKeysResponse, TOTPStatus, TOTPVerifyResponse } from "@triliumnext/commons";
-import { ComponentChildren, RefObject } from "preact";
-import { createPortal } from "preact/compat";
+import {
+    TOTPEnableResponse, TOTPGenerate, TOTPRecoveryKeysResponse, TOTPStatus, TOTPVerifyResponse
+} from "@triliumnext/commons";
+import { ComponentChildren, createPortal, RefObject } from "preact";
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import qrcode from "qrcode-generator";
 import { Trans } from "react-i18next";
 
 import dialog from "../../../services/dialog";
 import { t } from "../../../services/i18n";
-import server from "../../../services/server";
+import server, { type Credentials } from "../../../services/server";
 import toast from "../../../services/toast";
 import utils from "../../../services/utils";
 import Admonition from "../../react/Admonition";
 import Button from "../../react/Button";
+import { Card, OptionCardSection } from "../../react/Card";
 import FormCheckbox from "../../react/FormCheckbox";
 import FormGroup from "../../react/FormGroup";
 import FormText from "../../react/FormText";
 import FormTextBox from "../../react/FormTextBox";
-import { useStaticTooltip } from "../../react/hooks";
+import { useStaticTooltip } from "../../react/hooks/tooltip";
 import Modal from "../../react/Modal";
 import { RawHtmlBlock } from "../../react/RawHtml";
+import { useCredentialsPrompt } from "./components/CredentialsModal";
 import MfaStatusBadge from "./components/MfaStatusBadge";
-import { OptionsRowWithButton } from "./components/OptionsRow";
-import OptionsSection from "./components/OptionsSection";
 
 /**
  * TOTP (authenticator-app) two-factor settings. Owns the recovery-codes state and the enrollment /
@@ -41,6 +42,8 @@ export function TotpSettings({ totpStatus, refreshTotpStatus }: {
     const [ showEnroll, setShowEnroll ] = useState(false);
     // Freshly regenerated recovery codes, shown once so the user can save them (dismissed with "Done").
     const [ regeneratedCodes, setRegeneratedCodes ] = useState<string[]>();
+    const [ askCredentials, credentialsModal ] = useCredentialsPrompt();
+    const isCodeAsked = totpStatus?.isCodeAsked ?? false;
 
     const refreshRecoveryKeys = useCallback(async () => {
         const result = await server.get<TOTPRecoveryKeysResponse>("totp_recovery/enabled");
@@ -72,14 +75,21 @@ export function TotpSettings({ totpStatus, refreshTotpStatus }: {
         if (!await dialog.confirm(t("multi_factor_authentication.totp_remove_confirm"))) {
             return;
         }
+        const credentials = await askCredentials({
+            title: t("multi_factor_authentication.totp_remove_label"),
+            isCodeAsked
+        });
+        if (!credentials) {
+            return;
+        }
 
-        await server.post("totp/reset");
+        await server.withCredentials("POST", "totp/reset", {}, credentials);
         toast.showMessage(t("multi_factor_authentication.totp_removed"));
         // The secret and recovery codes are gone server-side; refresh so the section drops back to
         // its "not set up" state (method selector shown) right away.
         refreshTotpStatus();
         refreshRecoveryKeys();
-    }, [ refreshTotpStatus, refreshRecoveryKeys ]);
+    }, [ refreshTotpStatus, refreshRecoveryKeys, askCredentials, isCodeAsked ]);
 
     // Issues a fresh batch of recovery codes for the (already enrolled) secret, replacing the old
     // ones. The server refuses if no secret is set, so this can't mint codes for an inactive TOTP.
@@ -87,8 +97,16 @@ export function TotpSettings({ totpStatus, refreshTotpStatus }: {
         if (!await dialog.confirm(t("multi_factor_authentication.recovery_keys_regenerate_confirm"))) {
             return;
         }
+        const credentials = await askCredentials({
+            title: t("multi_factor_authentication.recovery_keys_regenerate"),
+            isCodeAsked
+        });
+        if (!credentials) {
+            return;
+        }
 
-        const result = await server.post<TOTPRecoveryKeysResponse>("totp_recovery/regenerate");
+        const result = await server.withCredentials<TOTPRecoveryKeysResponse>(
+            "POST", "totp_recovery/regenerate", {}, credentials);
         if (!result.success || !result.recoveryCodes) {
             toast.showError(t("multi_factor_authentication.recovery_keys_error"));
             return;
@@ -96,7 +114,7 @@ export function TotpSettings({ totpStatus, refreshTotpStatus }: {
 
         setRegeneratedCodes(result.recoveryCodes);
         refreshRecoveryKeys();
-    }, [ refreshRecoveryKeys ]);
+    }, [ refreshRecoveryKeys, askCredentials, isCodeAsked ]);
 
     useEffect(() => {
         // The TOTP secret status is fetched by the parent; here we only load the recovery codes.
@@ -105,16 +123,13 @@ export function TotpSettings({ totpStatus, refreshTotpStatus }: {
 
     // Status badge mirroring the OpenID card: TOTP is either enabled (a secret is set) or off.
     const totpEnabled = totpStatus?.set ?? false;
-    const totpTitle = (
-        <span className="mfa-status-title">
-            {t("multi_factor_authentication.totp_section_title")}
-            <MfaStatusBadge
-                tone={totpEnabled ? "active" : "inactive"}
-                text={totpEnabled
-                    ? t("multi_factor_authentication.totp_status_active")
-                    : t("multi_factor_authentication.totp_status_inactive")}
-            />
-        </span>
+    const totpBadge = (
+        <MfaStatusBadge
+            tone={totpEnabled ? "active" : "inactive"}
+            text={totpEnabled
+                ? t("multi_factor_authentication.totp_status_active")
+                : t("multi_factor_authentication.totp_status_inactive")}
+        />
     );
 
     return (<>
@@ -123,26 +138,32 @@ export function TotpSettings({ totpStatus, refreshTotpStatus }: {
             by the recovery-codes panel; recovery codes are part of TOTP and never exist without it. */}
         {totpStatus?.set
             ? <TotpRecoveryKeys
-                title={totpTitle}
+                badge={totpBadge}
                 status={recoveryStatus}
                 onRegenerate={regenerateRecoveryCodes}
                 onRemoveTotp={removeTotp}
             />
-            : <OptionsSection title={totpTitle}>
-                <OptionsRowWithButton
+            : <Card heading={t("multi_factor_authentication.totp_section_title")} actions={totpBadge}>
+                <OptionCardSection
                     label={t("multi_factor_authentication.totp_setup_label")}
                     description={t("multi_factor_authentication.totp_setup_description")}
-                    icon="bx-plus"
-                    buttonText={t("multi_factor_authentication.totp_setup_button")}
-                    onClick={() => setShowEnroll(true)}
-                />
-            </OptionsSection>}
+                >
+                    <Button
+                        name="totp-setup-button"
+                        icon="bx-plus"
+                        text={t("multi_factor_authentication.totp_setup_button")}
+                        size="micro"
+                        onClick={() => setShowEnroll(true)}
+                    />
+                </OptionCardSection>
+            </Card>}
 
         {createPortal(
             <TotpEnrollmentModal
                 show={showEnroll}
                 onHidden={() => setShowEnroll(false)}
                 onComplete={onEnrollmentComplete}
+                askCredentials={(request) => askCredentials({ ...request, isCodeAsked })}
             />,
             document.body
         )}
@@ -151,6 +172,7 @@ export function TotpSettings({ totpStatus, refreshTotpStatus }: {
             <RecoveryCodesModal codes={regeneratedCodes} onHidden={() => setRegeneratedCodes(undefined)} />,
             document.body
         )}
+        {credentialsModal}
     </>);
 }
 
@@ -164,11 +186,13 @@ export function TotpSettings({ totpStatus, refreshTotpStatus }: {
  *     they lose their authenticator. Finishing (`totp/enable`) is the single point that persists the
  *     secret + codes and actually enables TOTP.
  */
-function TotpEnrollmentModal({ show, onHidden, onComplete }: {
+function TotpEnrollmentModal({ show, onHidden, onComplete, askCredentials }: {
     show: boolean,
     onHidden: () => void,
     /** Called when TOTP has been committed (enabled), so the surrounding section can refresh. */
-    onComplete: () => void
+    onComplete: () => void,
+    /** Asks for the credentials that the server checks before it stores a secret. */
+    askCredentials: (request: { title: string }) => Promise<Credentials | null>
 }) {
     const [ secret, setSecret ] = useState<string>();
     // The `otpauth://` URL for the secret, rendered as a scannable QR code alongside the manual secret.
@@ -252,10 +276,17 @@ function TotpEnrollmentModal({ show, onHidden, onComplete }: {
             return;
         }
 
+        const credentials = await askCredentials({
+            title: t("multi_factor_authentication.totp_enroll_title")
+        });
+        if (!credentials) {
+            return;
+        }
         setEnabling(true);
 
         try {
-            const result = await server.post<TOTPEnableResponse>("totp/enable", { secret, recoveryCodes });
+            const result = await server.withCredentials<TOTPEnableResponse>(
+                "POST", "totp/enable", { secret, recoveryCodes }, credentials);
 
             if (!result.success) {
                 toast.showError(t("multi_factor_authentication.totp_enroll_enable_error"));
@@ -269,7 +300,7 @@ function TotpEnrollmentModal({ show, onHidden, onComplete }: {
             // the failure itself).
             setEnabling(false);
         }
-    }, [ secret, recoveryCodes, acknowledged, enabling, onComplete, onHidden ]);
+    }, [ secret, recoveryCodes, acknowledged, enabling, onComplete, onHidden, askCredentials ]);
 
     const inRecoveryStep = !!recoveryCodes;
 
@@ -323,29 +354,27 @@ function TotpVerifyStep({ secret, secretUrl, code, setCode, codeRejected, codeRe
     code: string,
     setCode: (value: string) => void,
     codeRejected: boolean,
-    codeRef: RefObject<HTMLInputElement>
+    codeRef: RefObject<HTMLInputElement | null>
 }) {
     return (
         <>
             <FormText>{t("multi_factor_authentication.totp_enroll_instructions")}</FormText>
 
             <h5 className="totp-enroll-step-title">{t("multi_factor_authentication.totp_enroll_step1_title")}</h5>
-            <div className="totp-enroll-grid">
-                {secretUrl && <TotpQrCode url={secretUrl} />}
+            {secretUrl && <TotpQrCode url={secretUrl} />}
 
-                <FormGroup
-                    className="totp-enroll-secret-group"
-                    name="totp-enroll-secret"
-                    label={t("multi_factor_authentication.totp_enroll_secret_label")}
-                >
-                    <FormTextBox
-                        className="totp-enroll-secret"
-                        currentValue={secret ?? ""}
-                        readOnly
-                        onFocus={(e) => e.currentTarget.select()}
-                    />
-                </FormGroup>
-            </div>
+            <FormGroup
+                className="totp-enroll-secret-group"
+                name="totp-enroll-secret"
+                label={t("multi_factor_authentication.totp_enroll_secret_label")}
+            >
+                <FormTextBox
+                    className="totp-enroll-secret"
+                    currentValue={secret ?? ""}
+                    readOnly
+                    onFocus={(e) => e.currentTarget.select()}
+                />
+            </FormGroup>
 
             <h5 className="totp-enroll-step-title">{t("multi_factor_authentication.totp_enroll_step2_title")}</h5>
             <FormGroup
@@ -493,8 +522,9 @@ function downloadRecoveryCodes(codes: string[]) {
  * remove-TOTP action. The codes themselves are only ever shown once — in a modal right after
  * enrollment or regeneration (see {@link RecoveryCodesModal}).
  */
-function TotpRecoveryKeys({ title, status, onRegenerate, onRemoveTotp }: {
-    title: ComponentChildren,
+function TotpRecoveryKeys({ badge, status, onRegenerate, onRemoveTotp }: {
+    /** The card's status badge, built by the caller since both of its states share one. */
+    badge: ComponentChildren,
     status?: string[],
     onRegenerate: () => void,
     onRemoveTotp: () => void
@@ -502,8 +532,8 @@ function TotpRecoveryKeys({ title, status, onRegenerate, onRemoveTotp }: {
     const remaining = status?.filter(isUnusedRecoveryCode).length ?? 0;
 
     return (
-        <OptionsSection title={title}>
-            <OptionsRowWithButton
+        <Card heading={t("multi_factor_authentication.totp_section_title")} actions={badge}>
+            <OptionCardSection
                 label={
                     <span className="recovery-codes-title">
                         {t("multi_factor_authentication.recovery_keys_label")}
@@ -513,20 +543,30 @@ function TotpRecoveryKeys({ title, status, onRegenerate, onRemoveTotp }: {
                 description={status && status.length > 0
                     ? t("multi_factor_authentication.recovery_keys_remaining", { remaining, total: status.length })
                     : t("multi_factor_authentication.recovery_keys_no_key_set")}
-                icon="bx-refresh"
-                buttonText={t("multi_factor_authentication.recovery_keys_regenerate")}
-                onClick={onRegenerate}
-            />
+            >
+                <Button
+                    name="regenerate-recovery-keys-button"
+                    icon="bx-refresh"
+                    text={t("multi_factor_authentication.recovery_keys_regenerate")}
+                    size="micro"
+                    onClick={onRegenerate}
+                />
+            </OptionCardSection>
 
-            <OptionsRowWithButton
+            <OptionCardSection
                 label={t("multi_factor_authentication.totp_remove_label")}
                 description={t("multi_factor_authentication.totp_remove_description")}
-                icon="bx-trash"
-                buttonClassName="totp-remove-button"
-                buttonText={t("multi_factor_authentication.totp_remove_button")}
-                onClick={onRemoveTotp}
-            />
-        </OptionsSection>
+            >
+                <Button
+                    name="totp-remove-button"
+                    className="totp-remove-button"
+                    icon="bx-trash"
+                    text={t("multi_factor_authentication.totp_remove_button")}
+                    size="micro"
+                    onClick={onRemoveTotp}
+                />
+            </OptionCardSection>
+        </Card>
     );
 }
 

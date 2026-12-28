@@ -1,6 +1,6 @@
 import { render } from "preact";
 import { act } from "preact/test-utils";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import FNote from "../../entities/fnote";
 
@@ -8,11 +8,11 @@ import FNote from "../../entities/fnote";
 // redraws it, as the real hook does by listening for the switch — rendering the panel a second time
 // would not: the same element with no props of its own is the same vnode to Preact, which skips it.
 const shownNote = vi.hoisted(() => ({ current: null as FNote | null, listeners: new Set<() => void>() }));
-vi.mock("../react/hooks", async (importOriginal) => {
+vi.mock("../react/hooks/tree", async (importOriginal) => {
     const { useEffect, useState } = await import("preact/hooks");
 
     return {
-        ...(await importOriginal<typeof import("../react/hooks")>()),
+        ...(await importOriginal<typeof import("../react/hooks/tree")>()),
         useActiveNoteContext: () => {
             const [ , setRevision ] = useState(0);
             useEffect(() => {
@@ -34,8 +34,12 @@ vi.mock("../../menus/context_menu", () => ({ default: { show: showContextMenu } 
 
 /** What the add button asks the context menu to show: a kind per entry, and a rule between groups. */
 interface AddMenuCall {
-    items: { kind?: string; handler?: () => void }[];
+    items: { kind?: string; uiIcon?: string; handler?: () => void }[];
 }
+
+// Copying and pasting report what they did; the toasts themselves belong to no widget.
+const toast = vi.hoisted(() => ({ showMessage: vi.fn(), showError: vi.fn() }));
+vi.mock("../../services/toast", () => ({ default: toast }));
 
 // A relation's target is picked in an Algolia autocomplete bound to jQuery, which is not loaded here:
 // a bare box stands in, reporting whatever is typed into it as the noteId picked.
@@ -55,6 +59,9 @@ vi.mock("../react/NoteAutocomplete", async () => {
 import appContext from "../../components/app_context";
 import type Component from "../../components/component";
 import FAttribute, { FAttributeRow } from "../../entities/fattribute";
+import {
+    getHeldAttributes, holdAttributes, writeAttributes
+} from "../../services/attribute_clipboard";
 import type { Attribute } from "../../services/attribute_parser";
 import froca from "../../services/froca";
 import type LoadResults from "../../services/load_results";
@@ -62,8 +69,12 @@ import noteAttributeCache from "../../services/note_attribute_cache";
 import options from "../../services/options";
 import server from "../../services/server";
 import { buildNote } from "../../test/easy-froca";
+import { preloadDropdownPopups } from "../react/Dropdown";
 import { ParentComponent } from "../react/react_utils";
 import AttributeList, { getAttributeKind, getDisplayName, listInherited, listInternal, listOwned, splitIntoSections } from "./AttributeList";
+import { TabHeaderSlot } from "./RightPanelWidget";
+
+beforeAll(() => preloadDropdownPopups());
 
 describe("listOwned", () => {
     it("orders by position and leaves out the attributes Trilium maintains itself", () => {
@@ -123,11 +134,11 @@ describe("splitIntoSections", () => {
 
     it("sorts the names Trilium reads for itself last, each group keeping its order", () => {
         const { owned } = splitIntoSections(
-            [ plain("cssClass"), plain("priority"), plain("archived"), plain("author") ],
+            [ plain("cssClass"), plain("rating"), plain("archived"), plain("author") ],
             []
         );
 
-        expect(owned.map((entry) => entry.attribute.name)).toEqual([ "priority", "author", "cssClass", "archived" ]);
+        expect(owned.map((entry) => entry.attribute.name)).toEqual([ "rating", "author", "cssClass", "archived" ]);
         expect(owned.map((entry) => entry.isSystem)).toEqual([ false, false, true, true ]);
     });
 });
@@ -179,63 +190,107 @@ describe("AttributeList", () => {
         }
     });
 
-    it("gives the note's own attributes, the inherited ones and the definitions of either a card each", () => {
+    it("holds the note's own attributes, the inherited ones and the definitions of either in a card each", () => {
         renderPanel(noteWithAttributes());
 
-        // Three cards, each listing what its section holds.
-        const cards = [ ...container.querySelectorAll(".card") ];
-        expect(cards.map((card) => card.id)).toEqual([ "attributes", "attributes-inherited", "attributes-definitions" ]);
-        expect(namesIn(cards[0])).toEqual([ "author", "cssClass", "template" ]);
-        expect(namesIn(cards[1])).toEqual([ "inheritedLabel", "archived" ]);
-        // The definitions of both notes share a card, the note's own first, and lose their prefix.
-        expect(namesIn(cards[2])).toEqual([ "priority", "status" ]);
+        // Each card counts its rows in its title.
+        expect(card("attributes-inherited").querySelector(".attribute-run-count")?.textContent).toBe("2");
+        expect(cardIds()).toEqual([ "attributes", "attributes-inherited", "attributes-definitions" ]);
+        expect(namesIn(card("attributes"))).toEqual([ "author", "cssClass", "template" ]);
+        expect(namesIn(card("attributes-inherited"))).toEqual([ "inheritedLabel", "archived" ]);
+        // The definitions of both notes share a group, the note's own first, and lose their prefix.
+        expect(namesIn(card("attributes-definitions"))).toEqual([ "priority", "status" ]);
 
         // The kind is carried by the icon; a definition takes the icon of the field it sets up.
-        expect(iconsIn(cards[0])).toEqual([ "bx bx-hash", "bx bx-hash", "bx bx-transfer" ]);
+        expect(iconsIn(card("attributes"))).toEqual([ "bx bx-hash", "bx bx-hash", "bx bx-transfer" ]);
 
         // The icon also carries the row's one tooltip — the row itself has none to compete with it.
         // Only its presence: the wording is translated, and translations stay unloaded here.
-        expect(cards[0].querySelector(".attribute-row")?.hasAttribute("title")).toBe(false);
-        expect(cards[0].querySelector(".attribute-kind")?.hasAttribute("title")).toBe(true);
+        expect(container.querySelector(".attribute-row")?.hasAttribute("title")).toBe(false);
+        expect(container.querySelector(".attribute-kind")?.hasAttribute("title")).toBe(true);
         // A definition that names no type sets up a text field, and takes that field's icon.
-        expect(iconsIn(cards[2])).toEqual([ "bx bx-calendar", "bx bx-text" ]);
+        expect(iconsIn(card("attributes-definitions"))).toEqual([ "bx bx-calendar", "bx bx-text" ]);
 
         // The names Trilium reads for itself come last, below a rule, and are marked as such.
-        expect(cards[0].querySelectorAll("hr.attribute-rows-divider")).toHaveLength(1);
-        expect([ ...cards[0].querySelectorAll(".attribute-kind") ].map((kind) => kind.className.includes("marker-system")))
+        expect(card("attributes").querySelectorAll("hr.attribute-rows-divider")).toHaveLength(1);
+        expect([ ...card("attributes").querySelectorAll(".attribute-kind") ]
+            .map((kind) => kind.className.includes("marker-system")))
             .toEqual([ false, true, true ]);
 
         // A row of the note's own is deletable and unattributed; an inherited one names its note instead.
-        expect(cards[0].querySelectorAll(".attribute-delete-button")).toHaveLength(3);
-        expect(cards[0].querySelectorAll(".attribute-owner")).toHaveLength(0);
-        expect(cards[1].querySelectorAll(".attribute-delete-button")).toHaveLength(0);
-        expect(cards[1].querySelectorAll(".attribute-owner")).toHaveLength(2);
-        // Only what the note may edit is deletable, whichever card it is in.
-        expect(cards[2].querySelectorAll(".attribute-delete-button")).toHaveLength(1);
+        expect(card("attributes").querySelectorAll(".attribute-delete-button")).toHaveLength(3);
+        expect(card("attributes").querySelectorAll(".attribute-owner")).toHaveLength(0);
+        expect(card("attributes-inherited").querySelectorAll(".attribute-delete-button")).toHaveLength(0);
+        expect(card("attributes-inherited").querySelectorAll(".attribute-owner")).toHaveLength(2);
+        // Only what the note may edit is deletable, whichever run it is in.
+        expect(card("attributes-definitions").querySelectorAll(".attribute-delete-button")).toHaveLength(1);
 
         // An inheritable attribute is marked, and every definition previews what it sets up — a
         // set-holding one (label:status, "multi") by a mark of its own rather than by words.
-        expect(cards[1].querySelectorAll(".attribute-marker")).toHaveLength(2);
-        expect(cards[2].querySelectorAll(".attribute-value.definition")).toHaveLength(2);
-        expect(cards[2].querySelectorAll(".definition-marker")).toHaveLength(1);
+        expect(card("attributes-inherited").querySelectorAll(".attribute-marker")).toHaveLength(2);
+        expect(card("attributes-definitions").querySelectorAll(".attribute-value.definition")).toHaveLength(2);
+        expect(card("attributes-definitions").querySelectorAll(".definition-marker")).toHaveLength(1);
     });
 
-    it("keeps to one card, collapsing and all, for a note with nothing but its own attributes", () => {
+    it("lists the attributes of a note that cannot be edited, offering no way to change them", () => {
+        const note = noteWithAttributes();
+        note.isContentWritable = false;
+        renderPanel(note);
+
+        expect(namesIn(card("attributes"))).toEqual([ "author", "cssClass", "template" ]);
+        // Read as any other note's: Trilium's own names below the rule, inherited ones naming their note.
+        expect(card("attributes").querySelectorAll("hr.attribute-rows-divider")).toHaveLength(1);
+        expect(card("attributes-inherited").querySelectorAll(".attribute-owner")).toHaveLength(2);
+        expect(container.querySelectorAll(".attribute-delete-button")).toHaveLength(0);
+        expect(container.querySelectorAll(".attribute-edit-button")).toHaveLength(0);
+        expect(container.querySelector(".attribute-add-row")).toBeNull();
+        expect(container.querySelector(".bx-plus")).toBeNull();
+    });
+
+    it("collapses a card by its header, and remembers it collapsed", async () => {
+        options.set("rightPaneCollapsedItems", JSON.stringify([ "attributes-inherited", "attributes" ]));
+        renderPanel(noteWithAttributes());
+
+        // A card remembered as collapsed renders without its rows. The owned card reads the key the
+        // whole panel was remembered under before it was split into cards.
+        expect(card("attributes-inherited").className).toContain("collapsed");
+        expect(namesIn(card("attributes-inherited"))).toEqual([]);
+        expect(card("attributes").className).toContain("collapsed");
+
+        await act(async () => cardHeader("attributes-inherited").click());
+        expect(card("attributes-inherited").className).not.toContain("collapsed");
+        expect(namesIn(card("attributes-inherited"))).toEqual([ "inheritedLabel", "archived" ]);
+        expect(JSON.parse(options.get("rightPaneCollapsedItems") ?? "[]")).not.toContain("attributes-inherited");
+
+        // Collapsing is remembered the same way.
+        await act(async () => cardHeader("attributes-definitions").click());
+        expect(JSON.parse(options.get("rightPaneCollapsedItems") ?? "[]")).toContain("attributes-definitions");
+
+        // A note with one card has nothing to collapse it in favor of.
+        render(null, container);
         renderPanel(buildNote({ id: "bare", title: "Bare", "#author": "Elian" }));
-
-        expect(container.querySelectorAll(".card")).toHaveLength(1);
-        // Down to a single card there is nothing to put away, so no chevron is offered.
-        expect(container.querySelector(".card")?.className).toContain("not-collapsible");
+        expect(card("attributes").className).toContain("not-collapsible");
     });
 
-    it("says so, rather than showing an empty list, for a note carrying no attributes at all", () => {
+    it("leaves a note carrying no attributes its heading and the way in, and says nothing besides", () => {
         renderPanel(buildNote({ id: "empty", title: "Empty" }));
 
+        // The run stands, empty. Nothing stands in for its rows: the heading counts them — at zero —
+        // and the add row says what there is to do about it, so any "no attributes" beside those two
+        // would be a third telling of the one fact, and the loudest of the three at that.
         expect(container.querySelectorAll(".attribute-row")).toHaveLength(0);
-        expect(container.querySelector(".no-items")).not.toBeNull();
+        expect(container.querySelector(".no-items")).toBeNull();
+        expect(cardIds()).toEqual([ "attributes" ]);
+        expect(card("attributes").querySelector(".attribute-run-count")?.textContent).toBe("0");
+        expect(card("attributes").querySelector(".attribute-add-row")).not.toBeNull();
+
+        // Adding takes the placeholder's place: there is a row again, draft though it still is.
+        act(() => container.querySelector<HTMLElement>(".attribute-add-row")?.click());
+        expect(container.querySelectorAll(".attribute-row")).toHaveLength(1);
+        expect(container.querySelector(".no-items")).toBeNull();
     });
 
-    it("leaves what Trilium wrote for itself out of a release build, and gives it its own card in a development one", () => {
+    it("leaves what Trilium wrote for itself out of a release build, and gives it its own run in a development one", () => {
         buildNote({ id: "target", title: "Target" });
         const note = buildNote({ id: "linking", title: "Linking", "#author": "Elian", "~internalLink": "target" });
 
@@ -247,15 +302,15 @@ describe("AttributeList", () => {
         render(null, container);
         renderPanel(note);
 
-        const cards = [ ...container.querySelectorAll(".card") ];
         expect(cardIds()).toEqual([ "attributes", "attributes-internal" ]);
-        expect(namesIn(cards[1])).toEqual([ "internalLink" ]);
+        const internal = card("attributes-internal");
+        expect(namesIn(internal)).toEqual([ "internalLink" ]);
         // Nothing on such a row is the note's to change, and nothing marks it as Trilium's own: the
-        // card it is in says as much of every row it holds.
-        expect(cards[1].querySelectorAll(".attribute-delete-button")).toHaveLength(0);
-        expect(cards[1].querySelectorAll(".attribute-owner")).toHaveLength(0);
-        expect(cards[1].querySelector(".attribute-kind")?.className).not.toContain("marker-system");
-        expect(cards[1].querySelectorAll("hr.attribute-rows-divider")).toHaveLength(0);
+        // heading it is under says as much of every row it holds.
+        expect(internal.querySelectorAll(".attribute-delete-button")).toHaveLength(0);
+        expect(internal.querySelectorAll(".attribute-owner")).toHaveLength(0);
+        expect(internal.querySelector(".attribute-kind")?.className).not.toContain("marker-system");
+        expect(internal.querySelectorAll("hr.attribute-rows-divider")).toHaveLength(0);
     });
 
     it("opens the detail popup on a row and closes it again on a press beside the rows", () => {
@@ -323,21 +378,22 @@ describe("AttributeList", () => {
         expect(namesIn(container)).not.toContain("author");
     });
 
-    it("adds a definition through the popup, saving it once the popup is closed", async () => {
+    it("adds a definition from the panel's menu or the run's own way in, saving it once the popup is closed", async () => {
         renderPanel(noteWithAttributes());
 
-        // The panel's own button offers every kind; the definitions card offers the two definitions.
-        const [ ownedMenu, definitionsMenu ] = [ ...container.querySelectorAll<HTMLElement>(".card-header-buttons .bx-plus") ];
-        act(() => ownedMenu.click());
-        act(() => definitionsMenu.click());
+        // One list, so one button, and it offers every kind: the definitions had a button of their
+        // own while they had a card of their own, which offered nothing this one does not.
+        const addButton = container.querySelector<HTMLElement>(".attribute-toolbar .bx-plus");
+        act(() => addButton?.click());
 
-        const offered = showContextMenu.mock.calls.map(([ { items } ]) => items.length);
-        // Four kinds and the rule setting the definitions apart, against the two definitions on their own.
-        expect(offered).toEqual([ 5, 2 ]);
+        // Four kinds and the rule setting the definitions apart from what they define.
+        const { items } = showContextMenu.mock.calls[0][0];
+        expect(items).toHaveLength(5);
+        expect(items[2].kind).toBe("separator");
 
         // A definition still goes through the form, its settings needing one; nothing is saved until
         // it is closed, and a press beside it keeps the edits — which for a list of rows means saving.
-        act(() => showContextMenu.mock.calls[1][0].items[0].handler?.());
+        act(() => items[3].handler?.());
         expect(document.querySelector(".attr-detail")).not.toBeNull();
         expect(put).not.toHaveBeenCalled();
 
@@ -349,12 +405,62 @@ describe("AttributeList", () => {
         const [ , saved ] = put.mock.calls[0] as [ string, { name: string; value: string }[] ];
         expect(saved.at(-1)).toEqual(
             { type: "label", name: "label:myLabel", value: "promoted,single,text", isInheritable: false });
+
+        // The run has a way in of its own too, as the note's own attributes do: the panel's button is
+        // a long way from the definitions once a template has filled the pane. It adds the one kind —
+        // the form's own list of field types is where a relation definition is reached — so it opens
+        // the same popup on the same thing the menu's third entry did, with no menu in between.
+        const definitionAddRow = card("attributes-definitions").querySelector<HTMLElement>(".attribute-add-row");
+        expect(definitionAddRow).not.toBeNull();
+        act(() => definitionAddRow?.click());
+        expect(document.querySelector(".attr-detail")).not.toBeNull();
+        expect(put).toHaveBeenCalledOnce();
+
+        await act(async () => {
+            document.body.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+        });
+
+        const [ , savedAgain ] = put.mock.calls[1] as [ string, { name: string; value: string }[] ];
+        expect(savedAgain.at(-1)).toEqual(
+            { type: "label", name: "label:myLabel", value: "promoted,single,text", isInheritable: false });
+    });
+
+    it("adds a relation definition from the panel's menu, with its settings", async () => {
+        renderPanel(noteWithAttributes());
+        act(() => container.querySelector<HTMLElement>(".attribute-toolbar .bx-plus")?.click());
+        act(() => showContextMenu.mock.calls[0][0].items[4].handler?.());
+        await act(async () => {
+            document.body.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+        });
+        const [ , saved ] = put.mock.calls[0] as [ string, Attribute[] ];
+        expect(saved.at(-1)).toEqual({
+            type: "label",
+            name: "relation:myRelation",
+            value: "promoted,single",
+            isInheritable: false
+        });
+    });
+
+    it("takes the focus for the copy and paste keys, unless the press is in an open field", () => {
+        renderPanel(noteWithAttributes());
+        const press = (target: Element | null) => {
+            expect(target).not.toBeNull();
+            act(() => void target?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true })));
+        };
+        press(rows()[0].querySelector(".attribute-name"));
+        expect(document.activeElement).toBe(firstPanel());
+
+        act(() => rows()[0].querySelector<HTMLElement>(".attribute-value")?.click());
+        const field = container.querySelector<HTMLElement>(".attribute-value-editor input");
+        act(() => field?.focus());
+        press(field);
+        expect(document.activeElement).toBe(field);
     });
 
     it("creates a label straight in its row, and a draft left nameless not at all", async () => {
         renderPanel(noteWithAttributes());
 
-        const ownedMenu = container.querySelector<HTMLElement>(".card-header-buttons .bx-plus");
+        const ownedMenu = container.querySelector<HTMLElement>(".attribute-toolbar .bx-plus");
         act(() => ownedMenu?.click());
         act(() => showContextMenu.mock.calls[0][0].items[0].handler?.());
 
@@ -411,6 +517,12 @@ describe("AttributeList", () => {
         expect(editor?.querySelector(".attribute-creation-value input")).not.toBeNull();
         expect(editor?.querySelector(".note-autocomplete-stub")).toBeNull();
 
+        // ...in a row at the foot of the list, where the press that opened it was — and not where
+        // the sort would file a name it does not have yet, above the ones Trilium reads for itself.
+        const ownedRun = card("attributes");
+        expect(namesIn(ownedRun)).toEqual([ "author", "cssClass", "template", "" ]);
+        expect([ ...ownedRun.querySelectorAll(".attribute-row") ].at(-1)?.contains(editor ?? null)).toBe(true);
+
         // ...until the `~` the attributes editor spells relations with is typed at the name's head:
         // the prefix is spent on the switch, the name keeping only what follows it.
         const nameInput = editor?.querySelector<HTMLInputElement>(".attribute-creation-name input");
@@ -448,7 +560,7 @@ describe("AttributeList", () => {
         buildNote({ id: "target-note", title: "Target" });
         renderPanel(noteWithAttributes());
 
-        act(() => container.querySelector<HTMLElement>(".card-header-buttons .bx-plus")?.click());
+        act(() => container.querySelector<HTMLElement>(".attribute-toolbar .bx-plus")?.click());
         act(() => showContextMenu.mock.calls[0][0].items[1].handler?.());
 
         const editor = container.querySelector<HTMLElement>(".attribute-creation-editor");
@@ -612,8 +724,7 @@ describe("AttributeList", () => {
         // hold open — and an inherited flag with no value is not something the note lacks.
         render(null, container);
         renderPanel(noteWithAttributes());
-        const inherited = container.querySelector("#attributes-inherited");
-        const archived = [ ...(inherited?.querySelectorAll(".attribute-row") ?? []) ]
+        const archived = [ ...card("attributes-inherited").querySelectorAll(".attribute-row") ]
             .find((row) => row.querySelector(".attribute-name")?.textContent === "archived");
         expect(archived?.querySelector(".attribute-value")?.className).not.toContain("value-placeholder");
         expect(archived?.querySelector(".attribute-value")?.textContent).toBe("");
@@ -651,6 +762,13 @@ describe("AttributeList", () => {
         const [ , saved ] = put.mock.calls[0] as [ string, { name: string; value: string }[] ];
         expect(saved.find((attribute) => attribute.name === "done")?.value).toBe("true");
         expect(firstRow().querySelector(".attribute-value .label-flag-set")).not.toBeNull();
+
+        // Another press turns it back.
+        await act(async () => firstRow().querySelector<HTMLElement>(".attribute-value")?.click());
+        expect(put.mock.lastCall?.[1]).toMatchObject([
+            { name: "done", value: "false" }, { name: "label:done" }
+        ]);
+        expect(firstRow().querySelector(".attribute-value .label-flag-unset")).not.toBeNull();
     });
 
     it("shows a colour label as the colour itself, and edits it through the picker", () => {
@@ -773,6 +891,175 @@ describe("AttributeList", () => {
         expect(namesIn(container)).not.toContain("discarded");
     });
 
+    describe("date and time labels", () => {
+        beforeEach(() => {
+            options.set("formattingLocale", "en");
+            options.set("locale", "en");
+            options.set("firstDayOfWeek", "1");
+        });
+
+        it("edits a date, a date and time and a time in their own fields", async () => {
+            renderPanel(buildNote({
+                id: "dated", title: "Dated",
+                "#deadline": "2026-12-17", "#label:deadline": "promoted,single,date",
+                "#meeting": "2026-12-17T14:30", "#label:meeting": "promoted,single,datetime",
+                "#alarm": "09:00", "#label:alarm": "promoted,single,time"
+            }));
+
+            const cases = [
+                [
+                    "deadline", ".date-input:not(.has-time)", "12/17/2026", "12/20/2026",
+                    "2026-12-20"
+                ],
+                [
+                    "meeting", ".date-input.has-time", "12/17/2026, 2:30 PM", "12/20/2026, 7:30 AM",
+                    "2026-12-20T07:30"
+                ],
+                [ "alarm", ".time-input", "9:00 AM", "7:30", "07:30" ]
+            ];
+            for (const [ index, [ name, kind, shown, typed, saved ] ] of cases.entries()) {
+                const field = openValueEditor(name);
+                expect(field.closest(kind), name).not.toBeNull();
+                expect(textOf(field), name).toBe(shown);
+
+                await typeInto(field, typed);
+                expect(put, name).toHaveBeenCalledTimes(index);
+                await pressKey(field, "Enter");
+                expect(container.querySelector(".attribute-value-editor"), name).toBeNull();
+                expect(put, name).toHaveBeenCalledTimes(index + 1);
+                expect(savedValue(index, name)).toBe(saved);
+            }
+
+            // One Escape closes the editor and keeps the stored value.
+            let field = openValueEditor("deadline");
+            await openedCalendar();
+            await typeInto(field, "12/24/2026");
+            await pressKey(field, "Escape");
+            expect(container.querySelector(".attribute-value-editor")).toBeNull();
+            expect(valueOf("deadline")?.textContent).toBe("2026-12-20");
+
+            // Enter keeps text that is not a date in the editor, with its message.
+            field = openValueEditor("deadline");
+            await typeInto(field, "someday");
+            await pressKey(field, "Enter");
+            expect(container.querySelector(".attribute-value-editor .picker-input-message"))
+                .not.toBeNull();
+            expect(put).toHaveBeenCalledTimes(3);
+
+            // An emptied field leaves the label without a value.
+            await typeInto(field, "");
+            await pressKey(field, "Enter");
+            expect(container.querySelector(".attribute-value-editor")).toBeNull();
+            expect(put).toHaveBeenCalledTimes(4);
+            expect(savedValue(3, "deadline")).toBe("");
+        });
+
+        it("keeps the editor open while its calendar is used, until a press outside", async () => {
+            renderPanel(buildNote({
+                id: "planned", title: "Planned",
+                "#deadline": "2026-12-17", "#label:deadline": "promoted,single,date",
+                "#meeting": "2026-12-17T14:30", "#label:meeting": "promoted,single,datetime"
+            }));
+
+            // One Enter commits the field, and closes the calendar and the editor.
+            let field = openValueEditor("deadline");
+            await openedCalendar();
+            await typeInto(field, "12/24/2026");
+            await pressKey(field, "Enter");
+            expect(document.querySelector(".picker-input-dialog[id]")).toBeNull();
+            expect(container.querySelector(".attribute-value-editor")).toBeNull();
+            expect(savedValue(0, "deadline")).toBe("2026-12-24");
+
+            field = openValueEditor("meeting");
+            const dialog = await openedCalendar();
+            const day = dialog.querySelector<HTMLElement>("[data-calendar-date='2026-12-24']");
+            expect(day).not.toBeNull();
+
+            // The focus moves to a day, and back to the field.
+            act(() => day?.focus());
+            act(() => field.focus());
+            expect(container.querySelector(".attribute-value-editor")).not.toBeNull();
+
+            // A press on a part of the calendar that takes no focus moves the focus to the body.
+            act(() => {
+                dialog.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+                field.blur();
+                dialog.dispatchEvent(new PointerEvent("pointerup", { bubbles: true }));
+            });
+            act(() => day?.click());
+            expect(container.querySelector(".attribute-value-editor")).not.toBeNull();
+            expect(textOf(field)).toBe("12/24/2026, 2:30 PM");
+            expect(put).toHaveBeenCalledOnce();
+
+            // A press outside closes the calendar, which commits the field, and ends the edit.
+            await act(async () => {
+                document.body.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+            });
+            expect(container.querySelector(".attribute-value-editor")).toBeNull();
+            expect(put).toHaveBeenCalledTimes(2);
+            expect(savedValue(1, "meeting")).toBe("2026-12-24T14:30");
+        });
+
+        it("creates a label with a date in the date field of its name's definition", async () => {
+            renderPanel(buildNote({
+                id: "undated", title: "Undated", "#label:deadline": "promoted,single,date"
+            }));
+            act(() => container.querySelector<HTMLElement>(".attribute-add-row")?.click());
+
+            const editor = container.querySelector<HTMLElement>(".attribute-creation-editor");
+            const name = editor?.querySelector<HTMLInputElement>(".attribute-creation-name input");
+            expect(name).not.toBeNull();
+            await typeInto(name as HTMLInputElement, "deadline");
+
+            const field = editor?.querySelector<HTMLInputElement>(
+                ".attribute-creation-value .date-input input");
+            expect(field).not.toBeNull();
+            await typeInto(field as HTMLInputElement, "12/20/2026");
+            await pressKey(field as HTMLInputElement, "Enter");
+
+            expect(container.querySelector(".attribute-creation-editor")).toBeNull();
+            expect(put).toHaveBeenCalledOnce();
+            const [ , saved ] = put.mock.calls[0] as [ string, { name: string; value: string }[] ];
+            expect(saved.at(-1))
+                .toMatchObject({ type: "label", name: "deadline", value: "2026-12-20" });
+        });
+
+        /** Opens the value editor of the owned label `name`, and returns its text field. */
+        function openValueEditor(name: string) {
+            act(() => valueOf(name)?.click());
+            const field = container.querySelector<HTMLInputElement>(
+                ".attribute-value-editor .picker-input input");
+            expect(field, name).not.toBeNull();
+            return field as HTMLInputElement;
+        }
+
+        /** The value of the owned label `name`, which a press edits. */
+        function valueOf(name: string) {
+            const slots = container.querySelectorAll<HTMLElement>(".attribute-value.editable");
+            const value = [ ...slots ].find((slot) => {
+                const row = slot.closest(".attribute-row");
+                return row?.querySelector(".attribute-name")?.textContent === name;
+            });
+            expect(value, name).toBeDefined();
+            return value;
+        }
+
+        /** Waits for the calendar that the focus of the field opens, and returns it. */
+        async function openedCalendar() {
+            return await vi.waitFor(() => {
+                const found = document.querySelector<HTMLElement>(".picker-input-dialog[id]");
+                expect(found).not.toBeNull();
+                return found as HTMLElement;
+            });
+        }
+
+        /** The value of `name` in the save at `index`. */
+        function savedValue(index: number, name: string) {
+            const [ , saved ] = put.mock.calls[index] as [ string, Attribute[] ];
+            return saved.find((attribute) => attribute.name === name)?.value;
+        }
+    });
+
     it("skips the reloads it caused itself while an editor is open, and follows a foreign one", () => {
         const note = noteWithAttributes();
         renderPanel(note, true);
@@ -796,6 +1083,36 @@ describe("AttributeList", () => {
         expect(container.querySelector(".attribute-creation-editor")).not.toBeNull();
         act(() => fireEntitiesReloaded(() => affectingRows(note)));
         expect(container.querySelector(".attribute-creation-editor")).toBeNull();
+    });
+
+    it("leaves the paste key and the right press inside an open field to the field", async () => {
+        holdAttributes([ plain("held") ]);
+        renderPanel(noteWithAttributes());
+
+        act(() => firstRow().querySelector<HTMLElement>(".attribute-value")?.click());
+        const input = container.querySelector<HTMLInputElement>(".attribute-value-editor input");
+        expect(input).not.toBeNull();
+
+        const paste = clipboardEvent("paste", { getData: (type: string) => type === "text/plain" ? "#tag=new" : "" });
+        await act(async () => void input?.dispatchEvent(paste));
+        expect(paste.defaultPrevented).toBe(false);
+        expect(put).not.toHaveBeenCalled();
+        expect(container.querySelector(".attribute-value-editor")).not.toBeNull();
+
+        const valuePress = new MouseEvent("contextmenu", { bubbles: true, cancelable: true });
+        act(() => void input?.dispatchEvent(valuePress));
+        expect(valuePress.defaultPrevented).toBe(false);
+
+        // The creation row stands outside any row, where the panel's own menu would take the press.
+        act(() => container.querySelector<HTMLElement>(".attribute-add-row")?.click());
+        const nameField = container.querySelector<HTMLInputElement>(".attribute-creation-editor input");
+        expect(nameField).not.toBeNull();
+        const namePress = new MouseEvent("contextmenu", { bubbles: true, cancelable: true });
+        act(() => void nameField?.dispatchEvent(namePress));
+        expect(namePress.defaultPrevented).toBe(false);
+        expect(showContextMenu).not.toHaveBeenCalled();
+
+        holdAttributes([]);
     });
 
     it("discards what the popup was told when it is closed rather than pressed away from", async () => {
@@ -823,6 +1140,678 @@ describe("AttributeList", () => {
 
     /** What the panel subscribed to, when rendered under a parent component that can tell it. */
     let eventHandlers: Map<string, (data: unknown) => void>;
+
+    it("picks rows out with the modifiers, across the cards, and lets a plain press take over again", () => {
+        renderPanel(noteWithAttributes());
+
+        // Control adds and removes the one row, as a list of files is picked through.
+        pick(0, { ctrlKey: true });
+        expect(selectedNames()).toEqual([ "author" ]);
+        pick(0, { ctrlKey: true });
+        expect(selectedNames()).toEqual([]);
+        // The rows are not what the press was about, so no form is opened over them.
+        expect(document.querySelector(".attr-detail")).toBeNull();
+
+        // Shift draws a range from the row last picked out, over the cards' boundaries: the owned
+        // card's three rows and the first of the inherited card's.
+        pick(0, { ctrlKey: true });
+        pick(3, { shiftKey: true });
+        expect(selectedNames()).toEqual([ "author", "cssClass", "template", "inheritedLabel" ]);
+
+        // While rows are being picked out the whole row picks, so a press with nothing held down
+        // picks too rather than opening the form and letting the selection go.
+        act(() => rows()[1].click());
+        expect(selectedNames()).toEqual([ "author", "template", "inheritedLabel" ]);
+        expect(document.querySelector(".attr-detail")).toBeNull();
+
+        // With none picked out it is the one attribute it landed on again.
+        act(() => selectAllBox()?.click());
+        act(() => rows()[1].click());
+        expect(selectedNames()).toEqual([]);
+        expect(document.querySelector(".attr-detail")).not.toBeNull();
+    });
+
+    it("draws a range from the last row still picked out once the anchor row is deleted elsewhere", () => {
+        const note = noteWithAttributes();
+        renderPanel(note, true);
+
+        pick(1, { ctrlKey: true });
+        pick(0, { ctrlKey: true });
+        note.attributes = note.attributes.filter((attributeId) => froca.attributes[attributeId]?.name !== "author");
+        act(() => fireEntitiesReloaded(() => affectingRows(note)));
+        expect(selectedNames()).toEqual([ "cssClass" ]);
+
+        // The rows are now cssClass, template, then the inherited card's inheritedLabel.
+        pick(2, { shiftKey: true });
+        expect(selectedNames()).toEqual([ "cssClass", "template", "inheritedLabel" ]);
+    });
+
+    it("deletes the picked rows by attributeId once confirmed, whatever a reload did meanwhile", async () => {
+        const note = noteWithAttributes();
+        renderPanel(note, true);
+        pick(0, { ctrlKey: true });
+        pick(1, { ctrlKey: true });
+
+        // A reload rebuilds the row objects while the confirmation is open.
+        let answer: (confirmed: boolean) => void = () => {};
+        confirm.mockImplementationOnce(() => new Promise<boolean>((resolve) => { answer = resolve; }));
+        rightPress(1);
+        const deletion = menuItem("bx bx-trash")?.handler?.();
+        act(() => fireEntitiesReloaded(() => affectingRows(note)));
+        await act(async () => {
+            answer(true);
+            await deletion;
+        });
+
+        expect(put).toHaveBeenCalledOnce();
+        const [ url, saved ] = put.mock.calls[0] as [ string, Attribute[] ];
+        expect(url).toBe("notes/subject/attributes");
+        expect(saved.map((attribute) => attribute.name)).toEqual([ "template", "label:priority" ]);
+
+        // Confirmed after reading another note, the deletion is dropped instead of saving that note's
+        // attributes over the one the rows were picked on.
+        put.mockClear();
+        pick(0, { ctrlKey: true });
+        confirm.mockImplementationOnce(() => new Promise<boolean>((resolve) => { answer = resolve; }));
+        rightPress(0);
+        const lateDeletion = menuItem("bx bx-trash")?.handler?.();
+        showNote(buildNote({ id: "elsewhere", title: "Elsewhere", "#other": "x" }));
+        await act(async () => {
+            answer(true);
+            await lateDeletion;
+        });
+        expect(put).not.toHaveBeenCalled();
+        expect(namesIn(container)).toEqual([ "other" ]);
+    });
+
+    it("keeps a press on a picked row from whatever it lands on within it", () => {
+        renderPanel(noteWithAttributes());
+
+        // Nothing picked out: the value is its own way in, which opens the field over it.
+        act(() => rows()[0].querySelector<HTMLElement>(".attribute-value")?.click());
+        expect(container.querySelector(".attribute-value-editor")).not.toBeNull();
+
+        pick(2, { ctrlKey: true });
+        expect(selectedNames()).toEqual([ "template" ]);
+
+        // Picked out, the same press picks the row instead — and is refused besides, so that a
+        // relation's value, which is a link to the note it points at, is not navigated to either.
+        const press = new MouseEvent("click", { bubbles: true, cancelable: true });
+        act(() => void rows()[0].querySelector(".attribute-value")?.dispatchEvent(press));
+
+        expect(press.defaultPrevented).toBe(true);
+        // Read in the order the rows are drawn, whichever order they were picked out in.
+        expect(selectedNames()).toEqual([ "author", "template" ]);
+        expect(container.querySelectorAll(".attribute-value-editor")).toHaveLength(0);
+    });
+
+    it("copies the picked rows as the text the attributes editor spells them out in", () => {
+        renderPanel(noteWithAttributes());
+
+        // Nothing picked out: the press is about whatever text is selected, and is left alone.
+        const untouched = copyFrom(firstPanel());
+        expect(untouched.defaultPrevented).toBe(false);
+        expect(untouched.written).toEqual({});
+
+        pick(0, { ctrlKey: true });
+        pick(2, { ctrlKey: true });
+
+        const copied = copyFrom(firstPanel());
+        expect(copied.defaultPrevented).toBe(true);
+        // Both flavours, the relation as the path in the one and as a reference link in the other.
+        expect(copied.written["text/plain"]).toBe("#author=Elian ~template=#root/tpl");
+        expect(copied.written["text/html"]).toContain('href="#root/tpl"');
+        expect(toast.showMessage).toHaveBeenCalledOnce();
+    });
+
+    it("pastes attributes onto the note, replacing a name it already carries and adding the rest", async () => {
+        // A note of its own: the effective-attribute cache is shared between the tests, so a note
+        // named as another test's would arrive carrying that one's inherited attributes.
+        const note = buildNote({ id: "pastee", title: "Pastee", "#author": "Someone" });
+        const existingId = note.getOwnedAttributes()[0].attributeId;
+        renderPanel(note);
+
+        await act(async () => pasteInto(firstPanel(), { "text/plain": "#author=Elian #tag=new ~parent=#root/tpl" }));
+
+        expect(put).toHaveBeenCalledOnce();
+        const [ url, saved ] = put.mock.calls[0] as [ string, Attribute[] ];
+        expect(url).toBe("notes/pastee/attributes");
+        expect(saved).toMatchObject([
+            // Replaced in place, the attribute staying the one it was rather than a second `author`.
+            { type: "label", name: "author", value: "Elian", attributeId: existingId },
+            { type: "label", name: "tag", value: "new" },
+            { type: "relation", name: "parent", value: "tpl" }
+        ]);
+        // Nothing of the note the attributes were copied from comes across with them.
+        expect(saved[1].attributeId).toBeUndefined();
+        expect(namesIn(container)).toEqual([ "author", "tag", "parent" ]);
+    });
+
+    it("says what it made of a clipboard that is not attributes, and saves nothing over it", async () => {
+        renderPanel(buildNote({ id: "subject", title: "Subject", "#author": "Someone" }));
+
+        await act(async () => pasteInto(firstPanel(), { "text/plain": "just some prose" }));
+        expect(toast.showError).toHaveBeenCalledOnce();
+        expect(put).not.toHaveBeenCalled();
+
+        // An empty clipboard is not an error, only nothing to do.
+        await act(async () => pasteInto(firstPanel(), { "text/plain": "" }));
+        expect(toast.showError).toHaveBeenCalledOnce();
+        expect(put).not.toHaveBeenCalled();
+    });
+
+    it("offers the picked rows to a right press, narrowing down to the one row pressed outside them", async () => {
+        renderPanel(noteWithAttributes());
+        pick(0, { ctrlKey: true });
+        pick(1, { ctrlKey: true });
+
+        // A right press on a row among those picked out is about all of them.
+        rightPress(1);
+        expect(selectedNames()).toEqual([ "author", "cssClass" ]);
+
+        // Deleting the lot is confirmed once, as a single row's deletion is.
+        confirm.mockResolvedValueOnce(true);
+        await act(async () => menuItem("bx bx-trash")?.handler?.());
+        expect(confirm).toHaveBeenCalledOnce();
+        const [ , saved ] = put.mock.calls[0] as [ string, Attribute[] ];
+        expect(saved.map((attribute) => attribute.name)).toEqual([ "template", "label:priority" ]);
+
+        // Deleting the lot let them all go, so nothing is picked out now — and a right press then
+        // picks nothing out for itself: it is a press asking what can be done to the row under it,
+        // not one picking that row out, and picking it would turn the whole panel over to the
+        // standing rows are picked out in, bar and checkboxes and all, for a menu about one row.
+        expect(selectedNames()).toEqual([]);
+        rightPress(0);
+        expect(selectedNames()).toEqual([]);
+        expect(container.querySelector(".attribute-selection-bar")).toBeNull();
+        expect(container.querySelector(".attribute-list-panel")?.className).not.toContain("selecting");
+        // The menu is about the row pressed all the same, which is the point of the press.
+        expect(menuItem("bx bx-copy")).toBeDefined();
+        expect(menuItem("bx bx-trash")).toBeDefined();
+
+        // With rows picked out, though, a right press outside them narrows down to that row alone:
+        // what the menu acts on has to be what the panel shows as picked.
+        pick(1, { ctrlKey: true });
+        rightPress(0);
+        expect(selectedNames()).toEqual([ "template" ]);
+        // An inherited row is the source note's to delete, so only copying is offered over it.
+        rightPress(1);
+        expect(menuItem("bx bx-trash")).toBeUndefined();
+        expect(menuItem("bx bx-copy")).toBeDefined();
+    });
+
+    it("pastes from a menu what Trilium last copied, beside the rows as well as on them", async () => {
+        renderPanel(buildNote({ id: "source", title: "Source", "#author": "Elian", "#tag": "book" }));
+        pick(0, { ctrlKey: true });
+        pick(1, { ctrlKey: true });
+        // Copied from the menu, which is the way in that holds on to them for a menu to paste.
+        rightPress(0);
+        expect(menuItem("bx bx-copy")).toBeDefined();
+        await act(async () => menuItem("bx bx-copy")?.handler?.());
+
+        // A note with no attributes at all has no row to press: the card itself offers the paste.
+        renderPanel(buildNote({ id: "blank", title: "Blank" }));
+        expect(container.querySelectorAll(".attribute-row")).toHaveLength(0);
+        act(() => {
+            firstPanel().dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+        });
+
+        await act(async () => menuItem("bx bx-paste")?.handler?.());
+        const [ url, saved ] = put.mock.calls[0] as [ string, Attribute[] ];
+        expect(url).toBe("notes/blank/attributes");
+        expect(saved).toMatchObject([
+            { type: "label", name: "author", value: "Elian" },
+            { type: "label", name: "tag", value: "book" }
+        ]);
+        expect(namesIn(container)).toEqual([ "author", "tag" ]);
+    });
+
+    it("offers no menu of its own beside the rows while there is nothing to paste", () => {
+        // Whatever an earlier test copied is still held, the store being the module's own — as the
+        // note tree's clipboard is. Copying nothing is how a session that has copied nothing looks.
+        writeAttributes(null, []);
+        renderPanel(buildNote({ id: "blank", title: "Blank" }));
+
+        const event = new MouseEvent("contextmenu", { bubbles: true, cancelable: true });
+        act(() => {
+            firstPanel().dispatchEvent(event);
+        });
+
+        // Left to the browser's own menu, rather than shown an empty one of ours.
+        expect(showContextMenu).not.toHaveBeenCalled();
+        expect(event.defaultPrevented).toBe(false);
+    });
+
+    it("picks rows out by the checkbox standing in the kind icon's slot, no modifier held", () => {
+        renderPanel(noteWithAttributes());
+
+        // Every row offers one — the stylesheet is what shows it only over the row being pointed at
+        // — but the rows Trilium keeps for itself offer none, being carried nowhere.
+        expect(container.querySelectorAll(".attribute-kind-check")).toHaveLength(7);
+        // The shared `FormCheckbox`, kept out of the tab order: the rows are reached by pointer.
+        const input = container.querySelector<HTMLInputElement>(".attribute-kind-check .form-checkbox input.form-check-input");
+        expect(input).not.toBeNull();
+        expect(input?.tabIndex).toBe(-1);
+
+        checkbox(0).click();
+        expect(selectedNames()).toEqual([ "author" ]);
+        // A checkbox adds rather than takes over, which is what a checkbox means.
+        checkbox(2).click();
+        expect(selectedNames()).toEqual([ "author", "template" ]);
+        // And is not the row's press: no form opens behind the selection.
+        expect(document.querySelector(".attr-detail")).toBeNull();
+
+        checkbox(0).click();
+        expect(selectedNames()).toEqual([ "template" ]);
+
+        // The theme draws the box on the label, over the input, so that is where a press lands. A
+        // browser passes an uncancelled label click on to the input after re-rendering, and that
+        // second click toggled the row straight back. happy-dom passes it on before the click
+        // bubbles, so the cancellation is what is asserted.
+        const label = () => container.querySelectorAll(".attribute-kind-check")[1]?.querySelector("label");
+        for (const expected of [ [ "cssClass", "template" ], [ "template" ] ]) {
+            const press = new MouseEvent("click", { bubbles: true, cancelable: true });
+            expect(label()).not.toBeNull();
+            act(() => {
+                label()?.dispatchEvent(press);
+            });
+            expect(press.defaultPrevented).toBe(true);
+            expect(selectedNames()).toEqual(expected);
+        }
+    });
+
+    it("turns the toolbar over to the selected rows, keeping paste and add where they were", async () => {
+        writeAttributes(null, []);
+        renderPanel(noteWithAttributes());
+
+        // Nothing selected: the toolbar holds adding alone, nothing being held to paste, and the list
+        // draws no checkboxes.
+        expect(toolbarIcons()).toEqual([ "bx bx-plus" ]);
+        expect(firstPanel().className).not.toContain("selecting");
+
+        checkbox(0).click();
+        checkbox(1).click();
+        expect(firstPanel().className).toContain("selecting");
+        // Above the cards rather than in one, since a selection can span several.
+        const toolbar = container.querySelector(".attribute-toolbar");
+        expect(toolbar?.closest(".card")).toBeNull();
+        // Only that the count has a slot: the wording is translated, and translations stay unloaded.
+        expect(toolbar?.querySelector(".attribute-selection-count")).not.toBeNull();
+        expect(container.querySelector(".attribute-add-row")).not.toBeNull();
+        // Copying and deleting go ahead of adding, which stays at the end.
+        expect(toolbarIcons()).toEqual([ "bx bx-copy", "bx bx-trash", "bx bx-plus" ]);
+
+        // Copying holds the attributes, which puts pasting on offer, also at the end.
+        await act(async () => toolbarButton("bx bx-copy")?.click());
+        expect(toolbarIcons()).toEqual([ "bx bx-copy", "bx bx-trash", "bx bx-paste", "bx bx-plus" ]);
+
+        // An inherited row is the source note's to delete, so the selection cannot be deleted.
+        checkbox(3).click();
+        expect(toolbarIcons()).not.toContain("bx bx-trash");
+
+        // Clearing the selection from the checkbox leaves pasting and adding where they were.
+        act(() => selectAllBox()?.click());
+        expect(selectedNames()).toEqual([]);
+        expect(container.querySelector(".attribute-selection-count")).toBeNull();
+        expect(toolbarIcons()).toEqual([ "bx bx-paste", "bx bx-plus" ]);
+        expect(firstPanel().className).not.toContain("selecting");
+    });
+
+    it("lets the selection go on Escape, and leaves the key to others without one", () => {
+        renderPanel(noteWithAttributes());
+        const outside = vi.fn();
+        container.addEventListener("keydown", outside);
+        const escape = () => act(() => {
+            rows()[0].dispatchEvent(
+                new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+        });
+        pick(0, { ctrlKey: true });
+        expect(selectedNames()).toEqual([ "author" ]);
+        escape();
+        expect(selectedNames()).toEqual([]);
+        expect(outside).not.toHaveBeenCalled();
+        escape();
+        expect(outside).toHaveBeenCalledOnce();
+        container.removeEventListener("keydown", outside);
+    });
+
+    it("selects every row from the toolbar's checkbox with none selected, and clears any selection from it", () => {
+        renderPanel(noteWithAttributes());
+        const box = selectAllBox();
+        expect(box?.checked).toBe(false);
+        expect(box?.indeterminate).toBe(false);
+
+        act(() => box?.click());
+        expect(selectedNames()).toEqual([ "author", "cssClass", "template", "inheritedLabel", "archived", "priority", "status" ]);
+        expect(box?.checked).toBe(true);
+
+        act(() => box?.click());
+        expect(selectedNames()).toEqual([]);
+        expect(box?.checked).toBe(false);
+
+        // Some rows selected: the box shows the mixed state, and a click clears rather than selecting
+        // the rest, though the browser checks the box on that click.
+        checkbox(0).click();
+        expect(box?.indeterminate).toBe(true);
+        act(() => box?.click());
+        expect(selectedNames()).toEqual([]);
+        expect(box?.checked).toBe(false);
+        expect(box?.indeterminate).toBe(false);
+    });
+
+    it("answers the copy, paste and escape keys with the focus in the toolbar, as in the cards", async () => {
+        renderPanel(noteWithAttributes());
+        const box = selectAllBox();
+        expect(box).not.toBeNull();
+
+        // Selecting from the toolbar's checkbox leaves the focus there, outside every card.
+        checkbox(0).click();
+        const copied = copyFrom(box as HTMLElement);
+        expect(copied.defaultPrevented).toBe(true);
+        expect(copied.written["text/plain"]).toBe("#author=Elian");
+
+        act(() => void box?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+        expect(selectedNames()).toEqual([]);
+
+        await act(async () => pasteInto(box as HTMLElement, { "text/plain": "#tag=new" }));
+        expect(put).toHaveBeenCalledOnce();
+        expect(namesIn(container)).toContain("tag");
+    });
+
+    it("lets a note that cannot be edited be copied from, but not deleted from or pasted onto", async () => {
+        const note = noteWithAttributes();
+        note.isContentWritable = false;
+        writeAttributes(null, [ plain("tag") ]);
+        renderPanel(note);
+
+        // With nothing selected, the toolbar says the note is read-only and offers no paste or add.
+        expect(container.querySelector(".attribute-toolbar .attribute-toolbar-read-only")).not.toBeNull();
+        expect(toolbarIcons()).toEqual([]);
+
+        // The toolbar offers copying only: no paste, delete or add.
+        checkbox(0).click();
+        checkbox(1).click();
+        expect(toolbarIcons()).toEqual([ "bx bx-copy" ]);
+        // The count takes the notice's place while rows are selected.
+        expect(container.querySelector(".attribute-toolbar-read-only")).toBeNull();
+
+        // So does the row menu, over rows the note owns.
+        rightPress(0);
+        expect(menuItem("bx bx-copy")).toBeDefined();
+        expect(menuItem("bx bx-trash")).toBeUndefined();
+        expect(menuItem("bx bx-paste")).toBeUndefined();
+
+        // A right press beside the rows has nothing to offer, so the browser's menu shows.
+        showContextMenu.mockClear();
+        const event = new MouseEvent("contextmenu", { bubbles: true, cancelable: true });
+        act(() => {
+            firstPanel().dispatchEvent(event);
+        });
+        expect(showContextMenu).not.toHaveBeenCalled();
+        expect(event.defaultPrevented).toBe(false);
+
+        // The paste key saves nothing, and the header has no clipboard dropdown.
+        await act(async () => pasteInto(firstPanel(), { "text/plain": "#tag=new" }));
+        expect(put).not.toHaveBeenCalled();
+        expect(clipboardToggle()).toBeNull();
+    });
+
+    it("shows the copied attributes in the header, to paste onto another note or clear", async () => {
+        holdAttributes([]);
+        renderPanel(buildNote({ id: "receiver", title: "Receiver" }));
+        expect(clipboardToggle()).toBeNull();
+
+        render(null, container);
+        buildNote({ id: "clip-target", title: "Target note" });
+        holdAttributes([
+            { type: "label", name: "author", value: "Elian", isInheritable: false },
+            { type: "relation", name: "template", value: "clip-target", isInheritable: false }
+        ]);
+        renderPanel(buildNote({ id: "receiver", title: "Receiver" }));
+
+        // The menu lists what is held as disabled rows: the kind icon, the name, and the value
+        // beneath it, a relation's target by its title.
+        act(() => clipboardToggle()?.click());
+        const heldRows = [ ...document.querySelectorAll(".tn-dropdown-portal [role=menuitem][aria-disabled=true]") ];
+        expect(heldRows.map((row) => {
+            const description = row.querySelector(".description")?.textContent ?? "";
+            return [
+                row.querySelector(".tn-icon")?.classList.contains("bx-transfer") ? "relation" : "label",
+                (row.textContent ?? "").replace(description, ""),
+                description
+            ];
+        })).toEqual([ [ "label", "author", "Elian" ], [ "relation", "template", "Target note" ] ]);
+
+        await act(async () => clipboardItem("bx bx-paste")?.click());
+        const [ url, saved ] = put.mock.calls[0] as [ string, Attribute[] ];
+        expect(url).toBe("notes/receiver/attributes");
+        expect(saved).toMatchObject([
+            { type: "label", name: "author", value: "Elian" },
+            { type: "relation", name: "template", value: "clip-target" }
+        ]);
+        // Pasting keeps what is held, so it can go onto another note too.
+        expect(clipboardToggle()).not.toBeNull();
+
+        // Clearing lets it go, and the dropdown with it.
+        act(() => clipboardToggle()?.click());
+        act(() => clipboardItem("bx bx-x")?.click());
+        expect(getHeldAttributes()).toEqual([]);
+        expect(clipboardToggle()).toBeNull();
+    });
+
+    it("shows a held relation by the ID of its target when the target is not loaded", () => {
+        holdAttributes([
+            { type: "relation", name: "author", value: "unloadedNote", isInheritable: false }
+        ]);
+        renderPanel(buildNote({ id: "receiver", title: "Receiver" }));
+
+        act(() => clipboardToggle()?.click());
+        const held = document.querySelector(
+            ".tn-dropdown-portal [role=menuitem][aria-disabled=true] .description");
+        expect(held?.textContent).toBe("unloadedNote");
+    });
+
+    it("lists nothing and offers nothing once no note is shown, and starts over with the next",
+        () => {
+        renderPanel(noteWithAttributes());
+        expect(toolbarIcons()).toContain("bx bx-plus");
+        expect(rows().length).toBeGreaterThan(0);
+
+        showNote(null);
+        expect(rows()).toHaveLength(0);
+        expect(cardIds()).toEqual([ "attributes" ]);
+        expect(container.querySelector(".attribute-toolbar")).toBeNull();
+        expect(container.querySelector(".attribute-add-row")).toBeNull();
+
+        showNote(buildNote({ id: "next", title: "Next", "#other": "x" }));
+        expect(namesIn(container)).toEqual([ "other" ]);
+    });
+
+    it("puts its toolbar in the header of the tab when the host gives it a place there", () => {
+        const slot = document.createElement("div");
+        shownNote.current = noteWithAttributes();
+        act(() => render(
+            <TabHeaderSlot.Provider value={slot}><AttributeList /></TabHeaderSlot.Provider>,
+            container));
+        expect(slot.querySelector(".attribute-toolbar .bx-plus")).not.toBeNull();
+        expect(container.querySelector(".attribute-toolbar")).toBeNull();
+        expect(rows().length).toBeGreaterThan(0);
+    });
+
+    it("sums up a definition by its inverse relation and its display name", () => {
+        renderPanel(buildNote({
+            id: "defining", title: "Defining",
+            "#relation:parentOf": "promoted,alias=Child of,single,inverse=childOf",
+            "#relation:plain": "promoted,single"
+        }));
+        const summaries = [
+            ...card("attributes-definitions").querySelectorAll(".attribute-value.definition")
+        ];
+        expect(summaries.map((summary) => summary.querySelector(".definition-display-name")
+            ?.textContent)).toEqual([ "Child of", undefined ]);
+        expect(summaries.map((summary) => !!summary.querySelector(".bx-reply")))
+            .toEqual([ true, false ]);
+    });
+
+    it("deletes nothing when the deletion of several is refused, or confirmed for another note",
+        async () => {
+        renderPanel(noteWithAttributes());
+        pick(0, { ctrlKey: true });
+        pick(1, { ctrlKey: true });
+        confirm.mockResolvedValueOnce(false);
+        rightPress(1);
+        await act(async () => menuItem("bx bx-trash")?.handler?.());
+        expect(confirm).toHaveBeenCalledOnce();
+        expect(put).not.toHaveBeenCalled();
+        expect(selectedNames()).toEqual([ "author", "cssClass" ]);
+
+        let answer: (confirmed: boolean) => void = () => {};
+        confirm.mockImplementationOnce(() => new Promise<boolean>((resolve) => {
+            answer = resolve;
+        }));
+        rightPress(1);
+        menuItem("bx bx-trash")?.handler?.();
+        showNote(buildNote({ id: "elsewhere", title: "Elsewhere", "#other": "x", "#more": "y" }));
+        await act(async () => answer(true));
+        expect(put).not.toHaveBeenCalled();
+        expect(namesIn(container)).toEqual([ "other", "more" ]);
+
+        // On the note they were picked on, the answer does delete them.
+        pick(0, { ctrlKey: true });
+        pick(1, { ctrlKey: true });
+        rightPress(1);
+        await act(async () => menuItem("bx bx-trash")?.handler?.());
+        expect(put).toHaveBeenCalledOnce();
+        expect(put.mock.calls[0].slice(0, 2)).toEqual([ "notes/elsewhere/attributes", [] ]);
+    });
+
+    it("keeps the value editor open while the window has lost the focus to a dialog", async () => {
+        renderPanel(noteWithAttributes());
+        act(() => firstRow().querySelector<HTMLElement>(".attribute-value")?.click());
+        const input = container.querySelector<HTMLInputElement>(".attribute-value-editor input");
+        expect(input).not.toBeNull();
+        const hasFocus = vi.spyOn(document, "hasFocus").mockReturnValue(false);
+        const leave = () => act(async () => {
+            input?.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
+        });
+        input?.blur();
+        await leave();
+        expect(container.querySelector(".attribute-value-editor")).not.toBeNull();
+
+        hasFocus.mockReturnValue(true);
+        await leave();
+        expect(container.querySelector(".attribute-value-editor")).toBeNull();
+        hasFocus.mockRestore();
+    });
+
+    it("keeps the focus in the field for a press on a button beside it", () => {
+        renderPanel(buildNote({ id: "tinted", title: "Tinted", "#color": "#8000ff" }));
+        act(() => firstRow().querySelector<HTMLElement>(".attribute-value")?.click());
+        const press = (selector: string) => {
+            const event = new MouseEvent("mousedown", { bubbles: true, cancelable: true });
+            const target = container.querySelector(`.attribute-value-editor ${selector}`);
+            expect(target, selector).not.toBeNull();
+            act(() => void target?.dispatchEvent(event));
+            return event.defaultPrevented;
+        };
+        expect(press("input")).toBe(false);
+        expect(press(":not(input, :has(input))")).toBe(true);
+    });
+
+    function clipboardToggle() {
+        return container.querySelector<HTMLElement>(".attribute-clipboard > button");
+    }
+
+    /** A row of the open clipboard menu, named by its icon since translations stay unloaded. */
+    function clipboardItem(icon: string) {
+        const item = document.querySelector(`.tn-dropdown-portal .${icon.split(" ").join(".")}`)
+            ?.closest<HTMLElement>("[role=menuitem]");
+        expect(item).toBeTruthy();
+        return item;
+    }
+
+    function rows() {
+        return [ ...container.querySelectorAll<HTMLElement>(".attribute-row") ];
+    }
+
+    function checkbox(index: number) {
+        const box = container.querySelectorAll<HTMLElement>(".attribute-kind-check")[index];
+        expect(box).toBeDefined();
+        return { click: () => act(() => box.click()) };
+    }
+
+    /** An action button wears its icon as classes of its own, rather than around a glyph of one. */
+    function toolbarIcons() {
+        return [ ...container.querySelectorAll(".attribute-toolbar .icon-action") ]
+            .map((button) => [ ...button.classList ].filter((name) => name.startsWith("bx")).join(" "));
+    }
+
+    function toolbarButton(icon: string) {
+        return container.querySelector<HTMLElement>(
+            `.attribute-toolbar .icon-action.${icon.split(" ").join(".")}`);
+    }
+
+    function selectAllBox() {
+        const box = container.querySelector<HTMLInputElement>(".attribute-toolbar .form-checkbox input");
+        expect(box).not.toBeNull();
+        return box;
+    }
+
+    function selectedNames() {
+        return [ ...container.querySelectorAll(".attribute-row.selected .attribute-name") ]
+            .map((name) => name.textContent);
+    }
+
+    function firstPanel() {
+        const panel = container.querySelector<HTMLElement>(".attribute-list-panel");
+        expect(panel).not.toBeNull();
+        return panel as HTMLElement;
+    }
+
+    /** A press on a row with the modifiers held down that pick it out rather than open it. */
+    function pick(index: number, modifiers: { ctrlKey?: boolean; shiftKey?: boolean }) {
+        act(() => {
+            rows()[index].dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, ...modifiers }));
+        });
+    }
+
+    function rightPress(index: number) {
+        act(() => {
+            rows()[index].dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+        });
+    }
+
+    /** The copy key over the panel, reporting what it wrote onto the clipboard it was handed. */
+    function copyFrom(panel: HTMLElement) {
+        const written: Record<string, string> = {};
+        const event = clipboardEvent("copy", { setData: (type: string, data: string) => { written[type] = data; } });
+        panel.dispatchEvent(event);
+
+        return { written, defaultPrevented: event.defaultPrevented };
+    }
+
+    /** The paste key over the panel, the clipboard holding the given flavours. */
+    function pasteInto(panel: HTMLElement, flavours: Record<string, string>) {
+        panel.dispatchEvent(clipboardEvent("paste", { getData: (type: string) => flavours[type] ?? "" }));
+    }
+
+    /**
+     * A clipboard event carrying the given stand-in for the system clipboard: the constructor takes
+     * no data of its own, so it is hung on the event as the browser hangs the real one.
+     */
+    function clipboardEvent(type: string, clipboardData: Partial<DataTransfer>) {
+        const event = new Event(type, { bubbles: true, cancelable: true });
+        Object.assign(event, { clipboardData });
+
+        return event;
+    }
+
+    /** The entry of the menu last shown carrying the given icon, which is what names it here: the
+     *  titles are translated, and translations stay unloaded in these tests. */
+    function menuItem(icon: string) {
+        const call = showContextMenu.mock.lastCall?.[0];
+        return call?.items.find((item) => item.uiIcon === icon);
+    }
 
     function renderPanel(note: FNote, withEvents = false) {
         shownNote.current = note;
@@ -867,7 +1856,7 @@ describe("AttributeList", () => {
     }
 
     /** Reads another note in the panel already rendered, as navigating to one does. */
-    function showNote(note: FNote) {
+    function showNote(note: FNote | null) {
         act(() => {
             shownNote.current = note;
             for (const listener of shownNote.listeners) {
@@ -877,7 +1866,19 @@ describe("AttributeList", () => {
     }
 
     function cardIds() {
-        return [ ...container.querySelectorAll(".card") ].map((card) => card.id);
+        return [ ...container.querySelectorAll(".card") ].map((el) => el.id);
+    }
+
+    function card(id: string) {
+        const el = container.querySelector<HTMLElement>(`.card#${id}`);
+        expect(el, id).not.toBeNull();
+        return el as HTMLElement;
+    }
+
+    function cardHeader(id: string) {
+        const header = card(id).querySelector<HTMLElement>(".card-header");
+        expect(header, id).not.toBeNull();
+        return header as HTMLElement;
     }
 
     function firstRow() {
@@ -896,8 +1897,28 @@ function namesIn(root: Element) {
     return [ ...root.querySelectorAll(".attribute-name") ].map((name) => name.textContent);
 }
 
+async function typeInto(input: HTMLInputElement, text: string) {
+    await act(async () => {
+        input.value = text;
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+}
+
+async function pressKey(target: HTMLElement, key: string) {
+    const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true });
+    await act(async () => {
+        target.dispatchEvent(event);
+    });
+}
+
+/** The text of a date or time field, with the narrow no-break space before AM and PM as a space. */
+function textOf(input: HTMLInputElement) {
+    return input.value.replace(/\s/g, " ");
+}
+
 function iconsIn(root: Element) {
-    return [ ...root.querySelectorAll(".attribute-kind > span") ].map(
+    // The icon alone: the slot also holds the checkbox that stands in for it while rows are picked out.
+    return [ ...root.querySelectorAll(".attribute-kind > .tn-icon") ].map(
         (icon) => icon.className.replace(" tn-icon", ""));
 }
 

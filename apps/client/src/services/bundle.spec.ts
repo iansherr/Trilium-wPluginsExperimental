@@ -67,6 +67,26 @@ describe("executeBundle / executeBundleWithoutErrorHandling", () => {
         expect(isBackendScriptingDisabled(new Error("some other failure"))).toBe(false);
     });
 
+    it("executeBundle reports nothing for a script stopped by disabled backend scripting", async () => {
+        const { BackendScriptingDisabledError } = await import("./backend_scripting.js");
+        const id = buildNote({ title: "Backend note" }).noteId;
+        const spy = vi.spyOn(toast, "showErrorForScriptNote").mockReturnValue(undefined);
+        (window as any).logError = vi.fn();
+        (window as any).__disabledError = new BackendScriptingDisabledError();
+        const bundle: Bundle = {
+            script: `throw window.__disabledError;`,
+            html: "",
+            noteId: id,
+            allNoteIds: [id]
+        };
+
+        await expect(executeBundle(bundle, null)).resolves.toBeUndefined();
+        expect(spy).not.toHaveBeenCalled();
+        expect((window as any).logError).not.toHaveBeenCalled();
+        delete (window as any).__disabledError;
+        spy.mockRestore();
+    });
+
     it("executeBundle rethrows after reporting when opts.rethrow is set", async () => {
         const id = buildNote({ title: "Throwing note" }).noteId;
         const spy = vi.spyOn(toast, "showErrorForScriptNote").mockReturnValue(undefined);
@@ -292,6 +312,71 @@ describe("getWidgetBundlesByParent (default export)", () => {
         expect(result.getLegacyWidgets("left-pane")).toEqual([]);
     });
 
+    it("registers every widget when a bundle returns an array", async () => {
+        const id = buildNote({ title: "Multi-widget note" }).noteId;
+        const bundle: Bundle = {
+            script: `return [
+                { parentWidget: "left-pane" },
+                { type: "preact-widget", parent: "right-pane", render: () => null },
+                null
+            ];`,
+            html: "",
+            noteId: id,
+            allNoteIds: [id]
+        };
+        server.get = vi.fn(async (url: string) => {
+            if (url === "script/widgets") return [bundle];
+            return [];
+        }) as unknown as typeof server.get;
+
+        const result = await bundleService.getWidgetBundlesByParent();
+        const legacy = result.getLegacyWidgets("left-pane");
+        const preact = result.getPreactWidgets("right-pane");
+        expect(legacy).toHaveLength(1);
+        expect(preact).toHaveLength(1);
+        // Every widget of the note is tagged with the note it came from, and the falsy entry is dropped.
+        expect((legacy[0] as any)._noteId).toBe(id);
+        expect(preact[0]._noteId).toBe(id);
+    });
+
+    it("reports the parentless widget of an array without dropping its siblings", async () => {
+        const id = buildNote({ title: "Partly broken widget note" }).noteId;
+        const errorSpy = vi.spyOn(toast, "showErrorForScriptNote").mockReturnValue(undefined);
+        const bundle: Bundle = {
+            script: `return [{ parentWidget: "left-pane" }, { render: () => null }];`,
+            html: "",
+            noteId: id,
+            allNoteIds: [id]
+        };
+        server.get = vi.fn(async (url: string) => {
+            if (url === "script/widgets") return [bundle];
+            return [];
+        }) as unknown as typeof server.get;
+
+        const result = await bundleService.getWidgetBundlesByParent();
+        expect(result.getLegacyWidgets("left-pane")).toHaveLength(1);
+        expect(errorSpy).toHaveBeenCalledTimes(1);
+        expect(errorSpy.mock.calls[0][0]).toBe(id);
+        errorSpy.mockRestore();
+    });
+
+    it("ignores a bundle that returns an empty array", async () => {
+        const id = buildNote({ title: "No widgets note" }).noteId;
+        const bundle: Bundle = {
+            script: `return [];`,
+            html: "",
+            noteId: id,
+            allNoteIds: [id]
+        };
+        server.get = vi.fn(async (url: string) => {
+            if (url === "script/widgets") return [bundle];
+            return [];
+        }) as unknown as typeof server.get;
+
+        const result = await bundleService.getWidgetBundlesByParent();
+        expect(result.getLegacyWidgets("left-pane")).toEqual([]);
+    });
+
     it("reports a per-bundle error when executing a single bundle throws", async () => {
         const id = buildNote({ title: "Bad widget note" }).noteId;
         const errorSpy = vi.spyOn(toast, "showErrorForScriptNote").mockReturnValue(undefined);
@@ -322,6 +407,25 @@ describe("getWidgetBundlesByParent (default export)", () => {
         expect((window as any).logError).toHaveBeenCalled();
         expect(result).toBeInstanceOf(WidgetsByParent);
         void w;
+        addSpy.mockRestore();
+        errorSpy.mockRestore();
+    });
+
+    it("leaves a widget failing on disabled backend scripting to the consolidated toast", async () => {
+        const { BackendScriptingDisabledError } = await import("./backend_scripting.js");
+        const id = buildNote({ title: "Backend widget note" }).noteId;
+        const errorSpy = vi.spyOn(toast, "showErrorForScriptNote").mockReturnValue(undefined);
+        const addSpy = vi.spyOn(WidgetsByParent.prototype, "add").mockImplementation(() => {
+            throw new BackendScriptingDisabledError();
+        });
+        server.get = vi.fn(async () => [ {
+            script: `return { parentWidget: "left-pane" };`, html: "", noteId: id, allNoteIds: [ id ]
+        } ]) as unknown as typeof server.get;
+
+        await bundleService.getWidgetBundlesByParent();
+        expect(addSpy).toHaveBeenCalled();
+        expect(errorSpy).not.toHaveBeenCalled();
+        expect((window as any).logError).not.toHaveBeenCalled();
         addSpy.mockRestore();
         errorSpy.mockRestore();
     });

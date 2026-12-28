@@ -29,6 +29,7 @@
     "spec/setup.ts",
     "spec/build-checks/**/*.ts",
     "spec/support/**/*.ts",
+    "spec/setup.ts",
     "package.json"
   ]
 }

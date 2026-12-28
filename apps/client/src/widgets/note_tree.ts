@@ -5,11 +5,17 @@ import "jquery.fancytree/dist/modules/jquery.fancytree.filter.js";
 import "../stylesheets/tree.css";
 import "./note_tree.css";
 
+import { isReminderGrantLabel } from "@triliumnext/commons/src/lib/builtin_attributes.js";
+import {
+    GEO_LOCATION_ATTRIBUTE, MAP_POSITION_ATTRIBUTE
+} from "@triliumnext/commons/src/lib/notes.js";
+import { hasReminderFlag } from "@triliumnext/commons/src/lib/reminders/classes.js";
+import { h } from "preact";
+
 import appContext, { type CommandListenerData, type EventData } from "../components/app_context.js";
 import type { SetNoteOpts } from "../components/note_context.js";
 import type FBranch from "../entities/fbranch.js";
 import type FNote from "../entities/fnote.js";
-import contextMenu from "../menus/context_menu.js";
 import type { TreeCommandNames } from "../menus/tree_context_menu.js";
 import branchService from "../services/branches.js";
 import froca from "../services/froca.js";
@@ -21,6 +27,8 @@ import type LoadResults from "../services/load_results.js";
 import type { AttributeRow, BranchRow } from "../services/load_results.js";
 import noteCreateService from "../services/note_create.js";
 import options from "../services/options.js";
+import { whenPluginsListed } from "../plugins/plugins.js";
+import type { NoteReminderStatus } from "../services/reminders.js";
 import server from "../services/server.js";
 import { buildShareLink } from "../services/share_link.js";
 import shortcutService from "../services/shortcuts.js";
@@ -29,6 +37,7 @@ import treeService from "../services/tree.js";
 import utils from "../services/utils.js";
 import ws from "../services/ws.js";
 import NoteContextAwareWidget from "./note_context_aware_widget.js";
+import { disposeReactWidget, renderReactWidgetAtElement } from "./react/react_utils.jsx";
 
 const TPL = /*html*/`
 <div class="tree-wrapper">
@@ -90,23 +99,12 @@ const TPL = /*html*/`
         inset-inline-end: 10px;
     }
 
-    .tree-settings-popup {
-        display: none;
-        position: absolute;
-        background-color: var(--accented-background-color);
-        border: 1px solid var(--main-border-color);
-        padding: 20px;
-        z-index: 1000;
-        width: 340px;
-        border-radius: 10px;
-    }
-
     .tree .hidden-node-is-hidden {
         display: none;
     }
     </style>
 
-    <div class="tree"></div>
+    <div class="tree scroll-edge-fade"></div>
 
     <div class="tree-actions">
         <button class="tree-floating-button bx bx-layer-minus collapse-tree-button"
@@ -119,37 +117,6 @@ const TPL = /*html*/`
 
         <button class="tree-floating-button bx bxs-tree tree-settings-button"
                 title="${t("note_tree.tree-settings-title")}"></button>
-    </div>
-
-
-    <div class="tree-settings-popup">
-        <h4>${t("note_tree.tree-settings-title")}</h4>
-        <div class="form-check">
-            <label class="form-check-label tn-checkbox">
-                <input class="form-check-input hide-archived-notes" type="checkbox" value="">
-                ${t("note_tree.hide-archived-notes")}
-            </label>
-        </div>
-        <div class="form-check">
-            <label class="form-check-label tn-checkbox">
-                <input class="form-check-input auto-collapse-note-tree" type="checkbox" value="">
-                ${t("note_tree.automatically-collapse-notes")}
-                <span class="bx bx-info-circle"
-                      title="${t("note_tree.automatically-collapse-notes-title")}"></span>
-            </label>
-        </div>
-        <div class="form-check">
-            <label class="form-check-label tn-checkbox">
-                <input class="form-check-input follow-active-note" type="checkbox" value="">
-                ${t("note_tree.follow-active-note")}
-                <span class="bx bx-info-circle"
-                      title="${t("note_tree.follow-active-note-title")}"></span>
-            </label>
-        </div>
-
-        <br/>
-
-        <button class="btn btn-sm btn-primary save-tree-settings-button" type="submit">${t("note_tree.save-changes")}</button>
     </div>
 </div>
 `;
@@ -183,35 +150,33 @@ interface RefreshContext {
     noteIdsToReload: Set<string>;
 }
 
-/**
- * The information contained within a drag event.
- */
-export interface DragData {
-    noteId: string;
-    branchId: string;
-    title: string;
-}
-
-export const TREE_CLIPBOARD_TYPE = "application/x-fancytree-node";
-
 /** Entity changes below the given threshold will be processed without batching to avoid performance degradation. */
 const BATCH_UPDATE_THRESHOLD = 10;
+
+/** How often a read-only database, whose reminder service does not run, reads the icons again. */
+const READ_ONLY_REMINDER_REFRESH_MS = 60_000;
 
 export default class NoteTreeWidget extends NoteContextAwareWidget {
     private $tree!: JQuery<HTMLElement>;
     private $treeActions!: JQuery<HTMLElement>;
-    private $treeSettingsButton!: JQuery<HTMLElement>;
-    private $treeSettingsPopup!: JQuery<HTMLElement>;
-    private $saveTreeSettingsButton!: JQuery<HTMLElement>;
-    private $hideArchivedNotesCheckbox!: JQuery<HTMLElement>;
-    private $autoCollapseNoteTree!: JQuery<HTMLElement>;
-    private $followActiveNoteCheckbox!: JQuery<HTMLElement>;
+    private settingsContainer = document.createElement("div");
+    private isSettingsShown = false;
     private treeName: "main";
     private autoCollapseTimeoutId?: Timeout;
     private lastFilteredHoistedNotePath?: string | null;
     private spotlightedNotePath?: string | null;
     private spotlightedNode: Fancytree.FancytreeNode | null = null;
+    /** The last reminder status read for each note, which a new icon shows until its own read. */
+    private readonly reminderStatuses = new Map<string, NoteReminderStatus>();
+    private reminderRefreshTimer?: Timeout;
     private tree!: Fancytree.Fancytree;
+    /** Set while a focus asked for before the tree was built waits for it. */
+    private focusesOnBuild = false;
+    private settleFirstRender!: () => void;
+    /** Settles once `initFancyTree()` has rendered the first nodes. */
+    readonly firstRender = new Promise<void>((resolve) => {
+        this.settleFirstRender = resolve;
+    });
 
     constructor() {
         super();
@@ -272,56 +237,24 @@ export default class NoteTreeWidget extends NoteContextAwareWidget {
             }
         });
 
-        this.$treeSettingsPopup = this.$widget.find(".tree-settings-popup");
-        this.$hideArchivedNotesCheckbox = this.$treeSettingsPopup.find(".hide-archived-notes");
-        this.$autoCollapseNoteTree = this.$treeSettingsPopup.find(".auto-collapse-note-tree");
-        this.$followActiveNoteCheckbox = this.$treeSettingsPopup.find(".follow-active-note");
-
-        this.$treeSettingsButton = this.$widget.find(".tree-settings-button");
-        this.$treeSettingsButton.on("click", (e) => {
-            if (this.$treeSettingsPopup.is(":visible")) {
-                this.$treeSettingsPopup.hide();
-                return;
-            }
-
-            this.$hideArchivedNotesCheckbox.prop("checked", this.hideArchivedNotes);
-            this.$autoCollapseNoteTree.prop("checked", this.autoCollapseNoteTree);
-            this.$followActiveNoteCheckbox.prop("checked", this.treeScrollFollowNavigation);
-
-            const top = this.$treeActions[0].offsetTop - (this.$treeSettingsPopup.outerHeight() ?? 0);
-            const left = Math.max(0, this.$treeActions[0].offsetLeft - (this.$treeSettingsPopup.outerWidth() ?? 0) + (this.$treeActions.outerWidth() ?? 0));
-
-            this.$treeSettingsPopup
-                .css({
-                    top,
-                    left
-                })
-                .show();
-
-            return false;
-        });
-
-        this.$treeSettingsPopup.on("click", (e) => {
-            e.stopPropagation();
-        });
-
-        $(document).on("click", () => this.$treeSettingsPopup.hide());
-
-        this.$saveTreeSettingsButton = this.$treeSettingsPopup.find(".save-tree-settings-button");
-        this.$saveTreeSettingsButton.on("click", async () => {
-            await this.setHideArchivedNotes(this.$hideArchivedNotesCheckbox.prop("checked"));
-            await this.setAutoCollapseNoteTree(this.$autoCollapseNoteTree.prop("checked"));
-            await this.setTreeScrollFollowNavigation(this.$followActiveNoteCheckbox.prop("checked"));
-
-            this.$treeSettingsPopup.hide();
-
-            this.reloadTreeFromCache();
+        this.$widget.find(".tree-settings-button").on("click", () => {
+            this.toggleSettings(!this.isSettingsShown);
         });
 
         // note tree starts initializing already during render which is atypical
-        Promise.all([options.initializedPromise, froca.initializedPromise]).then(() => this.initFancyTree());
+        Promise.all([options.initializedPromise, froca.initializedPromise, whenPluginsListed()]).then(() => {
+            this.applyDensity();
+            this.initFancyTree();
+            this.settleFirstRender();
+            if (options.is("databaseReadonly")) {
+                this.reminderRefreshTimer = setInterval(() => this.refreshReminderIcons(),
+                    READ_ONLY_REMINDER_REFRESH_MS);
+            }
+        });
 
         this.setupNoteTitleTooltip();
+        // The tree renders when its pane first opens, after the startup has done this for the layout.
+        keyboardActionsService.updateDisplayedShortcuts(this.$treeActions);
     }
 
     setupNoteTitleTooltip() {
@@ -359,24 +292,43 @@ export default class NoteTreeWidget extends NoteContextAwareWidget {
         await this.reloadTreeFromCache();
     }
 
-    async setHideArchivedNotes(val: string) {
-        await options.save(`hideArchivedNotes_${this.treeName}`, val.toString());
-    }
-
     get autoCollapseNoteTree() {
         return options.is("autoCollapseNoteTree");
-    }
-
-    async setAutoCollapseNoteTree(val: string) {
-        await options.save("autoCollapseNoteTree", val.toString());
     }
 
     get treeScrollFollowNavigation() {
         return options.is("treeScrollFollowNavigation");
     }
 
-    async setTreeScrollFollowNavigation(val: boolean) {
-        await options.save("treeScrollFollowNavigation", val.toString());
+    /** Makes the rows compact while the `treeDensity` option is `dense`. */
+    private applyDensity() {
+        this.$widget.toggleClass("dense", options.get("treeDensity") === "dense");
+    }
+
+    private toggleSettings(isShown: boolean) {
+        if (isShown === this.isSettingsShown) {
+            return;
+        }
+
+        this.isSettingsShown = isShown;
+        if (!isShown) {
+            disposeReactWidget(this.settingsContainer);
+            return;
+        }
+
+        void import("./note_tree_settings.jsx").then(({ default: TreeSettings }) => {
+            if (!this.isSettingsShown) return;
+            renderReactWidgetAtElement(this, h(TreeSettings, {
+                anchor: this.$treeActions[0],
+                onHideArchivedNotesChange: () => this.reloadTreeFromCache(),
+                onClose: () => this.toggleSettings(false)
+            }), this.settingsContainer);
+        });
+    }
+
+    cleanup() {
+        this.toggleSettings(false);
+        clearInterval(this.reminderRefreshTimer);
     }
 
     initFancyTree() {
@@ -487,30 +439,15 @@ export default class NoteTreeWidget extends NoteContextAwareWidget {
                 return true;
             },
             activate: async (event, data) => {
-                // click event won't propagate so let's close context menu manually
-                contextMenu.hide();
-
-                // hide all dropdowns, fix calendar widget dropdown doesn't close when click on a note
-                $('.dropdown-menu').parent('.dropdown').find('[data-bs-toggle="dropdown"]').dropdown('hide');
-
                 this.clearSelectedNodes();
 
                 const notePath = treeService.getNotePath(data.node);
 
-                // Prefer the context this tree is bound to (e.g. a popup editor with its own
-                // hoisted context) over the globally active tab. For the main sidebar tree the
-                // bound context already is the active context, so behaviour is unchanged there.
-                const activeNoteContext = this.noteContext ?? appContext.tabManager.getActiveContext();
-                const opts: SetNoteOpts = {};
-                if (activeNoteContext?.viewScope?.viewMode === "contextual-help") {
-                    opts.viewScope = activeNoteContext.viewScope;
+                const { noteContext, opts } = this.getNavigationTarget();
+                if (noteContext?.viewScope?.viewMode === "contextual-help") {
+                    opts.viewScope = noteContext.viewScope;
                 }
-                // When this tree drives a context other than the active tab (e.g. one embedded in a
-                // popup editor), keep any open dialog so navigating the tree doesn't dismiss the popup.
-                if (activeNoteContext && activeNoteContext !== appContext.tabManager.getActiveContext()) {
-                    opts.keepActiveDialog = true;
-                }
-                await activeNoteContext?.setNote(notePath, opts);
+                await noteContext?.setNote(notePath, opts);
             },
             expand: (event, data) => this.setExpanded(data.node.data.branchId, true),
             collapse: (event, data) => this.setExpanded(data.node.data.branchId, false),
@@ -547,11 +484,17 @@ export default class NoteTreeWidget extends NoteContextAwareWidget {
                     return true; // allow dragging to start
                 },
                 dragEnter: (node, data) => {
-                    if (node.data.noteType === "search") {
+                    publishDropMarkerShift(node);
+
+                    // Content dragged out of a text note lists no notes, and its editor deletes
+                    // the content once a drop accepts it as a move.
+                    if (data.dataTransfer.types.includes("application/ckeditor5-dragging-uid")) {
+                        return false;
+                    } else if (node.data.noteType === "search") {
                         return false;
                     } else if (node.data.noteId === "_lbRoot") {
                         return false;
-                    } else if (node.data.noteId.startsWith("_options")) {
+                    } else if (node.data.noteId.startsWith("_options") || node.data.noteId.startsWith("_help")) {
                         return false;
                     } else if (node.data.noteId === hoistedNoteService.getHoistedNoteId()) {
                         // The hoisted note is the tree root, so it has no visible siblings to drop before/after.
@@ -583,6 +526,9 @@ export default class NoteTreeWidget extends NoteContextAwareWidget {
                         const importService = await import("../services/import.js");
 
                         importService.uploadFiles("notes", node.data.noteId, files, {
+                            // Nothing was chosen here the way the import dialog makes a user choose, so
+                            // let the importer recognize an archive it knows (an Obsidian vault).
+                            format: "auto",
                             safeImport: true,
                             shrinkImages: true,
                             textImportedAsText: true,
@@ -601,6 +547,12 @@ export default class NoteTreeWidget extends NoteContextAwareWidget {
                             return;
                         }
 
+                        // Help pages are virtual notes, which the server never moves.
+                        if (notes.some((note) => note.noteId?.startsWith("_help"))) {
+                            toastService.showError(t("note_tree.dropping-not-allowed"));
+                            return;
+                        }
+
                         // This function MUST be defined to enable dropping of items on the tree.
                         // data.hitMode is 'before', 'after', or 'over'.
 
@@ -608,12 +560,18 @@ export default class NoteTreeWidget extends NoteContextAwareWidget {
                             .map((note) => note.branchId)
                             .filter((branchId) => branchId) as string[];
 
-                        if (data.hitMode === "before") {
+                        // The marker for "after" an expanded note sits above its first child, so the
+                        // drop goes there rather than to the note's next sibling.
+                        const firstChild = data.hitMode === "after" ? firstChildBelow(node) : undefined;
+
+                        if (firstChild) {
+                            branchService.moveBeforeBranch(selectedBranchIds, firstChild.data.branchId);
+                        } else if (data.hitMode === "before") {
                             branchService.moveBeforeBranch(selectedBranchIds, node.data.branchId);
                         } else if (data.hitMode === "after") {
                             branchService.moveAfterBranch(selectedBranchIds, node.data.branchId);
                         } else if (data.hitMode === "over") {
-                            branchService.moveToParentNote(selectedBranchIds, node.data.branchId, this.componentId);
+                            branchService.moveToParentNote(selectedBranchIds, node.data.branchId, this.componentId, treeService.getNotePath(node));
                         } else {
                             throw new Error(`Unknown hitMode '${data.hitMode}'`);
                         }
@@ -659,13 +617,13 @@ export default class NoteTreeWidget extends NoteContextAwareWidget {
             clones: {
                 highlightActiveClones: true
             },
-            enhanceTitle: buildEnhanceTitle(),
+            enhanceTitle: buildEnhanceTitle(this.reminderStatuses),
             // this is done to automatically lazy load all expanded notes after tree load
             loadChildren: (event, data) => {
                 data.node.visit((subNode) => {
-                    // Load all lazy/unloaded child nodes
-                    // (which will trigger `loadChildren` recursively)
-                    if (subNode.isUndefined() && subNode.isExpanded()) {
+                    // Load all lazy/unloaded expanded folders (which triggers `loadChildren` recursively).
+                    // A branch can stay expanded on a note that no longer shows children.
+                    if (subNode.isFolder() && subNode.isUndefined() && subNode.isExpanded()) {
                         subNode.load();
                     }
                 });
@@ -732,6 +690,10 @@ export default class NoteTreeWidget extends NoteContextAwareWidget {
         let touchStart;
 
         this.tree = $.ui.fancytree.getTree(this.$tree);
+        if (this.focusesOnBuild && this.tree) {
+            this.focusesOnBuild = false;
+            void this.focusTreeEvent();
+        }
     }
 
     showContextMenu(e: PointerEvent | JQuery.TouchStartEvent | JQuery.ContextMenuEvent) {
@@ -816,14 +778,12 @@ export default class NoteTreeWidget extends NoteContextAwareWidget {
             return;
         }
 
-        const title = `${branch.prefix ? `${branch.prefix} - ` : ""}${note.title}`;
-
         node.data.isProtected = note.isProtected;
         node.data.noteType = note.type;
         node.folder = note.isFolder();
         node.icon = note.getIcon();
         node.extraClasses = this.getExtraClasses(note);
-        node.title = utils.escapeHtml(title);
+        node.title = this.getTitleHtml(note, branch);
 
         if (node.isExpanded() !== branch.isExpanded) {
             await node.setExpanded(branch.isExpanded, { noEvents: true, noAnimation: true });
@@ -840,8 +800,6 @@ export default class NoteTreeWidget extends NoteContextAwareWidget {
             return null;
         }
 
-        const title = `${branch.prefix ? `${branch.prefix} - ` : ""}${note.title}`;
-
         const isFolder = note.isFolder();
 
         const node: Fancytree.FancytreeNewNode = {
@@ -850,7 +808,7 @@ export default class NoteTreeWidget extends NoteContextAwareWidget {
             branchId: branch.branchId,
             isProtected: note.isProtected,
             noteType: note.type,
-            title: utils.escapeHtml(title),
+            title: this.getTitleHtml(note, branch),
             extraClasses: this.getExtraClasses(note),
             icon: note.getIcon(),
             refKey: note.noteId,
@@ -868,6 +826,14 @@ export default class NoteTreeWidget extends NoteContextAwareWidget {
         return node;
     }
 
+    getTitleHtml(note: FNote, branch: FBranch) {
+        const title = note.isContentAvailable()
+            ? utils.escapeHtml(note.title)
+            : `<span class="protected-title">${t("protected_session.locked_note_title")}</span>`;
+
+        return branch.prefix ? `${utils.escapeHtml(branch.prefix)} - ${title}` : title;
+    }
+
     getExtraClasses(note: FNote) {
         utils.assertArguments(note);
 
@@ -881,16 +847,8 @@ export default class NoteTreeWidget extends NoteContextAwareWidget {
             extraClasses.push("shared");
         }
 
-        if (note.getParentNoteIds().length > 1) {
-            const realClones = note
-                .getParentNoteIds()
-                .map((noteId: string) => froca.notes[noteId])
-                .filter((note: FNote) => !!note)
-                .filter((note: FNote) => !["_share", "_lbBookmarks"].includes(note.noteId) && note.type !== "search");
-
-            if (realClones.length > 1) {
-                extraClasses.push("multiple-parents");
-            }
+        if (note.getRealParentNotes().length > 1) {
+            extraClasses.push("multiple-parents");
         }
 
         const cssClass = note.getCssClass();
@@ -1018,6 +976,12 @@ export default class NoteTreeWidget extends NoteContextAwareWidget {
     }
 
     async focusTreeEvent() {
+        // The tree is built once froca has the notes; `initFancyTree()` focuses it then.
+        if (!this.tree) {
+            this.focusesOnBuild = true;
+            return;
+        }
+
         this.tree.$container.focus();
         this.tree.setFocus(true);
     }
@@ -1151,7 +1115,7 @@ export default class NoteTreeWidget extends NoteContextAwareWidget {
 
     async refresh() {
         this.toggleInt(this.isEnabled());
-        this.$treeSettingsPopup.hide();
+        this.toggleSettings(false);
 
         this.activityDetected();
 
@@ -1192,6 +1156,11 @@ export default class NoteTreeWidget extends NoteContextAwareWidget {
                     setTimeout(() => {
                         this.tree.options.activeVisible = true;
                     }, 0);
+                } else if (!oldActiveNode) {
+                    // `setActive()` scrolls with an animation, which on the tree's first activation
+                    // slides the freshly painted tree down from its top. Scrolling at once, in the
+                    // same task, leaves it nothing to animate.
+                    void newActiveNode.scrollIntoView(false);
                 }
 
                 newActiveNode.setActive(true, {
@@ -1271,6 +1240,15 @@ export default class NoteTreeWidget extends NoteContextAwareWidget {
     async entitiesReloadedEvent({ loadResults }: EventData<"entitiesReloaded">) {
         this.activityDetected();
 
+        if (loadResults.isOptionReloaded("treeDensity")) {
+            this.applyDensity();
+        }
+
+        if (loadResults.isOptionReloaded("reminderTimeZone")
+            || loadResults.isOptionReloaded("reminderAllDayTime")) {
+            this.refreshReminderIcons();
+        }
+
         if (loadResults.isEmptyForTree()) {
             return;
         }
@@ -1291,7 +1269,8 @@ export default class NoteTreeWidget extends NoteContextAwareWidget {
 
         for (const noteId of loadResults.getNoteIds()) {
             const contentReloaded = loadResults.isNoteContentReloaded(noteId);
-            if (contentReloaded && !loadResults.isNoteReloaded(noteId, contentReloaded.componentId)) {
+            if (contentReloaded && !loadResults.isNoteReloaded(noteId, contentReloaded.componentId)
+                    && !loadResults.hasNotePropertiesChanged(noteId)) {
                 // Only the note content was reloaded, not the note itself. This would cause a redundant update on every few seconds while editing a note.
                 continue;
             }
@@ -1315,7 +1294,10 @@ export default class NoteTreeWidget extends NoteContextAwareWidget {
 
     #processAttributeRows(attributeRows: AttributeRow[], refreshCtx: RefreshContext) {
         for (const attrRow of attributeRows) {
-            const dirtyingLabels = ["iconClass", "cssClass", "workspace", "workspaceIconClass", "color"];
+            // `geolocation`, `mapPosition` and `startDate` decide the icon of a note that has none
+            // of its own (see getNoteIcon).
+            const dirtyingLabels = ["iconClass", "cssClass", "workspace", "workspaceIconClass",
+                "color", GEO_LOCATION_ATTRIBUTE, MAP_POSITION_ATTRIBUTE, "startDate"];
 
             if (attrRow.type === "label" && dirtyingLabels.includes(attrRow.name ?? "") && attrRow.noteId) {
                 if (attrRow.isInheritable) {
@@ -1345,7 +1327,46 @@ export default class NoteTreeWidget extends NoteContextAwareWidget {
                     // then it is assumed to be "contained" in the note and thus does not have to be displayed in the tree)
                     refreshCtx.noteIdsToReload.add(attrRow.noteId);
                 }
+            } else if (attrRow.type === "label" && attrRow.noteId) {
+                addReminderRefreshes(attrRow.noteId, attrRow, refreshCtx);
             }
+        }
+    }
+
+    /** Reads again the reminder status of the notes whose status can have changed. */
+    reminderStatusChangedEvent({ noteIds }: EventData<"reminderStatusChanged">) {
+        if (noteIds === null) {
+            this.refreshReminderIcons();
+            return;
+        }
+        if (!this.tree) {
+            return;
+        }
+        for (const node of noteIds.flatMap((noteId) => this.getNodesByNoteId(noteId))) {
+            this.refreshReminderIcon(node);
+        }
+    }
+
+    /** Reads again the reminder status of the notes that a `#reminder` or a `#due` reaches. */
+    private refreshReminderIcons() {
+        if (!this.tree) {
+            return;
+        }
+        this.tree.visit((node) => {
+            if (hasReminder(froca.getNoteFromCache(node.data.noteId))) {
+                this.refreshReminderIcon(node);
+            }
+        });
+    }
+
+    /** Reads the status of the node's reminder icon again, or renders a title without one. */
+    private refreshReminderIcon(node: Fancytree.FancytreeNode) {
+        const indicator = node.span?.querySelector<HTMLElement>(
+            ".fancytree-title .reminder-indicator");
+        if (indicator) {
+            void readReminderStatus(node.data.noteId, indicator, this.reminderStatuses);
+        } else {
+            node.renderTitle();
         }
     }
 
@@ -1371,7 +1392,10 @@ export default class NoteTreeWidget extends NoteContextAwareWidget {
                 for (const node of this.getNodesByBranch(branchRow)) {
                     if (node.isActive()) {
                         if (allBranchesDeleted) {
-                            const newActiveNode = node.getNextSibling() || node.getPrevSibling() || node.getParent();
+                            // `_hidden` stays in the tree under root, hidden only by CSS.
+                            const newActiveNode = [
+                                node.getNextSibling(), node.getPrevSibling(), node.getParent()
+                            ].find((candidate) => candidate && candidate.data.noteId !== "_hidden");
 
                             if (newActiveNode) {
                                 newActiveNode.setActive(true, { noEvents: true, noFocus: true });
@@ -1505,7 +1529,10 @@ export default class NoteTreeWidget extends NoteContextAwareWidget {
             return;
         }
 
-        let node: Fancytree.FancytreeNode | null | undefined = await this.expandToNote(activeNotePath, false);
+        // An active note that stayed in place keeps its ancestors as the user left them;
+        // only a moved one is revealed under its new parent.
+        const follow = this.treeScrollFollowNavigation && !!movedActiveNode;
+        let node: Fancytree.FancytreeNode | null | undefined = await this.getNodeFromPath(activeNotePath, follow, false);
 
         if (node && node.data.noteId !== treeService.getNoteIdFromUrl(activeNotePath)) {
             // if the active note has been moved elsewhere then it won't be found by the path,
@@ -1529,7 +1556,14 @@ export default class NoteTreeWidget extends NoteContextAwareWidget {
             this.tree.$container.focus();
         }
 
-        await node.setActive(true, { noEvents: true, noFocus: !activeNodeFocused });
+        // fancytree's `activeVisible` expands the ancestors of a node it activates.
+        const prevActiveVisible = this.tree.options.activeVisible;
+        this.tree.options.activeVisible = follow;
+        try {
+            await node.setActive(true, { noEvents: true, noFocus: !activeNodeFocused });
+        } finally {
+            this.tree.options.activeVisible = prevActiveVisible;
+        }
     }
 
     sortChildren(node: Fancytree.FancytreeNode) {
@@ -1741,7 +1775,7 @@ export default class NoteTreeWidget extends NoteContextAwareWidget {
         const toNode = node.getPrevSibling();
 
         if (toNode !== null) {
-            branchService.moveToParentNote([node.data.branchId], toNode.data.branchId, this.componentId);
+            branchService.moveToParentNote([node.data.branchId], toNode.data.branchId, this.componentId, treeService.getNotePath(toNode));
         }
     }
 
@@ -1861,12 +1895,24 @@ export default class NoteTreeWidget extends NoteContextAwareWidget {
 
         await ws.waitForMaxKnownEntityChangeId();
 
-        appContext.tabManager.getActiveContext()?.setNote(resp.note.noteId);
+        const { noteContext, opts } = this.getNavigationTarget();
+        await noteContext?.setNote(resp.note.noteId, opts);
+    }
+
+    /** Returns the tree's own note context (or the active one), with `keepActiveDialog` set when they differ. */
+    private getNavigationTarget() {
+        const activeContext = appContext.tabManager.getActiveContext();
+        const noteContext = this.noteContext ?? activeContext;
+        const opts: SetNoteOpts = {};
+        if (noteContext && noteContext !== activeContext) {
+            opts.keepActiveDialog = true;
+        }
+        return { noteContext, opts };
     }
 
 }
 
-function buildEnhanceTitle() {
+function buildEnhanceTitle(reminderStatuses: Map<string, NoteReminderStatus>) {
     const createChildTemplate = document.createElement("span");
     createChildTemplate.className = "tree-item-button tn-icon add-note-button bx bx-plus";
     createChildTemplate.title = t("note_tree.create-child-note");
@@ -1887,7 +1933,8 @@ function buildEnhanceTitle() {
         const note = froca.getNoteFromCache(node.data.noteId);
         if (!note) return;
 
-        const activeNoteContext = appContext.tabManager.getActiveContext();
+        // The tree can be built before `desktop.ts` creates the tab manager, which restores the tabs.
+        const activeNoteContext = appContext.tabManager?.getActiveContext();
 
         const $span = $(node.span);
 
@@ -1935,19 +1982,9 @@ function buildEnhanceTitle() {
         }
 
         // Add clone indicator with tooltip if note has multiple parents
-        const parentNotes = note.getParentNotes();
-        const realParents: FNote[] = [];
-        for (const parent of parentNotes) {
-            if (parent.noteId !== "_share" && parent.noteId !== "_lbBookmarks" && parent.type !== "search") {
-                realParents.push(parent);
-            }
-        }
-
+        const realParents = note.getRealParentNotes();
         if (realParents.length > 1) {
-            const parentTitles = realParents.map((p) => p.title).join(", ");
-            const tooltipText = realParents.length === 2
-                ? t("note_tree.clone-indicator-tooltip-single", { parent: realParents[1].title })
-                : t("note_tree.clone-indicator-tooltip", { count: realParents.length, parents: parentTitles });
+            const tooltipText = treeService.getCloneIndicatorTooltip(realParents);
 
             const $cloneIndicator = $(`<span class="note-indicator-icon clone-indicator"></span>`);
             $cloneIndicator.attr("title", tooltipText);
@@ -1974,7 +2011,153 @@ function buildEnhanceTitle() {
             $badge.attr("title", t("note_tree.subtree-hidden-tooltip", { count }));
             $span.append($badge);
         }
+
+        if (hasReminder(note)) {
+            await addReminderIndicator(node, reminderStatuses);
+        }
     };
+}
+
+/** Whether a label that defines a reminder of any class reaches the note. */
+function hasReminder(note: FNote | null | undefined) {
+    return !!note && hasReminderFlag((name) => note.hasLabel(name));
+}
+
+/**
+ * Adds the notes whose reminder icon a changed label of `noteId` can change: the note and the notes
+ * that take its labels through a `template` or `inherit` relation. That is the case for
+ * `#reminder`, `#due` and their parameters, or any label while one of these notes has a reminder.
+ * A note whose children take the label is reloaded, the others are updated.
+ */
+function addReminderRefreshes(
+    noteId: string, { name, isInheritable }: AttributeRow, refreshCtx: RefreshContext
+) {
+    const reach = getLabelReach(noteId, !!isInheritable);
+    if (!(name && isReminderGrantLabel(name))
+        && ![ ...reach.keys() ].some((id) => hasReminder(froca.getNoteFromCache(id)))) {
+        return;
+    }
+    for (const [ id, reachesChildren ] of reach) {
+        (reachesChildren ? refreshCtx.noteIdsToReload : refreshCtx.noteIdsToUpdate).add(id);
+    }
+}
+
+/**
+ * The notes that take the labels of `noteId`, the note included, each with whether its children
+ * take them too: through an inheritable label, or an inheritable `template` or `inherit` relation.
+ */
+function getLabelReach(noteId: string, isInheritable: boolean) {
+    const reach = new Map([ [ noteId, isInheritable ] ]);
+    const queue = [ noteId ];
+    for (let current = queue.pop(); current; current = queue.pop()) {
+        for (const relation of froca.getNoteFromCache(current)?.getTargetRelations() ?? []) {
+            if (relation.name !== "template" && relation.name !== "inherit") {
+                continue;
+            }
+            if (!reach.has(relation.noteId)) {
+                queue.push(relation.noteId);
+            }
+            reach.set(relation.noteId,
+                !!reach.get(relation.noteId) || isInheritable || relation.isInheritable);
+        }
+    }
+    return reach;
+}
+
+/**
+ * Adds the reminder icon after the title of a node whose note has a reminder, in the render of the
+ * row, since a later insertion costs a restyle of its own. Until its read answers, the icon shows
+ * the last status read for the note, or stays hidden.
+ */
+async function addReminderIndicator(
+    node: Fancytree.FancytreeNode, statuses: Map<string, NoteReminderStatus>
+) {
+    const { noteId } = node.data;
+    const indicator = document.createElement("span");
+    showReminderStatus(indicator, statuses.get(noteId));
+    node.span.querySelector(".fancytree-title")?.append(indicator);
+    await readReminderStatus(noteId, indicator, statuses);
+}
+
+/**
+ * Reads the status of the note's reminders into its icon and into `statuses`. A note without a
+ * status loses the icon; a failed read leaves the icon as it is.
+ */
+async function readReminderStatus(
+    noteId: string, indicator: HTMLElement, statuses: Map<string, NoteReminderStatus>
+) {
+    const { getReminderStatus } = await loadReminders();
+    let status: NoteReminderStatus | null;
+    try {
+        status = await getReminderStatus(noteId);
+    } catch {
+        return;
+    }
+    if (!status) {
+        statuses.delete(noteId);
+        indicator.remove();
+        return;
+    }
+    statuses.set(noteId, status);
+    showReminderStatus(indicator, status);
+}
+
+let remindersLoad: Promise<typeof import("../services/reminders.js")> | undefined;
+
+/**
+ * Loads the reminder service once for all rows, as each `import()` of a built app searches the
+ * document for its preloads. A failed load is tried again on the next call.
+ */
+function loadReminders() {
+    remindersLoad ??= import("../services/reminders.js").catch((err: unknown) => {
+        remindersLoad = undefined;
+        throw err;
+    });
+    return remindersLoad;
+}
+
+/** Gives the icon the class and the tooltip of `status`; without a status, the icon is hidden. */
+function showReminderStatus(indicator: HTMLElement, status: NoteReminderStatus | undefined) {
+    const state = status?.status ?? "pending";
+    indicator.className = `note-indicator-icon reminder-indicator reminder-${state}`;
+    if (status) {
+        indicator.title = status.tooltip;
+    }
+}
+
+/**
+ * Tells the drop marker how far it sits from the boundary between two rows, in pixels.
+ *
+ * dnd5 anchors the marker on the target *title* — its bottom edge for "after", its top edge for
+ * "before" — and those are half the row's spare height either side of the boundary the note
+ * actually lands on. Left alone, dropping between two notes draws the line in one of two places
+ * depending on which of them the pointer is over.
+ *
+ * Measured rather than written down: the distance is the row height less the title's line box, and
+ * both follow whichever family and size the tree font names.
+ */
+export function publishDropMarkerShift(node: Fancytree.FancytreeNode) {
+    const row = node.span;
+    const title = row?.querySelector(".fancytree-title");
+    if (!row || !title) {
+        return;
+    }
+
+    const shift = (row.getBoundingClientRect().height - title.getBoundingClientRect().height) / 2;
+    // On the body, since the marker is parented there and custom properties inherit; it is also
+    // created lazily, so it cannot be relied on to exist when the first note is dragged over.
+    document.body.style.setProperty("--tree-drop-marker-shift", `${shift}px`);
+
+    // A drop "after" an expanded note lands before its first child, so the line starts at that
+    // child's indent, as it does when the pointer is over the child itself.
+    const childTitle = firstChildBelow(node)?.span?.querySelector(".fancytree-title");
+    const indent = childTitle ? childTitle.getBoundingClientRect().left - title.getBoundingClientRect().left : 0;
+    document.body.style.setProperty("--tree-drop-marker-indent", `${indent}px`);
+}
+
+/** The child that a drop "after" `node` goes before, which is its first child while it is expanded. */
+function firstChildBelow(node: Fancytree.FancytreeNode) {
+    return node.isExpanded() ? node.children?.[0] : undefined;
 }
 
 type ScrollIntoViewFn = (this: Fancytree.FancytreeNode, effects?: boolean | object, options?: object) => JQueryPromise<unknown>;

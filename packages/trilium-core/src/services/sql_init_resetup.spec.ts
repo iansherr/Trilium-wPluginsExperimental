@@ -1,6 +1,18 @@
 import { describe, expect, it } from "vitest";
 
 import * as cls from "./context.js";
+import {
+    appendPushHold,
+    readPushHolds,
+    readServerHolds,
+    writeServerHolds
+} from "./reminders/local_records.js";
+import {
+    enterSetupMode,
+    hasExistingData,
+    isSetupRequested,
+    leaveSetupMode
+} from "./setup_mode.js";
 import { getSql } from "./sql/index.js";
 import sqlInit from "./sql_init.js";
 
@@ -23,8 +35,9 @@ describe("createDatabaseForSync on a partially set-up database", () => {
         const sql = getSql();
 
         // Turn the (initialized) fixture into the failed-setup state: schema + data
-        // present, but the initial sync never converged.
+        // present, but the initial sync never converged, so the database was never opened.
         sql.execute("UPDATE options SET value = 'false' WHERE name = 'initialized'");
+        sql.execute("DELETE FROM options WHERE name = 'zoomFactor'");
         expect(sqlInit.schemaExists()).toBe(true);
         expect(sqlInit.isDbInitialized()).toBe(false);
         const staleNoteCount = sql.getValue<number>("SELECT COUNT(*) FROM notes") ?? 0;
@@ -57,6 +70,7 @@ describe("createDatabaseForSync on a partially set-up database", () => {
 
         // Failed-setup state again, with a marker row standing in for partially pulled data.
         sql.execute("UPDATE options SET value = 'false' WHERE name = 'initialized'");
+        sql.execute("DELETE FROM options WHERE name = 'zoomFactor'");
         sql.execute(/*sql*/`INSERT INTO notes (noteId, title, type, mime, isProtected, isDeleted, dateCreated, dateModified, utcDateCreated, utcDateModified)
             VALUES ('stalePulled1', 'stale', 'text', 'text/html', 0, 0, '2026-07-18', '2026-07-18', '2026-07-18', '2026-07-18')`);
         expect(sqlInit.schemaExists()).toBe(true);
@@ -118,6 +132,47 @@ describe("createDatabaseForSync on a virgin database", () => {
             /*sql*/`SELECT entityName, entityId FROM entity_changes WHERE isSynced = 1`
         );
         expect(staged).toEqual([]);
+    });
+
+    it("takes the holds of reminders that sync writes before the first start", async () => {
+        wipeToVirginDatabase();
+        await cls.init(() => sqlInit.createDatabaseForSync([], "http://sync-server:8080"));
+
+        // A pushed batch on a new sync target, and the list of a pull on a new client.
+        cls.init(() => {
+            appendPushHold({ instanceId: "pusher", position: 1, endMs: 1, noteIds: [ "noteA" ] });
+            writeServerHolds({ serverInstanceId: "server", version: "v1", ends: new Map() });
+        });
+        expect(readPushHolds().map(({ noteIds }) => noteIds)).toEqual([ [ "noteA" ] ]);
+        expect(readServerHolds()?.version).toBe("v1");
+    });
+});
+
+/**
+ * The instance that reaches `createInitialDatabase` through the wizard rather than on a first run.
+ *
+ * It was sent there by a `setup.json` marker, and until that is answered it goes on reporting that
+ * it has nothing to open — which is the whole point of setup mode, and is what keeps the database
+ * closed and every uninitialized-only guard in force. This path does not go through
+ * `setDbAsInitialized`, where every other path answers the marker, so it has to answer it itself.
+ * Left standing, the window that opens next comes up as the wizard all over again.
+ */
+describe("creating a document for an instance that was sent to the setup wizard", () => {
+    it("leaves setup mode, so the instance stops answering as one with nothing to open", async () => {
+        wipeToVirginDatabase();
+        enterSetupMode({ lang: "en" });
+
+        try {
+            expect(sqlInit.isDbInitialized()).toBe(false);
+
+            await cls.init(() => sqlInit.createInitialDatabase(true, "en"));
+
+            expect(isSetupRequested()).toBe(false);
+            expect(hasExistingData()).toBe(false);
+            expect(sqlInit.isDbInitialized()).toBe(true);
+        } finally {
+            leaveSetupMode();
+        }
     });
 });
 

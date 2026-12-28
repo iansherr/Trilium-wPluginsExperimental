@@ -1,4 +1,5 @@
-import { promotedAttributeDefinitionParser } from "@triliumnext/commons";
+import { isReminderServiceLabel } from "@triliumnext/commons/src/lib/builtin_attributes.js";
+import promotedAttributeDefinitionParser from "@triliumnext/commons/src/lib/promoted_attribute_definition_parser.js";
 
 import type { Froca } from "../services/froca-interface.js";
 
@@ -67,15 +68,7 @@ class FAttribute {
     }
 
     get isAutoLink() {
-        if (this.type === "relation") {
-            return ["internalLink", "imageLink", "relationMapLink", "includeNoteLink"].includes(this.name);
-        }
-
-        if (this.type === "label") {
-            return this.name === "internalBookmark";
-        }
-
-        return false;
+        return isAutoLinkAttribute(this.type, this.name);
     }
 
     get toString() {
@@ -102,7 +95,7 @@ class FAttribute {
     }
 }
 
-const DEFINITION_PREFIXES = [ "label:", "relation:" ];
+export const DEFINITION_PREFIXES = [ "label:", "relation:" ];
 
 /**
  * A definition needs an attribute name after its prefix: `#label:` on its own defines nothing, so it
@@ -110,6 +103,20 @@ const DEFINITION_PREFIXES = [ "label:", "relation:" ];
  */
 export function isDefinitionName(name: string) {
     return DEFINITION_PREFIXES.some((prefix) => name.startsWith(prefix) && name.length > prefix.length);
+}
+
+/**
+ * Whether an attribute is one Trilium maintains, from a note's links or for reminders, rather than
+ * one the user set.
+ */
+export function isAutoLinkAttribute(type: string, name: string) {
+    if (isReminderServiceLabel(name)) {
+        return true;
+    }
+    if (type === "relation") {
+        return [ "internalLink", "imageLink", "relationMapLink", "includeNoteLink" ].includes(name);
+    }
+    return type === "label" && name === "internalBookmark";
 }
 
 export default FAttribute;

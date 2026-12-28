@@ -11,8 +11,26 @@
         margin-bottom: 1rem;
     }
 
+    .no-items {
+        word-break: break-word;
+        text-align: left;
+    }
+
     .tn-card:last-child {
         margin-bottom: 0;
+    }
+
+    .tn-card.add-provider-models {
+        display: flex;
+        flex-direction: column;
+        max-height: 100%;
+
+        .tn-card-body,
+        .tn-card-section {
+            display: flex;
+            flex-direction: column;
+            min-height: 0;
+        }
     }
 
     /* The picked provider's logo introducing the connection step, following the
@@ -25,8 +43,8 @@
         color: var(--muted-text-color);
         opacity: 0.6;
 
-        .masked-icon {
-            --masked-icon-size: 80px;
+        .tn-icon {
+            font-size: 80px;
         }
     }
 

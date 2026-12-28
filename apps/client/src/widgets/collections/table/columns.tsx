@@ -2,23 +2,40 @@ import "./columns.css";
 
 import { LabelType } from "@triliumnext/commons";
 import clsx from "clsx";
-import { JSX } from "preact";
-import { useEffect, useRef, useState } from "preact/hooks";
+import { JSX, type TargetedKeyboardEvent } from "preact";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { CellComponent, ColumnComponent, ColumnDefinition, EmptyCallback, FormatterParams, RowComponent, ValueBooleanCallback, ValueVoidCallback } from "tabulator-tables";
 
+import appContext from "../../../components/app_context.js";
 import froca from "../../../services/froca.js";
+import { t } from "../../../services/i18n.js";
+import { goToLinkExt } from "../../../services/link.js";
+import { escapeHtml, isCtrlKey } from "../../../services/utils.js";
+import { readTimeValue } from "../../../utils/date_text.js";
+import { formatTimeText } from "../../../utils/formatters.js";
 import { safeUrlHref } from "../../../utils/url.js";
 import { applyLinkScheme, asLabelValues, formatLabelDate, LabelValueChips } from "../../attribute_widgets/label_value_display.jsx";
 import LabelValueInput from "../../attribute_widgets/label_value_input.jsx";
 import MultiValueInput from "../../attribute_widgets/multi_value_input.jsx";
 import RelationValuesInput, { RelationValueChips } from "../../attribute_widgets/relation_values_input.jsx";
+import Button from "../../react/Button.jsx";
+import DateInput, { type DateInputHandle } from "../../react/DateInput.jsx";
 import { useGrowsUpwards } from "../../react/grows_upwards.js";
 import Icon from "../../react/Icon.jsx";
 import NoteAutocomplete from "../../react/NoteAutocomplete.jsx";
-import { renderReactWidget } from "../../react/react_utils.jsx";
+import { isInsideOrOwned } from "../../react/open_popups.js";
+import {
+    disposeReactWidget, renderReactWidget, renderReactWidgetAtElement
+} from "../../react/react_utils.jsx";
+import TimeInput, { type TimeInputHandle } from "../../react/TimeInput.jsx";
 import type { TableData } from "./rows.js";
 
 type ColumnType = LabelType | "relation";
+
+/** Sets a column's digits at equal widths, so that its numbers and dates line up row to row. */
+const NUMERIC_CELL_CLASS = "table-numeric-cell";
+/** Moves the header's sort arrow to the left, so that a right-aligned title ends where its cells do. */
+const RIGHT_ALIGNED_COLUMN_CLASS = "table-right-aligned-column";
 
 export interface AttributeDefinitionInformation {
     name: string;
@@ -47,32 +64,38 @@ const labelTypeMappings: Record<ColumnType, Partial<ColumnDefinition>> = {
         editor: wrapEditor(SelectEditor)
     },
     boolean: {
-        // The same chip a set of flags wears, one chip for the one value, so a column of flags
-        // reads the same whether each note holds one or several. Toggling stays Tabulator's own.
+        // A checkbox, as the promoted field shows the flag. `editor: undefined` overrides the input
+        // editor `buildColumnDefinitions` gives every column; the box sets the cell itself.
         formatter: wrapFormatter(FlagFormatter),
-        editor: "tickCross",
+        editor: undefined,
         // Values arrive as strings ("true"/"false") from stored labels but as real booleans
         // once toggled via the editor; the boolean sorter normalizes both, whereas the default
         // string sorter treats boolean `false` as empty and orders it inconsistently.
         sorter: "boolean"
     },
     date: {
-        editor: "date",
+        editor: dateTimeEditor("date"),
+        cssClass: NUMERIC_CELL_CLASS,
         // Values are stored as ISO ("YYYY-MM-DD"), which Tabulator would otherwise render as-is.
-        formatter: (cell) => formatLabelDate(cell.getValue(), false)
+        formatter: textFormatter((value) => formatLabelDate(value, false))
     },
     datetime: {
-        editor: "datetime",
-        formatter: (cell) => formatLabelDate(cell.getValue(), true)
+        editor: dateTimeEditor("datetime"),
+        cssClass: NUMERIC_CELL_CLASS,
+        formatter: textFormatter((value) => formatLabelDate(value, true))
     },
     number: {
         editor: "number",
+        cssClass: `${NUMERIC_CELL_CLASS} ${RIGHT_ALIGNED_COLUMN_CLASS}`,
+        hozAlign: "right",
+        headerHozAlign: "right",
         sorter: "number"
     },
     time: {
-        // No `format` param, so the editor stays on the stored "HH:mm" and needs no luxon — the same
-        // value, through the same native field, as the promoted attribute of this type.
-        editor: "time"
+        editor: dateTimeEditor("time"),
+        cssClass: NUMERIC_CELL_CLASS,
+        // Written as the editor's field writes it, in the formatting locale.
+        formatter: textFormatter(formatLabelTime)
     },
     url: {
         formatter: "link",
@@ -113,12 +136,38 @@ const labelTypeMappings: Record<ColumnType, Partial<ColumnDefinition>> = {
     }
 };
 
+/**
+ * A formatter that shows the text of `format` escaped, as Tabulator's `plaintext` formatter does:
+ * Tabulator writes the string of a formatter into the cell as HTML.
+ */
+function textFormatter(format: (value: unknown) => string) {
+    return (cell: CellComponent) => escapeHtml(format(cell.getValue()));
+}
+
+/** A stored time as `TimeInput` writes it, or the stored text when it is not a time. */
+function formatLabelTime(value: unknown) {
+    if (typeof value !== "string") return "";
+    const time = readTimeValue(value);
+    return time ? formatTimeText(time) : value;
+}
+
 /** The title a relation cell shows, carried in the row's data under the relation's own name. */
 function relationTitle(row: RowComponent, column: ColumnComponent): string {
     const name = (column.getField() ?? "").slice("relations.".length);
     const { relationTitles } = row.getData() as Partial<TableData>;
     return relationTitles?.[name] ?? "";
 }
+
+/**
+ * A column showing one of the note's own dates. The rows hold the dates as ISO strings, so the
+ * string sorter orders them by time.
+ */
+const noteDateColumn: Partial<ColumnDefinition> = {
+    formatter: (cell) => formatLabelDate(cell.getValue(), true),
+    sorter: "string",
+    cssClass: NUMERIC_CELL_CLASS,
+    visible: false
+};
 
 interface BuildColumnArgs {
     info: AttributeDefinitionInformation[];
@@ -139,35 +188,42 @@ interface BuildColumnArgs {
     currentSelectOptions?: (columnName: string) => string[] | undefined;
 }
 
-export function buildColumnDefinitions({ info, movableRows, existingColumnData, rowNumberHint, position, onCreateSelectOption, currentSelectOptions }: BuildColumnArgs) {
+export function buildColumnDefinitions({ info, movableRows, existingColumnData, rowNumberHint, position, onCreateSelectOption, currentSelectOptions }: BuildColumnArgs): ColumnDefinition[] {
     let columnDefs: ColumnDefinition[] = [
         {
             title: "#",
             headerSort: false,
             hozAlign: "center",
+            headerHozAlign: "center",
             resizable: false,
             frozen: true,
+            cssClass: "table-row-number",
             rowHandle: movableRows,
             width: calculateIndexColumnWidth(rowNumberHint, movableRows),
             formatter: (cell) => rowNumberFormatter(cell, movableRows)
         },
         {
             field: "noteId",
-            title: "Note ID",
+            title: t("table_view.column-note-id"),
             formatter: wrapFormatter(({ cell }) => <code>{cell.getValue()}</code>),
             visible: false
         },
         {
             field: "title",
-            title: "Title",
+            title: t("table_view.column-title"),
             editor: "input",
-            formatter: wrapFormatter(({ cell }) => {
-                const { noteId, iconClass, colorClass } = cell.getRow().getData();
-                return <span className={`reference-link ${colorClass}`} data-href={`#root/${noteId}`}>
-                    <Icon icon={iconClass} />{" "}{cell.getValue()}
-                </span>;
-            }),
+            formatter: wrapFormatter(TitleFormatter),
             width: 400
+        },
+        {
+            field: "dateCreated",
+            title: t("table_view.column-date-created"),
+            ...noteDateColumn
+        },
+        {
+            field: "dateModified",
+            title: t("table_view.column-date-modified"),
+            ...noteDateColumn
         }
     ];
 
@@ -182,7 +238,7 @@ export function buildColumnDefinitions({ info, movableRows, existingColumnData, 
 
         columnDefs.push({
             field,
-            title: title ?? name,
+            title: title || name,
             editor: "input",
             rowHandle: false,
             ...labelTypeMappings[type ?? "text"],
@@ -220,7 +276,12 @@ export function buildColumnDefinitions({ info, movableRows, existingColumnData, 
         columnDefs = restoreExistingData(columnDefs, existingColumnData, position);
     }
 
-    return columnDefs;
+    // Tabulator writes a title as HTML, both in the header and in `getHtml()`, which prints.
+    return columnDefs.map((column) => ({
+        ...column,
+        titleFormatter: "plaintext",
+        titleHtmlOutput: escapeHtml(column.title)
+    }));
 }
 
 export function restoreExistingData(newDefs: ColumnDefinition[], oldDefs: ColumnDefinition[], position?: number) {
@@ -232,7 +293,11 @@ export function restoreExistingData(newDefs: ColumnDefinition[], oldDefs: Column
         .filter(item => (item.field && newItemsByField.has(item.field!)) || item.title === "#")
         .map(oldItem => {
             const data = newItemsByField.get(oldItem.field!)!;
-            if (oldItem.resizable !== false && oldItem.width !== undefined) {
+            // Whether a column can be resized is read from the new definition: Tabulator persists
+            // only `title`, `width` and `visible`, so the stored one never carries the flag. The "#"
+            // column sizes itself to the row count's digits and must keep that width rather than the
+            // one stored when the table held fewer rows.
+            if (data.resizable !== false && oldItem.width !== undefined) {
                 data.width = oldItem.width;
             }
             if (oldItem.visible !== undefined) {
@@ -325,10 +390,82 @@ function wrapEditor(Component: (opts: EditorOpts) => JSX.Element): ((
     cancel: ValueVoidCallback,
     editorParams: {},
 ) => HTMLElement | false) {
-    return (cell, _, success, cancel, editorParams) => {
+    return (cell, onRendered, success, cancel, editorParams) => {
+        const container = new DocumentFragment();
         const elWithParams = <Component cell={cell} success={success} cancel={cancel} editorParams={editorParams} />;
-        return renderReactWidget(null, elWithParams)[0];
+        const editor = renderReactWidgetAtElement(null, elWithParams, container).children()[0];
+        onRendered(() => disposeOnRemoval(editor, container, cell.getElement()));
+        return editor;
     };
+}
+
+/**
+ * Unmounts the tree of `editor` once Tabulator takes it out of `cellElement`, which it does at the
+ * end of an edit without unmounting it, so that an open dropdown of the editor closes too.
+ */
+function disposeOnRemoval(
+    editor: HTMLElement, container: DocumentFragment, cellElement: HTMLElement
+) {
+    const observer = new MutationObserver(() => {
+        if (editor.parentElement === cellElement) return;
+        observer.disconnect();
+        disposeReactWidget(container);
+    });
+    observer.observe(cellElement, { childList: true });
+}
+
+/**
+ * A click on the title belongs to the cell's editor, which renames the note; the note opens from
+ * the button beside it instead. A read-only cell has no editor, so a click on its title opens the
+ * note. Ctrl, Shift and middle clicks follow the link as they do anywhere else.
+ */
+function TitleFormatter({ cell }: FormatterOpts) {
+    const { noteId, iconClass, colorClass } = cell.getRow().getData();
+    const href = `#root/${noteId}`;
+    const openNote = () => appContext.triggerCommand("openInPopup", { noteIdOrPath: noteId });
+
+    return (
+        <span className="table-title">
+            <span
+                className={`reference-link ${colorClass}`}
+                data-href={href}
+                onMouseDown={(e) => {
+                    // The press would focus the cell, and Tabulator opens the editor on focus.
+                    if (isCtrlKey(e) || e.shiftKey || e.button === 1) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                    }
+                }}
+                onClick={(e) => {
+                    if (isCtrlKey(e) || e.shiftKey) {
+                        e.stopPropagation();
+                        goToLinkExt(e, href);
+                    } else if (!e.currentTarget.closest(".tabulator-cell")?.classList.contains("tabulator-editable")) {
+                        openNote();
+                    }
+                }}
+                onAuxClick={(e) => {
+                    if (e.button === 1) {
+                        goToLinkExt(e, href);
+                    }
+                }}
+            >
+                <Icon icon={iconClass} />{" "}{cell.getValue()}
+            </span>
+            <span className="table-open-note">
+                <Button
+                    text={t("table_view.open-note")}
+                    icon="bx-expand-alt"
+                    kind="lowProfile"
+                    size="micro"
+                    onClick={(e) => {
+                        e.stopPropagation();
+                        openNote();
+                    }}
+                />
+            </span>
+        </span>
+    );
 }
 
 function NoteFormatter({ cell }: FormatterOpts) {
@@ -374,6 +511,96 @@ function SelectEditor({ cell, success, editorParams }: EditorOpts) {
                     onCreateOption={onCreateOption}
                 />
             </div>
+        </div>
+    );
+}
+
+/** The label types whose cells `DateTimeEditor` edits. */
+type DateTimeType = "date" | "datetime" | "time";
+
+/** The keys with which Tabulator moves the edit to the row above or scrolls the table. */
+const FIELD_KEYS = new Set([ "ArrowUp", "Home", "End" ]);
+
+function dateTimeEditor(type: DateTimeType) {
+    return wrapEditor((opts) => <DateTimeEditor {...opts} type={type} />);
+}
+
+/**
+ * Edits a date, date & time or time cell through `DateInput` or `TimeInput`, as the promoted
+ * attributes do. It stands over its cell, as `SelectEditor` does, as wide as the column, so that
+ * the message of the field has room under it.
+ *
+ * The field reports only a changed value, so the editor ends the edit without one on Enter and when
+ * the focus leaves the editor and its dropdown. Tab keeps text that is not valid, with its message.
+ */
+function DateTimeEditor({ cell, success, cancel, type }: EditorOpts & { type: DateTimeType }) {
+    const containerRef = useRef<HTMLDivElement>(null);
+    const dateInputRef = useRef<DateInputHandle>(null);
+    const timeInputRef = useRef<TimeInputHandle>(null);
+    const [ value, setValue ] = useState(() => {
+        const cellValue = cell.getValue();
+        return typeof cellValue === "string" ? cellValue : "";
+    });
+    const growsUpwards = useGrowsUpwards(containerRef);
+    const getField = () => dateInputRef.current ?? timeInputRef.current;
+
+    useEffect(() => getField()?.focus(), []);
+
+    useLayoutEffect(() => {
+        const editor = containerRef.current;
+        /* v8 ignore next -- @preserve: the ref is attached by the time this layout effect runs */
+        if (!editor) return;
+        // Runs after the `focusout` of the field, which commits a changed value.
+        const onFocusOut = (e: FocusEvent) => {
+            if (!isInsideOrOwned(editor, e.relatedTarget) && document.hasFocus()) cancel(e);
+        };
+        editor.addEventListener("focusout", onFocusOut);
+        return () => editor.removeEventListener("focusout", onFocusOut);
+    }, [ cancel ]);
+
+    function onKeyDown(e: TargetedKeyboardEvent<HTMLInputElement>) {
+        if (e.isComposing) return;
+        if (FIELD_KEYS.has(e.key)) {
+            e.stopPropagation();
+        } else if (e.key === "Escape") {
+            // One Escape ends the edit of the cell, as in the editors of Tabulator.
+            e.preventDefault();
+            e.stopPropagation();
+            cancel(e);
+        } else if (e.key === "Tab" && !getField()?.check().isValid) {
+            // Tabulator would move the edit to the next cell and drop the text.
+            e.preventDefault();
+            e.stopPropagation();
+            getField()?.commit();
+        }
+    }
+
+    const fieldProps = {
+        value,
+        onChange(newValue: string | null) {
+            setValue(newValue ?? "");
+            success(newValue ?? "");
+        },
+        inputProps: { onKeyDown }
+    };
+
+    return (
+        <div
+            ref={containerRef}
+            className={clsx("table-values-editor table-date-time-editor",
+                growsUpwards && "grows-upwards")}
+            onKeyDown={(e) => {
+                // The field has committed; after a changed value, Tabulator ignores the cancel.
+                if (e.key === "Enter" && !e.defaultPrevented && !e.isComposing) cancel(e);
+            }}
+        >
+            {type === "time" ? (
+                <TimeInput {...fieldProps} timeInputRef={timeInputRef} />
+            ) : (
+                <DateInput
+                    {...fieldProps} hasTime={type === "datetime"} dateInputRef={dateInputRef}
+                />
+            )}
         </div>
     );
 }
@@ -544,15 +771,31 @@ function ColorFormatter({ cell }: FormatterOpts) {
     return <LabelValueChips values={[ color ]} labelType="color" />;
 }
 
-/** A flag cell as the chip a set of flags shows, with an unset cell holding no chip at all. */
+/** A flag cell as a checkbox, unticked for a note without the label. */
 function FlagFormatter({ cell }: FormatterOpts) {
     const value = cell.getValue();
-    // A stored label arrives as the text "true"/"false", but one just toggled through the tickCross
-    // editor is a real boolean; the chip reads the stored spelling of either.
-    const flag = typeof value === "boolean" ? String(value) : value;
-    if (typeof flag !== "string" || !flag) return <span />;
+    // A stored label arrives as the text "true"/"false", but one just set from the box is a real
+    // boolean. A note without the label reads as false, as the promoted checkbox shows it unticked.
+    const isSet = value === true || value === "true";
+    const definition = cell.getColumn().getDefinition();
+    const isEditable = definition.editable !== false;
 
-    return <LabelValueChips values={[ flag ]} labelType="boolean" />;
+    // `cell.setValue()` fires `cellEdited`, which saves the label as an edit from an editor would.
+    return (
+        <label className={clsx("tn-checkbox table-flag-checkbox", !isEditable && "read-only")}>
+            <input
+                type="checkbox"
+                checked={isSet}
+                tabIndex={isEditable ? 0 : -1}
+                aria-label={definition.title}
+                aria-readonly={!isEditable}
+                onClick={(e) => {
+                    if (!isEditable) e.preventDefault();
+                }}
+                onChange={(e) => cell.setValue(e.currentTarget.checked)}
+            />
+        </label>
+    );
 }
 
 /**

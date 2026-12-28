@@ -17,8 +17,9 @@ class ZoomComponent extends Component {
                 }
             });
 
+            // A widget that zooms its own content on Ctrl+wheel cancels the event.
             window.addEventListener("wheel", (event) => {
-                if (event.ctrlKey) {
+                if (event.ctrlKey && !event.defaultPrevented) {
                     this.setZoomFactorAndSave(this.getCurrentZoom() - event.deltaY * 0.001);
                 }
             });
@@ -28,6 +29,10 @@ class ZoomComponent extends Component {
     setZoomFactor(zoomFactor: string | number) {
         const parsedZoomFactor = typeof zoomFactor !== "number" ? parseFloat(zoomFactor) : zoomFactor;
         window.electronApi?.window.setZoomFactor(parsedZoomFactor);
+
+        // The native window buttons are laid out in device-independent pixels, so they stay put
+        // while the rest of the chrome scales; re-push the theme's geometry at the new zoom.
+        void import("../services/native_window.js").then(({ syncNativeWindowWithTheme }) => syncNativeWindowWithTheme());
     }
 
     async setZoomFactorAndSave(zoomFactor: number) {

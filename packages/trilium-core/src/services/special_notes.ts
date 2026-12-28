@@ -10,31 +10,64 @@ import SearchContext from "./search/search_context.js";
 import { LBTPL_NOTE_LAUNCHER, LBTPL_CUSTOM_WIDGET, LBTPL_SPACER, LBTPL_SCRIPT } from "./hidden_subtree.js";
 import { t } from "i18next";
 import BNote from '../becca/entities/bnote.js';
-import { SaveSearchNoteResponse, SaveSqlConsoleResponse } from "@triliumnext/commons";
+import {
+    InboxTargetKind, InboxTargetResponse, LINK_SEARCH_NOTE_ID, SaveLlmChatResponse,
+    SaveSearchNoteResponse, SaveSqlConsoleResponse
+} from "@triliumnext/commons";
 
 function getInboxNote(date: string) {
+    const { note } = resolveInboxTarget();
+
+    return note ?? dateNoteService.getDayNote(date);
+}
+
+/**
+ * Decides where a quickly captured note goes. Creates nothing, unlike `getInboxNote()`, which
+ * creates the day note it falls back to. Use this to name the destination without capturing.
+ */
+function resolveInboxTarget(): { kind: InboxTargetKind; note?: BNote } {
     const workspaceNote = hoistedNoteService.getWorkspaceNote();
     if (!workspaceNote) {
         throw new Error("Unable to find workspace note");
     }
 
-    let inbox: BNote;
-
     if (!workspaceNote.isRoot()) {
-        inbox = workspaceNote.searchNoteInSubtree("#workspaceInbox");
-
-        if (!inbox) {
-            inbox = workspaceNote.searchNoteInSubtree("#inbox");
+        const workspaceInbox = workspaceNote.searchNoteInSubtree("#workspaceInbox");
+        if (workspaceInbox) {
+            return { kind: "workspaceInbox", note: workspaceInbox };
         }
 
-        if (!inbox) {
-            inbox = workspaceNote;
+        const inbox = workspaceNote.searchNoteInSubtree("#inbox");
+        if (inbox) {
+            return { kind: "inbox", note: inbox };
         }
-    } else {
-        inbox = attributeService.getNoteWithLabel("inbox") || dateNoteService.getDayNote(date);
+
+        // Capture into today's note when this workspace has its own journal.
+        if (workspaceNote.searchNoteInSubtree("#workspaceCalendarRoot")) {
+            return { kind: "dayNote" };
+        }
+
+        return { kind: "workspaceRoot", note: workspaceNote };
     }
 
-    return inbox;
+    const inbox = attributeService.getNoteWithLabel("inbox");
+    if (inbox) {
+        return { kind: "inbox", note: inbox };
+    }
+
+    // Capturing a note is not a request for a journal, so a database without one keeps the note
+    // at the top level rather than having a calendar built around it (#11034).
+    if (dateNoteService.hasCalendarRoot()) {
+        return { kind: "dayNote" };
+    }
+
+    return { kind: "root", note: workspaceNote };
+}
+
+function getInboxTarget(): InboxTargetResponse {
+    const { kind, note } = resolveInboxTarget();
+
+    return { kind, noteId: note?.noteId, title: note?.getTitleOrProtected() };
 }
 
 function createSqlConsole() {
@@ -89,6 +122,46 @@ function createSearchNote(searchString: string, ancestorNoteId: string) {
     return note;
 }
 
+/** The attributes of the link search note that a link keeps; it resets every other. */
+const LINK_SEARCH_KEPT_ATTRIBUTES = new Set([ "searchString", "keepCurrentHoisting" ]);
+
+/**
+ * Returns the one search note of links, created when missing, set to `searchString` alone. Text
+ * from outside the app reaches it, so a link replaces the previous search instead of adding a
+ * note, and the options and actions added to it before do not apply to the new search.
+ */
+function openLinkSearchNote(searchString: string, ancestorNoteId: string | undefined) {
+    const title = `${t("special_notes.search_prefix")} ${searchString}`;
+    let note = becca.notes[LINK_SEARCH_NOTE_ID] as BNote | undefined;
+    if (note) {
+        note.title = title;
+        note.save();
+    } else {
+        note = noteService.createNewNote({
+            noteId: LINK_SEARCH_NOTE_ID,
+            parentNoteId: "_search",
+            title,
+            content: "",
+            type: "search",
+            mime: "application/json",
+            ignoreForbiddenParents: true
+        }).note;
+    }
+
+    for (const attribute of note.getOwnedAttributes()) {
+        if (!LINK_SEARCH_KEPT_ATTRIBUTES.has(attribute.name)) {
+            attribute.markAsDeleted();
+        }
+    }
+    note.setLabel("searchString", searchString);
+    note.setLabel("keepCurrentHoisting");
+    if (ancestorNoteId) {
+        note.setRelation("ancestor", ancestorNoteId);
+    }
+
+    return note;
+}
+
 function getSearchHome() {
     const workspaceNote = hoistedNoteService.getWorkspaceNote();
     if (!workspaceNote) {
@@ -112,6 +185,10 @@ function saveSearchNote(searchNoteId: string) {
 
     const searchHome = getSearchHome();
 
+    if (searchNote.noteId === LINK_SEARCH_NOTE_ID) {
+        return saveLinkSearchNote(searchNote, searchHome);
+    }
+
     const result = searchNote.cloneTo(searchHome.noteId);
 
     for (const parentBranch of searchNote.getParentBranches()) {
@@ -121,6 +198,29 @@ function saveSearchNote(searchNoteId: string) {
     }
 
     return result satisfies SaveSearchNoteResponse;
+}
+
+/**
+ * Saves a copy of the link search note under `searchHome`, since the next link replaces the
+ * search of the note itself.
+ */
+function saveLinkSearchNote(linkSearchNote: BNote, searchHome: BNote): SaveSearchNoteResponse {
+    const { note, branch } = noteService.createNewNote({
+        parentNoteId: searchHome.noteId,
+        title: linkSearchNote.title,
+        content: "",
+        type: "search",
+        mime: "application/json"
+    });
+    for (const { type, name, value, isInheritable } of linkSearchNote.getOwnedAttributes()) {
+        note.addAttribute(type, name, value, isInheritable);
+    }
+
+    return {
+        success: true,
+        branchId: branch.branchId,
+        notePath: `${searchHome.getBestNotePathString()}/${note.noteId}`
+    };
 }
 
 function getMonthlyParentNoteId(rootNoteId: string, prefix: string) {
@@ -215,17 +315,13 @@ function resetLauncher(noteId: string) {
     const note = becca.getNote(noteId);
 
     if (note?.isLaunchBarConfig()) {
-        if (note) {
-            if (noteId === "_lbRoot" || noteId === "_lbMobileRoot") {
-                // deleting hoisted notes are not allowed, so we just reset the children
-                for (const childNote of note.getChildNotes()) {
-                    childNote.deleteNote();
-                }
-            } else {
-                note.deleteNote();
+        if (noteId === "_lbRoot" || noteId === "_lbMobileRoot") {
+            // deleting hoisted notes are not allowed, so we just reset the children
+            for (const childNote of note.getChildNotes()) {
+                childNote.deleteNote();
             }
         } else {
-            getLog().info(`Note ${noteId} has not been found and cannot be reset.`);
+            note.deleteNote();
         }
     } else {
         getLog().info(`Note ${noteId} is not a resettable launcher note.`);
@@ -276,13 +372,116 @@ function createOrUpdateScriptLauncherFromApi(opts: { id: string; title: string; 
     return launcherNote;
 }
 
+/**
+ * Gets the most recently modified LLM chat note.
+ * Used by sidebar chat to persist conversation across page refreshes.
+ * Returns null if no chat exists.
+ */
+function getMostRecentLlmChat() {
+    // Search for all llmChat notes and return the most recently modified
+    const results = searchService.searchNotes(
+        "note.type = llmChat",
+        new SearchContext({
+            ancestorNoteId: "_llmChat",
+            limit: 1,
+            orderBy: "utcDateModified",
+            orderDirection: "desc"
+        })
+    );
+
+    return results.length > 0 ? results[0] : null;
+}
+
+/**
+ * Gets a list of recent LLM chat notes.
+ * Used by sidebar chat history popup.
+ */
+function getRecentLlmChats(limit: number = 10) {
+    const results = searchService.searchNotes(
+        "note.type = llmChat",
+        new SearchContext({
+            ancestorNoteId: "_llmChat",
+            limit,
+            orderBy: "utcDateModified",
+            orderDirection: "desc"
+        })
+    );
+
+    return results.map(note => ({
+        noteId: note.noteId,
+        title: note.title,
+        dateModified: note.utcDateModified
+    }));
+}
+
+function createLlmChat() {
+    const { note } = noteService.createNewNote({
+        parentNoteId: getMonthlyParentNoteId("_llmChat", "llmChat"),
+        title: `${t("special_notes.llm_chat_prefix")} ${dateUtils.localNowDateTime()}`,
+        content: JSON.stringify({
+            version: 1,
+            messages: []
+        }),
+        type: "llmChat",
+        mime: "application/json"
+    });
+
+    note.setLabel("iconClass", "bx bx-message-square-dots");
+    note.setLabel("keepCurrentHoisting");
+
+    return note;
+}
+
+function getLlmChatHome() {
+    const workspaceNote = hoistedNoteService.getWorkspaceNote();
+    if (!workspaceNote) {
+        throw new Error("Unable to find workspace note");
+    }
+
+    if (!workspaceNote.isRoot()) {
+        return workspaceNote.searchNoteInSubtree("#workspaceLlmChatHome") || workspaceNote.searchNoteInSubtree("#llmChatHome") || workspaceNote;
+    }
+    const today = dateUtils.localNowDate();
+
+    return workspaceNote.searchNoteInSubtree("#llmChatHome") || dateNoteService.getDayNote(today);
+}
+
+function saveLlmChat(llmChatNoteId: string | null) {
+    if (!llmChatNoteId) {
+        throw new Error(`Missing chat note ID`);
+    }
+
+    const llmChatNote = becca.getNote(llmChatNoteId);
+    if (!llmChatNote) {
+        throw new Error(`Unable to find LLM chat note ID: ${llmChatNoteId}`);
+    }
+
+    const llmChatHome = getLlmChatHome();
+
+    const result = llmChatNote.cloneTo(llmChatHome.noteId);
+
+    for (const parentBranch of llmChatNote.getParentBranches()) {
+        if (parentBranch.parentNote?.hasAncestor("_hidden")) {
+            parentBranch.markAsDeleted();
+        }
+    }
+
+    return result satisfies SaveLlmChatResponse;
+}
+
 export default {
     getInboxNote,
+    getInboxTarget,
     createSqlConsole,
     saveSqlConsole,
     createSearchNote,
+    openLinkSearchNote,
     saveSearchNote,
     createLauncher,
     resetLauncher,
-    createOrUpdateScriptLauncherFromApi
+    createOrUpdateScriptLauncherFromApi,
+    createLlmChat,
+    getMostRecentLlmChat,
+    getRecentLlmChats,
+    saveLlmChat
 };

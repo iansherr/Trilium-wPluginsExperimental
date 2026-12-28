@@ -1,33 +1,48 @@
-import { Dispatch, StateUpdater, useEffect, useState } from "preact/hooks";
+import "./recent_changes.css";
+
+import type { RecentChangeRow } from "@triliumnext/commons";
+import type { RefObject } from "preact";
+import {
+    Dispatch, StateUpdater, useCallback, useEffect, useMemo, useRef, useState
+} from "preact/hooks";
+
 import appContext from "../../components/app_context";
 import type FNote from "../../entities/fnote";
 import dateNoteService from "../../services/date_notes";
 import dialog from "../../services/dialog";
+import froca from "../../services/froca";
+import hoisted_note from "../../services/hoisted_note";
 import { t } from "../../services/i18n";
+import link from "../../services/link";
 import server from "../../services/server";
 import toast from "../../services/toast";
+import utils from "../../services/utils";
+import ws from "../../services/ws";
+import { formatDuration } from "../../utils/formatters";
 import Dropdown from "../react/Dropdown";
 import { FormDropdownDivider, FormListItem } from "../react/FormList";
+import { useTriliumEvent } from "../react/hooks/events";
+import { useTriliumOption, useTriliumOptionInt } from "../react/hooks/options";
 import Modal from "../react/Modal";
 import NoItems from "../react/NoItems";
-import hoisted_note from "../../services/hoisted_note";
-import type { RecentChangeRow } from "@triliumnext/commons";
-import froca from "../../services/froca";
-import { formatDateTime, formatDuration } from "../../utils/formatters";
-import link from "../../services/link";
 import RawHtml from "../react/RawHtml";
-import ws from "../../services/ws";
-import { useTriliumEvent, useTriliumOptionInt } from "../react/hooks";
+import Timeline, {
+    formatTimelineGroupLabel, formatTimelineTime, getTimelineGroupKey, groupTimelineItems,
+    TIMELINE_GROUPINGS, type TimelineGrouping, TimelineGroupingItems, type TimelineItem
+} from "../react/Timeline";
 
 export default function RecentChangesDialog() {
     const [ ancestorNoteId, setAncestorNoteId ] = useState<string>();
-    const [ groupedByDate, setGroupedByDate ] = useState<Map<string, RecentChangeRow[]>>();
+    const [ recentChanges, setRecentChanges ] = useState<RecentChangeRow[]>();
     const [ refreshCounter, setRefreshCounter ] = useState(0);
     const [ shown, setShown ] = useState(false);
     const [ deletedOnly, setDeletedOnly ] = useState(false);
     const [ ancestorTitle, setAncestorTitle ] = useState<string>();
     const [ eraseAfterSeconds ] = useTriliumOptionInt("eraseEntitiesAfterTimeInSeconds");
     const [ eraseTimeScale ] = useTriliumOptionInt("eraseEntitiesAfterTimeScale");
+    const [ storedGrouping, setGrouping ] = useTriliumOption("recentChangesGrouping");
+    const grouping = TIMELINE_GROUPINGS.find((value) => value === storedGrouping) ?? "day";
+    const bodyRef = useRef<HTMLDivElement>(null);
 
     useTriliumEvent("showRecentChanges", ({ ancestorNoteId }) => {
         setAncestorNoteId(ancestorNoteId ?? hoisted_note.getHoistedNoteId());
@@ -77,24 +92,25 @@ export default function RecentChangesDialog() {
                     true
                 );
 
-                const groupedByDate = groupByDate(recentChanges);
-                setGroupedByDate(groupedByDate);
+                setRecentChanges(recentChanges);
             });
-    }, [ shown, refreshCounter, deletedOnly, ancestorNoteId ])
+    }, [ shown, refreshCounter, deletedOnly, ancestorNoteId ]);
 
     const baseTitle = deletedOnly ? t("recent_changes.deleted_notes_title") : t("recent_changes.title");
     // Null until the options have loaded, in which case the retention hint is omitted rather than
     // stating an unknown window.
     const erasePeriod = formatDuration(eraseAfterSeconds, eraseTimeScale);
+    const title = ancestorTitle
+        ? t("recent_changes.title_with_ancestor", { title: baseTitle, ancestorTitle })
+        : baseTitle;
 
     return (
         <Modal
-            title={ancestorTitle
-                ? t("recent_changes.title_with_ancestor", { title: baseTitle, ancestorTitle })
-                : baseTitle}
+            title={title}
             className={`recent-changes-dialog ${deletedOnly ? "recent-changes-dialog-view-mode-deleted-only" : "recent-changes-dialog-view-mode-all-changes"}`}
             size="lg"
             scrollable
+            bodyRef={bodyRef}
             header={
                 <Dropdown
                     className="recent-changes-actions"
@@ -103,6 +119,11 @@ export default function RecentChangesDialog() {
                     hideToggleArrow
                     noSelectButtonStyle
                 >
+                    <TimelineGroupingItems
+                        value={grouping}
+                        onChange={(value) => void setGrouping(value)}
+                    />
+                    <FormDropdownDivider />
                     <FormListItem
                         icon="bx bx-trash"
                         onClick={() => {
@@ -125,8 +146,14 @@ export default function RecentChangesDialog() {
             show={shown}
         >
             <div className="recent-changes-content">
-                {groupedByDate?.size
-                    ? <RecentChangesTimeline groupedByDate={groupedByDate} setShown={setShown} />
+                {recentChanges?.length
+                    ? <RecentChangesTimeline
+                        recentChanges={recentChanges}
+                        grouping={grouping}
+                        setShown={setShown}
+                        label={title}
+                        scrollElementRef={bodyRef}
+                    />
                     : deletedOnly
                         ? <NoItems icon="bx bx-trash-alt" text={t("recent_changes.no_deleted_notes_message")}>
                             {erasePeriod && <small>{t("recent_changes.no_deleted_notes_erasure_hint", { duration: erasePeriod })}</small>}
@@ -134,41 +161,83 @@ export default function RecentChangesDialog() {
                         : <NoItems icon="bx bx-history" text={t("recent_changes.no_changes_message")} />}
             </div>
         </Modal>
-    )
+    );
 }
 
-function RecentChangesTimeline({ groupedByDate, setShown }: { groupedByDate: Map<string, RecentChangeRow[]>, setShown: Dispatch<StateUpdater<boolean>> }) {
-    return (
-        <>
-            { Array.from(groupedByDate.entries()).map(([dateDay, dayChanges]) => {
-                const formattedDate = formatDateTime(dateDay as string, "full", "none");
+interface RecentChangesTimelineProps {
+    recentChanges: RecentChangeRow[];
+    grouping: TimelineGrouping;
+    setShown: Dispatch<StateUpdater<boolean>>;
+    label: string;
+    scrollElementRef: RefObject<HTMLElement | null>;
+}
 
-                return (
-                    <div>
-                        <b>{formattedDate}</b>
-
-                        <ul>
-                            { dayChanges.map((change) => {
-                                const isDeleted = change.current_isDeleted;
-                                const formattedTime = formatDateTime(change.date, "none", "short");
-                                const note = froca.getNoteFromCache(change.noteId);
-                                const notePath = note?.getBestNotePathString();
-
-                                return (
-                                    <li className={isDeleted ? "deleted-note" : ""}>
-                                        <span title={change.date}>{formattedTime}</span>
-                                        { notePath && !isDeleted
-                                        ? <NoteLink notePath={notePath} title={change.current_title} />
-                                        : <DeletedNoteLink change={change} setShown={setShown} /> }
-                                    </li>
-                                );
-                            })}
-                        </ul>
-                    </div>
-                );
-            })}
-        </>
+function RecentChangesTimeline({
+    recentChanges, grouping, setShown, label, scrollElementRef
+}: RecentChangesTimelineProps) {
+    const groups = useMemo(
+        () => toTimelineGroups(recentChanges, grouping),
+        [ recentChanges, grouping ]
     );
+    const renderItem = useCallback(({ data }: TimelineItem<RecentChange>) => (
+        data.notePath
+            ? <NoteLink notePath={data.notePath} title={data.change.current_title} />
+            : <DeletedNoteLink change={data.change} setShown={setShown} />
+    ), [ setShown ]);
+
+    return (
+        <Timeline
+            groups={groups}
+            renderItem={renderItem}
+            label={label}
+            headingLevel={6}
+            grouping={grouping}
+            scrollElementRef={scrollElementRef}
+            onActivate={openChange}
+        />
+    );
+}
+
+/** A change, with what its row of the timeline needs. */
+interface RecentChange {
+    change: RecentChangeRow;
+    /** The path of the note, for a change of a note that is not deleted. */
+    notePath: string | undefined;
+}
+
+/**
+ * The changes as the groups of the timeline: their days, months or years in the browser's zone,
+ * where the times are shown. A change is keyed by its note and date, and a counter for those that
+ * share both.
+ */
+export function toTimelineGroups(rows: RecentChangeRow[], grouping: TimelineGrouping) {
+    const keyCounts = new Map<string, number>();
+    const items = rows.map((change): TimelineItem<RecentChange> => {
+        const baseKey = `${change.noteId}:${change.date}`;
+        const count = keyCounts.get(baseKey) ?? 0;
+        keyCounts.set(baseKey, count + 1);
+        const isDeleted = !!change.current_isDeleted;
+        const notePath = isDeleted
+            ? undefined
+            : froca.getNoteFromCache(change.noteId)?.getBestNotePathString();
+        return {
+            key: count ? `${baseKey}:${count}` : baseKey,
+            time: formatTimelineTime(change.date, grouping),
+            timeTitle: change.date,
+            className: isDeleted ? "deleted-note" : undefined,
+            data: { change, notePath }
+        };
+    });
+    return groupTimelineItems(items,
+        ({ data }) => getTimelineGroupKey(
+            utils.formatDateISO(new Date(data.change.date)), grouping),
+        (key) => formatTimelineGroupLabel(key, grouping));
+}
+
+/** Opens the note of a row, as its link does. A deleted note has nothing to open. */
+function openChange({ data }: TimelineItem<RecentChange>, e: KeyboardEvent | MouseEvent) {
+    if (!data.notePath) return;
+    link.goToLinkExt(e instanceof MouseEvent ? e : null, `#${data.notePath}`);
 }
 
 function NoteLink({ notePath, title }: { notePath: string, title: string }) {
@@ -186,14 +255,14 @@ function NoteLink({ notePath, title }: { notePath: string, title: string }) {
 
 function DeletedNoteLink({ change, setShown }: { change: RecentChangeRow, setShown: Dispatch<StateUpdater<boolean>> }) {
     return (
-        <>
+        <span>
             {/* `data-href` (not `href`, so it stays non-navigable) carries the note id to the global
                 tooltip; the trailing `?` marks it as a note link rather than an in-page anchor.
                 `data-note-deleted` tells the tooltip to resolve it via the deleted-content route. */}
             <span className="note-title" data-href={`#${change.noteId}?`} data-note-deleted>{change.current_title}</span>
             &nbsp;
             (<a href="javascript:" onClick={() => undeleteNote(change, setShown)}>{t("recent_changes.undelete_link")}</a>)
-        </>
+        </span>
     );
 }
 
@@ -249,22 +318,4 @@ async function undeleteNote(change: RecentChangeRow, setShown: Dispatch<StateUpd
 interface UndeleteResponse {
     undeleted: boolean;
     restoredToFallbackParent: boolean;
-}
-
-function groupByDate(rows: RecentChangeRow[]) {
-    const groupedByDate = new Map<string, RecentChangeRow[]>();
-
-    for (const row of rows) {
-        const dateDay = row.date.substr(0, 10);
-
-        let dateDayArray = groupedByDate.get(dateDay);
-        if (!dateDayArray) {
-            dateDayArray = [];
-            groupedByDate.set(dateDay, dateDayArray);
-        }
-
-        dateDayArray.push(row);
-    }
-
-    return groupedByDate;
 }

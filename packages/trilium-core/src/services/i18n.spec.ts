@@ -38,6 +38,11 @@ describe("i18n service (core)", () => {
         }
     });
 
+    it("getCurrentLocale reads a missing locale option as English", () => {
+        vi.spyOn(options, "getOptionOrNull").mockReturnValue(null);
+        expect(getCurrentLocale().id).toBe("en");
+    });
+
     it("getCurrentLocale returns English when the DB is not initialized", () => {
         vi.spyOn(sql_init, "isDbInitialized").mockReturnValue(false);
         expect(getCurrentLocale().id).toBe("en");
@@ -104,6 +109,25 @@ describe("i18n service (core)", () => {
                 await i18next.changeLanguage(prevLang);
             }
         });
+    });
+
+    it("initTranslations loads the language it is handed, for a start with no database to read one from", async () => {
+        const asked: string[] = [];
+        const load = async (_i18next: unknown, locale: string) => { asked.push(locale); };
+        const previous = options.getOption("locale");
+
+        try {
+            cls.init(() => options.setOption("locale", "en"));
+
+            await initTranslations(load, "ro");
+            // Anything that is not a language this application displays leaves the document's own.
+            await initTranslations(load, "kl");
+            await initTranslations(load);
+
+            expect(asked).toEqual([ "ro", "en", "en" ]);
+        } finally {
+            cls.init(() => options.setOption("locale", previous));
+        }
     });
 
     it("initTranslations logs a fallback when the locale option is empty", async () => {

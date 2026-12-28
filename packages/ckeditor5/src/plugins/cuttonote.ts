@@ -1,5 +1,8 @@
 import scissorsIcon from '../icons/scissors.svg?raw';
 import { ButtonView, HtmlDataProcessor, Plugin } from 'ckeditor5';
+import type { ViewDocumentFragment } from 'ckeditor5';
+
+import { viewToIndentedPlainText } from './clipboard_plain_text_indent.js';
 
 export default class CutToNotePlugin extends Plugin {
 
@@ -19,32 +22,48 @@ export default class CutToNotePlugin extends Plugin {
 				tooltip: true
 			} );
 
-			// Callback executed once the image is clicked.
 			view.on('execute', () => {
-				const editorEl = this.editor.editing.view.getDomRoot();
-				const component = glob.getComponentByEl(editorEl);
-
-				component.triggerCommand('cutIntoNote');
+				this.editor.config.get('cutToNote')?.cut();
 			});
 
 			return view;
 		} );
 
 		this.editor.getSelectedHtml = () => this.getSelectedHtml();
+		this.editor.getSelectedPlainText = () => this.getSelectedPlainText();
 		this.editor.removeSelection = () => this.removeSelection();
 	}
 
 	getSelectedHtml() {
+		return this.htmlDataProcessor.toData(this.getSelectedViewFragment());
+	}
+
+	/**
+	 * Returns the selected content as plain text, through the same `viewToIndentedPlainText()` the
+	 * native copy uses for the `text/plain` clipboard flavor.
+	 */
+	getSelectedPlainText() {
+		return viewToIndentedPlainText(this.editor, this.getSelectedViewFragment());
+	}
+
+	/**
+	 * Returns the selected content as a view fragment.
+	 *
+	 * A multi-cell table selection goes through `TableSelection#getSelectionAsFragment()`, the
+	 * same crop the native table copy uses, so it serializes as a table of just the selected
+	 * cells. The downcast runs through the clipboard pipeline so editor-only list bookkeeping
+	 * (data-list-item-id) is skipped, matching what a native copy produces.
+	 */
+	private getSelectedViewFragment(): ViewDocumentFragment {
 		const model = this.editor.model;
-		const document = model.document;
+		const tableFragment = this.editor.plugins.has("TableSelection")
+			? this.editor.plugins.get("TableSelection").getSelectionAsFragment()
+			: null;
 
-		// Downcast through the clipboard pipeline so editor-only list bookkeeping
-		// (data-list-item-id) is skipped, matching what a native copy produces.
-		const content = this.editor.data.toView(model.getSelectedContent(document.selection), {
-			isClipboardPipeline: true
-		});
-
-		return this.htmlDataProcessor.toData(content);
+		return this.editor.data.toView(
+			tableFragment ?? model.getSelectedContent(model.document.selection),
+			{ isClipboardPipeline: true }
+		);
 	}
 
 	async removeSelection() {
@@ -53,14 +72,17 @@ export default class CutToNotePlugin extends Plugin {
 		model.deleteContent(model.document.selection);
 		this.editor.execute("paragraph");
 
-		const component = this.getComponent();
-
-		await component.triggerCommand('saveNoteDetailNow');
+		await this.editor.config.get('cutToNote')?.saveNow();
 	}
+}
 
-	getComponent() {
-		const editorEl = this.editor.editing.view.getDomRoot();
-
-		return glob.getComponentByEl( editorEl );
+declare module 'ckeditor5' {
+	interface EditorConfig {
+		cutToNote?: {
+			/** Moves the selection into a new child note of the note the editor holds. */
+			cut(): void;
+			/** Saves the note now, once the selection is removed, rather than after the usual delay. */
+			saveNow(): Promise<void>;
+		};
 	}
 }

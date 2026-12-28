@@ -3,14 +3,29 @@ import { describe, expect, it, vi } from "vitest";
 // i18next is not initialised here, so have t() echo the key and the interpolated count. That lets the
 // tests assert exactly which unit was chosen and what count was computed — the real logic — while
 // leaving the plural rendering itself to i18next.
-vi.mock("../services/i18n", () => ({
-    t: (key: string, opts?: { count?: number }) => `${key}|${opts?.count}`
-}));
+// `getLocaleById` is the real lookup rather than a stub — it is a find over the shared catalog, so
+// mocking it would only risk disagreeing with the locales the assertions name.
+vi.mock("../services/i18n", async () => {
+    const { LOCALES } = await import("@triliumnext/commons");
+    return {
+        t: (key: string, opts?: { count?: number }) =>
+            (opts?.count === undefined ? key : `${key}|${opts.count}`),
+        getLocaleById: (id: string | null | undefined) => LOCALES.find((l) => l.id === id) ?? null
+    };
+});
 
-import { LOCALES } from "@triliumnext/commons";
+import { LOCALES } from "@triliumnext/commons/src/lib/i18n.js";
 
 import options from "../services/options";
-import { formatDateNumeric, formatDateTime, formatDuration, normalizeLocale } from "./formatters";
+import { withTimeZone } from "../test/time_zone";
+import { getDateTextFormat } from "./date_text";
+import {
+    formatDateNumeric, formatDateText, formatDateTime, formatDateWithWeekday, formatDayName,
+    formatDuration,
+    formatMonthName, formatShortDate, formatTimeText, formatWeekdayName, formatYearName,
+    getDatePlaceholder, getDayPeriodNames, getMeasurementSystem, getTimePlaceholder,
+    isContentRightToLeft, isTwelveHourClock, resolveContentLanguage
+} from "./formatters";
 
 describe("formatters", () => {
     it("tolerates incorrect locale", () => {
@@ -29,14 +44,6 @@ describe("formatters", () => {
         expect(formatDateTime(new Date())).toBeTruthy();
         expect(formatDateTime(new Date(), "full", "none")).toBeTruthy();
         expect(formatDateTime(new Date(), "none", "full")).toBeTruthy();
-    });
-
-    it("normalizes locale", () => {
-        expect(normalizeLocale("zh_CN")).toBe("zh-CN");
-        expect(normalizeLocale("cn")).toBe("zh-CN");
-        expect(normalizeLocale("tw")).toBe("zh-TW");
-        // The default branch returns the (underscore-normalized) locale unchanged.
-        expect(normalizeLocale("en_US")).toBe("en-US");
     });
 
     it("returns an empty string for falsy dates", () => {
@@ -96,6 +103,29 @@ describe("formatters", () => {
         expect(() => formatDateTime(new Date(), "none", "none")).toThrow("Incorrect state.");
     });
 
+    it("follows a locale change rather than reusing the formatter memoized for the previous one", () => {
+        // Formatters are cached to keep collection views from rebuilding one per row. The cache is
+        // keyed on locale as well as style precisely so this keeps working: keyed on style alone, it
+        // would go on rendering the first locale's pattern after the setting changed.
+        const date = new Date(Date.UTC(2026, 0, 25, 13, 30));
+
+        options.set("formattingLocale", "en-US");
+        const american = formatDateTime(date, "short", "none");
+
+        options.set("formattingLocale", "de");
+        const german = formatDateTime(date, "short", "none");
+
+        // Compared against a formatter built on the spot, so the assertion tracks whatever patterns
+        // the environment's ICU actually carries.
+        expect(american).toBe(new Intl.DateTimeFormat("en-US", { dateStyle: "short" }).format(date));
+        expect(german).toBe(new Intl.DateTimeFormat("de", { dateStyle: "short" }).format(date));
+        expect(german).not.toBe(american);
+
+        // Back again: the first entry has to still be right, not overwritten by the second locale.
+        options.set("formattingLocale", "en-US");
+        expect(formatDateTime(date, "short", "none")).toBe(american);
+    });
+
     describe("formatDateNumeric", () => {
         // Every locale the user can actually pick as a formatting locale, which is the set that
         // declares an electronLocale (see the options page).
@@ -111,9 +141,17 @@ describe("formatters", () => {
                 // The two things a dateStyle preset could not guarantee across locales: "short"
                 // yields a two-digit year in some ("31.01.26" in German), and "medium" spells the
                 // month out in others ("Jan 31, 2026" in US English).
-                expect(formatted, locale.id).toContain("2026");
+                expect(toLatinDigits(formatted), locale.id).toContain("2026");
                 expect(formatted, locale.id).not.toMatch(/\p{L}/u);
             }
+        });
+
+        it("renders Persian on the Gregorian calendar, in Persian digits", () => {
+            // CLDR defaults Persian to the Solar Hijri calendar, where this date is 1404/11/11.
+            options.set("formattingLocale", "fa");
+
+            expect(formatDateNumeric("2026-01-31")).toBe("۲۰۲۶/۰۱/۳۱");
+            expect(toLatinDigits(formatDateTime("2026-01-31", "long", "none"))).toContain("2026");
         });
 
         it("formats the reported German case as DD.MM.YYYY", () => {
@@ -151,6 +189,246 @@ describe("formatters", () => {
             expect(formatDateNumeric(undefined)).toBe("");
             expect(formatDateNumeric("")).toBe("");
         });
+    });
+
+    describe("date fields", () => {
+        it("reads the order and the time separator of the formatting locale", () => {
+            const cases: [ string, string, boolean, string ][] = [
+                [ "en", "month day year", false, ":" ],
+                [ "de", "day month year", false, ":" ],
+                [ "cs", "day month year", false, ":" ],
+                [ "ko", "year month day", false, ":" ],
+                [ "fa", "year month day", false, ":" ],
+                [ "da", "day month year", false, "." ],
+                [ "vi", "day month year", true, ":" ],
+                [ "tw", "year month day", false, ":" ]
+            ];
+            for (const [ locale, order, isTimeFirst, timeSeparator ] of cases) {
+                options.set("formattingLocale", locale);
+                const format = getDateTextFormat();
+                expect({
+                    order: format.order.join(" "),
+                    isTimeFirst: format.isTimeFirst,
+                    timeSeparator: format.timeSeparator
+                }, locale).toEqual({ order, isTimeFirst, timeSeparator });
+            }
+        });
+
+        it("formats on the Gregorian calendar, also when the locale falls back", () => {
+            options.set("formattingLocale", "th-TH");
+            expect(formatDateText("2026-12-17")).toBe("17/12/2026");
+
+            const constructor = vi.spyOn(Intl, "DateTimeFormat");
+            try {
+                options.set("formattingLocale", "en_rtl");
+                formatDateText("2026-12-17", "14:30");
+                expect(constructor).toHaveBeenCalledWith(
+                    undefined, expect.objectContaining({ calendar: "gregory", timeZone: "UTC" }));
+            } finally {
+                constructor.mockRestore();
+            }
+        });
+
+        it("builds the placeholder from the parts of the formatting locale", () => {
+            const cases: [ string, string, string ][] = [
+                [ "en", "MM/DD/YYYY", "MM/DD/YYYY, HH:mm AM/PM" ],
+                [ "de", "DD.MM.YYYY", "DD.MM.YYYY, HH:mm" ],
+                [ "ko", "YYYY. MM. DD.", "YYYY. MM. DD. AM/PM HH:mm" ],
+                [ "vi", "DD/MM/YYYY", "HH:mm DD/MM/YYYY" ]
+            ];
+            for (const [ locale, date, dateTime ] of cases) {
+                options.set("formattingLocale", locale);
+                expect(toLetters(getDatePlaceholder()), locale).toBe(date);
+                expect(toLetters(getDatePlaceholder(true)), locale).toBe(dateTime);
+            }
+        });
+
+        it("writes a time alone as the date writes it, with the placeholder of that time", () => {
+            const cases: [ string, string, string ][] = [
+                [ "en", "2:05 AM", "HH:mm AM/PM" ],
+                [ "de", "02:05", "HH:mm" ],
+                [ "da", "02.05", "HH.mm" ],
+                [ "ko", "오전 2:05", "AM/PM HH:mm" ]
+            ];
+            for (const [ locale, text, placeholder ] of cases) {
+                options.set("formattingLocale", locale);
+                const time = formatTimeText("02:05");
+                expect(time.replace(/\s/g, " "), locale).toBe(text);
+                expect(formatDateText("2026-12-17", "02:05"), locale).toContain(time);
+                expect(toLetters(getTimePlaceholder()), locale).toBe(placeholder);
+            }
+        });
+
+        it("formats the full name of a day, also of a day that a zone skips", () => {
+            withTimeZone("Pacific/Apia", () => {
+                options.set("formattingLocale", "en");
+                expect(formatDayName("2011-12-30")).toBe("Friday, December 30, 2011");
+            });
+        });
+
+        it("formats the short weekday and the short date of a day, also in a zone that skips it", () => {
+            withTimeZone("Pacific/Apia", () => {
+                options.set("formattingLocale", "en");
+                expect(formatWeekdayName("2011-12-30")).toBe("Fri");
+                expect(formatShortDate("2011-12-30")).toBe("Dec 30");
+                expect(formatShortDate("2011-12-30", true)).toBe("Dec 30, 2011");
+                expect(formatShortDate("2011-12-30T14:05").replaceAll(/\s/gu, " "))
+                    .toBe("Dec 30, 02:05 PM");
+                expect(formatShortDate("2011-12-30T14:05", true).replaceAll(/\s/gu, " "))
+                    .toBe("Dec 30, 2011, 02:05 PM");
+
+                options.set("formattingLocale", "de");
+                expect(formatWeekdayName("2011-12-30")).toBe("Fr");
+                expect(formatShortDate("2011-12-30")).toBe("30. Dez.");
+                expect(formatShortDate("2011-12-30T09:05", true)).toBe("30. Dez. 2011, 09:05");
+            });
+        });
+
+        it("writes a date with its weekday, a time that it has and the year of another year, "
+            + "whatever the zone of the machine", () => {
+            const today = "2026-12-01";
+            const dates = [ "2026-12-03", "2026-12-03T09:00", "2027-01-04", "2027-01-04T21:30",
+                // Bucharest skips this hour.
+                "2026-03-29T03:30" ];
+            const write = (locale: string) => {
+                options.set("formattingLocale", locale);
+                return dates.map((date) =>
+                    formatDateWithWeekday(date, today).replaceAll(/\s/gu, " "));
+            };
+            for (const zone of [ "Europe/Bucharest", "Pacific/Honolulu", "UTC" ]) {
+                withTimeZone(zone, () => {
+                    expect(write("en"), zone).toEqual([ "Thu, Dec 3", "Thu, Dec 3, 9:00 AM",
+                        "Mon, Jan 4, 2027", "Mon, Jan 4, 2027, 9:30 PM", "Sun, Mar 29, 3:30 AM" ]);
+                    expect(write("de"), zone).toEqual([ "Do., 3. Dez.", "Do., 3. Dez., 09:00",
+                        "Mo., 4. Jan. 2027", "Mo., 4. Jan. 2027, 21:30", "So., 29. März, 03:30" ]);
+                });
+            }
+        });
+
+        it("names a month with its year, and a year, also in a zone behind UTC", () => {
+            const cases: [ string, string, string ][] = [
+                [ "en", "December 2026", "2026" ],
+                [ "de", "Dezember 2026", "2026" ],
+                [ "ja", "2026年12月", "2026年" ],
+                [ "fa", "دسامبر ۲۰۲۶", "۲۰۲۶" ]
+            ];
+            withTimeZone("America/New_York", () => {
+                for (const [ locale, month, year ] of cases) {
+                    options.set("formattingLocale", locale);
+                    expect(formatMonthName("2026-12"), locale).toBe(month);
+                    expect(formatYearName("2026"), locale).toBe(year);
+                }
+            });
+        });
+
+        it("formats an instant in a given zone, also at a time the browser's clock skips", () => {
+            options.set("formattingLocale", "en-US");
+            const instant = Date.UTC(2027, 2, 28, 3, 30);
+            const plain = (text: string) => text.replace(/\s/g, " ");
+            withTimeZone("Europe/Bucharest", () => {
+                expect(new Date(2027, 2, 28, 3, 30).getHours()).toBe(4);
+                const utc = { timeZone: "UTC" };
+                expect(plain(formatDateTime(instant, "medium", "short", utc)))
+                    .toBe("Mar 28, 2027, 3:30 AM");
+                expect(formatDateTime(instant, "medium", "none", utc)).toBe("Mar 28, 2027");
+                // 00:30 on 28 March in Bucharest.
+                expect(formatDateTime(Date.UTC(2027, 2, 27, 22, 30), "medium", "none", utc))
+                    .toBe("Mar 27, 2027");
+                expect(plain(formatDateTime(instant, "none", "short", utc))).toBe("3:30 AM");
+                expect(plain(formatDateNumeric(instant, true, utc))).toBe("03/28/2027, 3:30 AM");
+                expect(formatDateNumeric(instant, false, utc)).toBe("03/28/2027");
+
+                const tokyo = { timeZone: "Asia/Tokyo" };
+                expect(plain(formatDateTime(instant, "none", "short", tokyo))).toBe("12:30 PM");
+                expect(plain(formatDateNumeric(instant, true, tokyo)))
+                    .toBe("03/28/2027, 12:30 PM");
+            });
+        });
+
+        it("formats a time that a clock change skips as it is, unlike a local date", () => {
+            options.set("formattingLocale", "de");
+            withTimeZone("Europe/Bucharest", () => {
+                expect(formatDateText("2026-03-29", "03:30")).toBe("29.03.2026, 03:30");
+                expect(new Date(2026, 2, 29, 3, 30).getHours()).toBe(4);
+            });
+            withTimeZone("Pacific/Apia", () => {
+                expect(formatDateText("2011-12-30")).toBe("30.12.2011");
+            });
+        });
+    });
+
+    it("reads the clock and the names of AM and PM from the formatting locale", () => {
+        options.set("formattingLocale", "en-US");
+        expect(isTwelveHourClock()).toBe(true);
+        expect(getDayPeriodNames()).toEqual([ "AM", "PM" ]);
+
+        // A 24-hour locale still names the halves of the day, for a 12-hour clock asked for.
+        options.set("formattingLocale", "de");
+        expect(isTwelveHourClock()).toBe(false);
+        expect(getDayPeriodNames()).toEqual([ "AM", "PM" ]);
+
+        options.set("formattingLocale", "ko");
+        expect(isTwelveHourClock()).toBe(true);
+        expect(getDayPeriodNames()).toEqual([ "오전", "오후" ]);
+    });
+
+    describe("getMeasurementSystem", () => {
+        it("picks miles only for the regions that state road distances in them", () => {
+            // Trilium lists plain "en" as "English (United States)", so maximizing it yields US;
+            // "en-GB" is a separate, equally imperial entry.
+            for (const locale of [ "en", "en-GB", "en_US" ]) {
+                options.set("formattingLocale", locale);
+                expect(getMeasurementSystem(), locale).toBe("imperial");
+            }
+
+            // Including the region-less and the underscore/alias forms the options page offers.
+            for (const locale of [ "de", "fr", "ro", "es", "cn", "tw", "pt_br", "ja" ]) {
+                options.set("formattingLocale", locale);
+                expect(getMeasurementSystem(), locale).toBe("metric");
+            }
+        });
+
+        it("prefers the browser locale over the UI language when set to auto-detect", () => {
+            // "Auto" formatting locale plus an English UI: an Australian reads kilometres, so the
+            // UI language must not be what decides it.
+            options.set("formattingLocale", "");
+            options.set("locale", "en");
+
+            withBrowserLocale("en-AU", () => expect(getMeasurementSystem()).toBe("metric"));
+            withBrowserLocale("en-US", () => expect(getMeasurementSystem()).toBe("imperial"));
+
+            // An explicitly chosen formatting locale still wins over the browser.
+            options.set("formattingLocale", "de");
+            withBrowserLocale("en-US", () => expect(getMeasurementSystem()).toBe("metric"));
+        });
+
+        it("falls back to the browser locale when the configured one is unusable", () => {
+            // The dev-only "en_rtl" normalizes to "en-rtl", which Intl rejects outright.
+            options.set("formattingLocale", "en_rtl");
+
+            withBrowserLocale("en-US", () => expect(getMeasurementSystem()).toBe("imperial"));
+            withBrowserLocale("fr-FR", () => expect(getMeasurementSystem()).toBe("metric"));
+            // No usable locale anywhere, so nothing suggests miles.
+            options.set("locale", "!!!invalid!!!");
+            withBrowserLocale("!!!invalid!!!", () => expect(getMeasurementSystem()).toBe("metric"));
+            options.set("locale", "en");
+        });
+
+        function withBrowserLocale(language: string, assert: () => void) {
+            const original = Object.getOwnPropertyDescriptor(navigator, "language");
+            try {
+                Object.defineProperty(navigator, "language", { value: language, configurable: true });
+                assert();
+            } finally {
+                // Absent descriptor means the getter lives on the prototype, so drop the own
+                // property added above and let it shine through again.
+                if (original) {
+                    Object.defineProperty(navigator, "language", original);
+                } else {
+                    Reflect.deleteProperty(navigator, "language");
+                }
+            }
+        }
     });
 
     describe("formatDuration", () => {
@@ -197,3 +475,63 @@ describe("formatters", () => {
         });
     });
 });
+
+describe("resolveContentLanguage", () => {
+    it("prefers the note's own language over the configured default", () => {
+        options.set("defaultContentLanguage", "fr");
+        options.set("locale", "ru");
+
+        expect(resolveContentLanguage("de")).toBe("de");
+    });
+
+    it("falls back to the default content language, then to the application's language", () => {
+        options.set("defaultContentLanguage", "fr");
+        options.set("locale", "ru");
+
+        expect(resolveContentLanguage(null)).toBe("fr");
+        expect(resolveContentLanguage(undefined)).toBe("fr");
+        expect(resolveContentLanguage("")).toBe("fr");
+
+        // An empty default is the "auto" entry, meaning follow the application's language rather
+        // than meaning no language at all.
+        options.set("defaultContentLanguage", "");
+        expect(resolveContentLanguage(null)).toBe("ru");
+    });
+});
+
+describe("isContentRightToLeft", () => {
+    it("follows the note's own language", () => {
+        expect(isContentRightToLeft("he")).toBe(true);
+        expect(isContentRightToLeft("de")).toBe(false);
+    });
+
+    it("applies the default to a note that has no language of its own", () => {
+        options.set("defaultContentLanguage", "ar");
+        expect(isContentRightToLeft(null)).toBe(true);
+
+        // ...and a note that does have one is not dragged along by it.
+        expect(isContentRightToLeft("de")).toBe(false);
+    });
+
+    it("treats an unrecognized language as left-to-right", () => {
+        options.set("defaultContentLanguage", "not-a-locale");
+        expect(isContentRightToLeft(null)).toBe(false);
+        expect(isContentRightToLeft("also-not-a-locale")).toBe(false);
+    });
+});
+
+/** Replaces Eastern Arabic and Persian digits with ASCII ones, so a year matches in any locale. */
+function toLatinDigits(text: string) {
+    return text.replace(/[\u0660-\u0669\u06F0-\u06F9]/g,
+        (digit) => String((digit.codePointAt(0) ?? 0) & 0xf));
+}
+
+/** The English letters of a placeholder that the mocked `t()` returned as keys. */
+function toLetters(placeholder: string) {
+    const letters: Record<string, string> = {
+        day: "DD", month: "MM", year: "YYYY", hour: "HH", minute: "mm", day_period: "AM/PM"
+    };
+    return placeholder
+        .replace(/date_input\.format_(\w+)/g, (_, part: string) => letters[part])
+        .replace(/\s/g, " ");
+}

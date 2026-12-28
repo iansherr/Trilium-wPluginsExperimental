@@ -9,13 +9,16 @@ Starting with version v0.104.0, Trilium's importer was expanded to application-s
 *   <a class="reference-link" href="Importing%20data%20from%20other%20applications/Evernote.md">Evernote</a>, via an ENEX export.
 *   <a class="reference-link" href="Importing%20data%20from%20other%20applications/Anytype.md">Anytype</a>, via a JSON export.
 *   <a class="reference-link" href="Importing%20data%20from%20other%20applications/Obsidian.md">Obsidian</a>, via a ZIP of the vault.
+*   <a class="reference-link" href="Importing%20data%20from%20other%20applications/Samsung%20Notes.md">Samsung Notes</a>, via its own files (`.sdocx`).
+
+Drawings from [RNote](https://rnote.flxzt.net/) (`.rnote` files) and [Xournal++](https://xournalpp.github.io/) (`.xopp` files, and `.xoj` files from Xournal) need no importer of their own: import the file like any other, and it becomes a <a class="reference-link" href="../../Note%20Types/Handwriting.md">Handwriting</a> note. What each import keeps is described under _Importing from RNote_ and _Importing from Xournal++_ on that page.
 
 ## Importing data from another application
 
 To import from an application, there are two ways to access the import dialog:
 
 *   In the <a class="reference-link" href="../UI%20Elements/Note%20Tree.md">Note Tree</a>, right click on a note and select _Import into note_.
-*   In the <a class="reference-link" href="../UI%20Elements/Note%20buttons.md">Note buttons</a> area, select _Import files_.
+*   In the <a class="reference-link" href="../UI%20Elements/Note%20menu.md">Note menu</a>, select _Import files_.
 
 A list of supported applications will appear at the top, each with their own configuration. Simply click one and proceed with the on-screen instructions.
 

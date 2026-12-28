@@ -1,8 +1,10 @@
 import { _setModelData as setModelData, ClassicEditor, FindAndReplace, FindAndReplaceEditing, keyCodes, List, Paragraph, TodoList, Typing, Undo, type ModelElement } from "ckeditor5";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createTestEditor, getEditorElement } from "../../test/editor-kit.js";
 import CollapsibleListItems, { LIST_COLLAPSED_ATTRIBUTE, ToggleListCollapseCommand } from "./collapsible_list_items.js";
+import FindReveal from "./find_reveal.js";
+import Footnotes from "./footnotes/footnotes.js";
 
 // Lists are flat in the model: sibling blocks related by listIndent/listItemId.
 const LIST_FIXTURE =
@@ -120,6 +122,41 @@ describe("CollapsibleListItems", () => {
         expect(editor.getData()).not.toContain("data-trilium-collapsed");
     });
 
+    it("moves the selection to the parent when collapsing hides it (#11256)", () => {
+        setSelectionIn(editor, 1);
+        const parentItem = editor.editing.view.getDomRoot()?.querySelector("li");
+        expect(parentItem).toBeTruthy();
+        if (!parentItem) {
+            return;
+        }
+
+        mouseDownAt(parentItem, -10);
+
+        const parentBlock = getBlock(editor, 0);
+        const position = editor.model.document.selection.getFirstPosition();
+        expect(parentBlock.getAttribute(LIST_COLLAPSED_ATTRIBUTE)).toBe(true);
+        expect(position?.parent).toBe(parentBlock);
+        expect(position?.offset).toBe(parentBlock.maxOffset);
+    });
+
+    it("moves a selection that ends in a hidden child when collapsing (#11256)", () => {
+        editor.model.change((writer) => {
+            writer.setSelection(writer.createRange(
+                writer.createPositionAt(getBlock(editor, 0), 2),
+                writer.createPositionAt(getBlock(editor, 1), 3)
+            ));
+        });
+
+        editor.execute("toggleListCollapse");
+
+        const parentBlock = getBlock(editor, 0);
+        const selection = editor.model.document.selection;
+        expect(parentBlock.getAttribute(LIST_COLLAPSED_ATTRIBUTE)).toBe(true);
+        expect(selection.isCollapsed).toBe(true);
+        expect(selection.getFirstPosition()?.parent).toBe(parentBlock);
+        expect(selection.getFirstPosition()?.offset).toBe(parentBlock.maxOffset);
+    });
+
     it("expands automatically when an item is indented under a collapsed parent", () => {
         editor.execute("toggleListCollapse");
         setSelectionIn(editor, 3); // "Sibling", still visible at indent 0
@@ -130,6 +167,27 @@ describe("CollapsibleListItems", () => {
 
         expect(getBlock(editor, 3).getAttribute("listIndent")).toBe(1);
         expect(getBlock(editor, 0).hasAttribute(LIST_COLLAPSED_ATTRIBUTE)).toBe(false);
+    });
+
+    it("keeps the collapsed state that undo brings back to a nested item", () => {
+        setModelData(editor.model,
+            '<paragraph listCollapsed="true" listIndent="0" listItemId="i-a" listType="bulleted">'
+            + "Parent</paragraph>"
+            + '<paragraph listCollapsed="true" listIndent="1" listItemId="i-b" listType="bulleted">'
+            + "Child</paragraph>"
+            + '<paragraph listIndent="2" listItemId="i-c" listType="bulleted">Grandchild</paragraph>'
+            + "<paragraph>[]Outside</paragraph>");
+        const child = getBlock(editor, 1);
+        editor.model.change((writer) => {
+            writer.remove(getBlock(editor, 0));
+            writer.setAttribute("listIndent", 0, child);
+            writer.setAttribute("listIndent", 1, getBlock(editor, 1));
+        });
+        expect(child.hasAttribute(LIST_COLLAPSED_ATTRIBUTE)).toBe(false);
+
+        editor.execute("undo");
+        expect(getBlock(editor, 0).getAttribute(LIST_COLLAPSED_ATTRIBUTE)).toBe(true);
+        expect(getBlock(editor, 1).getAttribute(LIST_COLLAPSED_ATTRIBUTE)).toBe(true);
     });
 
     it("drops the collapsed attribute from new items that have nothing to collapse", () => {
@@ -149,6 +207,105 @@ describe("CollapsibleListItems", () => {
         });
 
         expect(getBlock(editor, 5).hasAttribute(LIST_COLLAPSED_ATTRIBUTE)).toBe(false);
+    });
+
+    it("leaves Enter behavior unchanged outside collapsed list items", () => {
+        setModelData(editor.model, "<paragraph>paragraph[]</paragraph>");
+        editor.execute("enter");
+        expect(editor.model.document.getRoot()?.childCount).toBe(2);
+
+        setModelData(editor.model,
+            '<paragraph listIndent="0" listItemId="u-a" listType="bulleted">item[]</paragraph>' +
+            '<paragraph listIndent="1" listItemId="u-b" listType="bulleted">child</paragraph>');
+        editor.execute("enter");
+        expect(getBlock(editor, 1).isEmpty).toBe(true);
+        expect(getBlock(editor, 2).getAttribute("listItemId")).toBe("u-b");
+    });
+
+    it("moves a sibling past hidden children when Enter exits a collapsed multi-block item", () => {
+        setModelData(editor.model,
+            '<paragraph listIndent="0" listItemId="m-a" listType="bulleted">first</paragraph>' +
+            '<paragraph listIndent="0" listItemId="m-a" listType="bulleted">second[]</paragraph>' +
+            '<paragraph listIndent="1" listItemId="m-b" listType="bulleted">child</paragraph>');
+
+        editor.execute("toggleListCollapse");
+        pressEnter(editor);
+
+        expect(getBlock(editor, 0).getAttribute("listItemId")).toBe("m-a");
+        expect(getBlock(editor, 1).getAttribute("listItemId")).toBe("m-a");
+        expect(getBlock(editor, 2).getAttribute("listItemId")).toBe("m-a");
+        expect(getBlock(editor, 2).isEmpty).toBe(true);
+
+        pressEnter(editor, true);
+        expect(getBlock(editor, 2).getAttribute("listItemId")).toBe("m-a");
+
+        pressEnter(editor);
+
+        expect(getBlock(editor, 2).getAttribute("listItemId")).toBe("m-b");
+        expect(getBlock(editor, 3).getAttribute("listItemId")).not.toBe("m-a");
+        expect(getBlock(editor, 3).getAttribute("listIndent")).toBe(0);
+        expect(getBlock(editor, 3).hasAttribute(LIST_COLLAPSED_ATTRIBUTE)).toBe(false);
+        expect(editor.model.document.selection.getFirstPosition()?.parent)
+            .toBe(getBlock(editor, 3));
+
+        editor.execute("undo");
+        expect(getBlock(editor, 2).getAttribute("listItemId")).toBe("m-a");
+        expect(getBlock(editor, 2).isEmpty).toBe(true);
+        expect(getBlock(editor, 3).getAttribute("listItemId")).toBe("m-b");
+    });
+
+    it("inserts after the hidden children when Enter splits a collapsed item (#11256)", () => {
+        setModelData(editor.model,
+            '<paragraph listIndent="0" listItemId="t-a" listType="todo">todo1[]</paragraph>' +
+            '<paragraph listIndent="1" listItemId="t-b" listType="todo">a</paragraph>' +
+            '<paragraph listIndent="1" listItemId="t-c" listType="todo">b</paragraph>');
+
+        editor.execute("toggleListCollapse");
+        editor.execute("enter");
+
+        expect(getBlock(editor, 0).getAttribute(LIST_COLLAPSED_ATTRIBUTE)).toBe(true);
+        expect(getBlock(editor, 1).getAttribute("listItemId")).toBe("t-b");
+        expect(getBlock(editor, 2).getAttribute("listItemId")).toBe("t-c");
+        expect(getBlock(editor, 3).getAttribute("listIndent")).toBe(0);
+        expect(getBlock(editor, 3).isEmpty).toBe(true);
+        expect(editor.model.document.selection.getFirstPosition()?.parent)
+            .toBe(getBlock(editor, 3));
+
+        editor.execute("undo");
+        expect(editor.model.document.getRoot()?.childCount).toBe(3);
+        expect(getBlock(editor, 0).getAttribute(LIST_COLLAPSED_ATTRIBUTE)).toBe(true);
+    });
+
+    it("inserts after the entire hidden subtree when Enter splits a collapsed item", () => {
+        setModelData(editor.model,
+            '<paragraph listIndent="0" listItemId="d-a" listType="bulleted">parent[]</paragraph>' +
+            '<paragraph listIndent="1" listItemId="d-b" listType="bulleted">mid</paragraph>' +
+            '<paragraph listIndent="2" listItemId="d-c" listType="bulleted">leaf</paragraph>');
+
+        editor.execute("toggleListCollapse");
+        editor.execute("enter");
+
+        expect(getBlock(editor, 0).getAttribute("listItemId")).toBe("d-a");
+        expect(getBlock(editor, 1).getAttribute("listItemId")).toBe("d-b");
+        expect(getBlock(editor, 2).getAttribute("listItemId")).toBe("d-c");
+        expect(getBlock(editor, 3).getAttribute("listIndent")).toBe(0);
+        expect(getBlock(editor, 3).isEmpty).toBe(true);
+    });
+
+    it("does not crash when Enter follows a collapsed item with no remaining children", () => {
+        setModelData(editor.model,
+            '<paragraph listIndent="0" listItemId="s-a" listType="bulleted">parent[]</paragraph>' +
+            '<paragraph listIndent="1" listItemId="s-b" listType="bulleted">kid</paragraph>');
+
+        editor.execute("toggleListCollapse");
+        for (let i = 0; i < 4; i++) {
+            editor.execute("forwardDelete");
+        }
+
+        expect(editor.model.document.getRoot()?.childCount).toBe(1);
+        expect(getBlock(editor, 0).getAttribute(LIST_COLLAPSED_ATTRIBUTE)).toBe(true);
+        expect(() => editor.execute("enter")).not.toThrow();
+        expect(editor.model.document.getRoot()?.childCount).toBe(2);
     });
 
     it("toggles when clicking the arrow in the gutter and ignores other clicks", () => {
@@ -361,6 +518,27 @@ describe("CollapsibleListItems", () => {
         expect(getBlock(editor, 0).hasAttribute(LIST_COLLAPSED_ATTRIBUTE)).toBe(false);
     });
 
+    it("ignores a press beside a footnote, whose <li> is in no list", async () => {
+        const footnoteEditor = await createTestEditor([
+            CollapsibleListItems, List, Paragraph, Footnotes
+        ]);
+        setModelData(footnoteEditor.model, LIST_FIXTURE);
+        footnoteEditor.execute("InsertFootnote");
+        const footnote = footnoteEditor.editing.view.getDomRoot()
+            ?.querySelector<HTMLElement>("li.footnote-item");
+        if (!footnote) {
+            throw new Error("Expected the item of the inserted footnote.");
+        }
+        const passedOn = vi.fn();
+        footnoteEditor.editing.view.document.on("mousedown", passedOn, { priority: "lowest" });
+
+        // The number of a footnote reaches past the left edge of its <li>.
+        mouseDownAt(footnote, -1);
+
+        expect(passedOn).toHaveBeenCalledOnce();
+        expect(getBlock(footnoteEditor, 0).hasAttribute(LIST_COLLAPSED_ATTRIBUTE)).toBe(false);
+    });
+
     it("treats a click past the right edge as a gutter click in RTL", () => {
         const domRoot = editor.editing.view.getDomRoot();
         if (domRoot) {
@@ -402,16 +580,15 @@ describe("CollapsibleListItems", () => {
         expect(getBlock(editor, 0).hasAttribute(LIST_COLLAPSED_ATTRIBUTE)).toBe(false);
     });
 
-    it("ignores list attribute changes whose target is not a list block", () => {
-        // A listIndent change on the trailing range covers the postfixer branch where the
-        // changed range's nodeAfter is not a resolvable list element.
-        expect(() => editor.model.change((writer) => {
-            const last = getBlock(editor, 4); // "Outside of the list" paragraph
-            writer.setAttribute("listIndent", 0, last);
-            writer.removeAttribute("listIndent", last);
-        })).not.toThrow();
+    it("leaves the collapsed items alone when a block leaves the list", () => {
+        editor.execute("toggleListCollapse");
 
-        expect(getBlock(editor, 0).hasAttribute(LIST_COLLAPSED_ATTRIBUTE)).toBe(false);
+        // Outdenting an item at indent 0 takes it out of the list.
+        setSelectionIn(editor, 3);
+        editor.execute("outdentList");
+
+        expect(getBlock(editor, 3).hasAttribute("listItemId")).toBe(false);
+        expect(getBlock(editor, 0).getAttribute(LIST_COLLAPSED_ATTRIBUTE)).toBe(true);
     });
 
     it("does nothing when execute runs on a leaf list item", () => {
@@ -507,6 +684,44 @@ describe("CollapsibleListItems", () => {
             expect(getComputedStyle(nested).display).toBe("none");
         });
 
+        it("forgets a revealed item that leaves the list before the search clears", async () => {
+            const findEditor = await createCollapsedFindEditor();
+            const state = findEditor.plugins.get(FindAndReplaceEditing).state;
+            findEditor.execute("find", "child");
+
+            // Outdenting the revealed parent takes it out of the list.
+            setSelectionIn(findEditor, 0);
+            findEditor.execute("outdentList");
+            expect(getBlock(findEditor, 0).hasAttribute("listItemId")).toBe(false);
+            expect(() => state?.clear(findEditor.model)).not.toThrow();
+
+            // Undo brings the parent back collapsed, with its children under it.
+            findEditor.execute("undo");
+            expect(getBlock(findEditor, 0).getAttribute(LIST_COLLAPSED_ATTRIBUTE)).toBe(true);
+            findEditor.execute("find", "child");
+            const { li, nested } = collapsedItem(findEditor);
+            expect(li.classList.contains("trilium-list-temporarily-expanded")).toBe(true);
+            expect(getComputedStyle(nested).display).not.toBe("none");
+        });
+
+        it("reveals a collapsed item around a position that FindReveal shows", async () => {
+            const findEditor = await createTestEditor([
+                CollapsibleListItems, List, TodoList, Paragraph, Typing, Undo, FindAndReplace,
+                FindReveal
+            ]);
+            setModelData(findEditor.model, LIST_FIXTURE);
+            findEditor.execute("toggleListCollapse");
+            const { li } = collapsedItem(findEditor);
+            const findReveal = findEditor.plugins.get(FindReveal);
+
+            findReveal.show(findEditor.model.createPositionAt(getBlock(findEditor, 1), 0));
+            expect(li.classList.contains("trilium-list-temporarily-expanded")).toBe(true);
+
+            findReveal.show(null);
+            expect(li.classList.contains("trilium-list-temporarily-expanded")).toBe(false);
+            expect(getBlock(findEditor, 0).getAttribute(LIST_COLLAPSED_ATTRIBUTE)).toBe(true);
+        });
+
         it("does not permanently expand when the search closes with the highlight inside the item", async () => {
             const findEditor = await createCollapsedFindEditor();
             const { nested } = collapsedItem(findEditor);
@@ -563,6 +778,10 @@ function pressCtrlEnter(editor: ClassicEditor): void {
         ctrlKey: true,
         preventDefault: () => {}
     });
+}
+
+function pressEnter(editor: ClassicEditor, isSoft = false): void {
+    editor.editing.view.document.fire("enter", { preventDefault: () => {}, isSoft });
 }
 
 /**

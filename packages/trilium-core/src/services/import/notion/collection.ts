@@ -14,6 +14,7 @@ import type { HTMLElement } from "node-html-parser";
 
 import type BNote from "../../../becca/entities/bnote.js";
 import { attachmentReferenceLink, buildPromotedDefinition, saveFileAttachment, stripUrlScheme, toAttributeName } from "../collection_utils.js";
+import { addImportedAttribute } from "../utils.js";
 import type { LinkTarget, NotionProperty, ParsedPage } from "./model.js";
 import { getNotionId, stripNotionId } from "./notion_id.js";
 import { baseName, internalPageId, ownedFolderKey, parentFolderKey, removeExtension, resolveResourcePath } from "./paths.js";
@@ -268,13 +269,16 @@ function toLinkProperty(type: string, href: string): Pick<NotionProperty, "value
  * arrow, which becomes two columns: the original (start) and a separate `<name> end` (end).
  */
 function parseDateProperties(name: string, cell: HTMLElement): NotionProperty[] {
-    const text = cell.querySelector("time")?.textContent;
+    const time = cell.querySelector("time");
+    const text = time?.textContent;
     if (!text) {
         return [];
     }
 
     const [start, end] = text.split("→").map((part) => part.trim());
-    return [toDateProperty(name, start), toDateProperty(`${name} end`, end)].filter((p): p is NotionProperty => p !== undefined);
+    // A `datetime` attribute describes a single instant, so a range reads both of its ends from the text.
+    return [toDateProperty(name, end ? start : notionTimeValue(time) ?? start), toDateProperty(`${name} end`, end)]
+        .filter((p): p is NotionProperty => p !== undefined);
 }
 
 /**
@@ -289,8 +293,8 @@ function toDateProperty(name: string, text: string | undefined): NotionProperty 
         return undefined;
     }
 
-    const date = new Date(text);
-    if (Number.isNaN(date.getTime())) {
+    const date = parseNotionDate(text);
+    if (!date) {
         return undefined;
     }
 
@@ -298,6 +302,26 @@ function toDateProperty(name: string, text: string | undefined): NotionProperty 
     return hasTime
         ? { name, value: dayjs(date).format("YYYY-MM-DD[T]HH:mm"), labelType: "datetime", multiplicity: "single" }
         : { name, value: dayjs(date).format("YYYY-MM-DD"), labelType: "date", multiplicity: "single" };
+}
+
+/**
+ * Reads a `<time>` element's value, preferring the machine-readable `datetime` attribute over the visible
+ * text. Notion renders that text in the export's own locale, and `new Date()` matches a month name only by
+ * its first three letters against the English abbreviations — so a French export keeps "mars" and
+ * "septembre" but drops "juillet" and "décembre".
+ */
+export function notionTimeValue(time: HTMLElement | null): string | undefined {
+    return (time?.getAttribute("datetime") ?? time?.textContent)?.replace(/@/g, "").trim() || undefined;
+}
+
+/**
+ * Parses one Notion date string. A bare `YYYY-MM-DD` is pinned to local midnight, since `new Date()` reads
+ * a date-only ISO string as UTC while the value is rendered back in local time, shifting the day west of
+ * Greenwich. Returns undefined when the string doesn't parse.
+ */
+export function parseNotionDate(text: string): Date | undefined {
+    const date = new Date(/^\d{4}-\d{2}-\d{2}$/.test(text) ? `${text}T00:00` : text);
+    return Number.isNaN(date.getTime()) ? undefined : date;
 }
 
 /**
@@ -346,7 +370,7 @@ function dateColumnKey(path: string, name: string): string {
  * column's files are reachable from the row's content, not only from its attachments list. Empty when the
  * row attaches no bundled file.
  */
-export function applyOwnedProperties(note: BNote, page: ParsedPage, resources: Map<string, Uint8Array>): string {
+export function applyOwnedProperties(note: BNote, page: ParsedPage, resources: Map<string, Uint8Array>, safeImport: boolean): string {
     const fileLinks: string[] = [];
     for (const property of page.properties) {
         if (property.kind === "file") {
@@ -355,7 +379,8 @@ export function applyOwnedProperties(note: BNote, page: ParsedPage, resources: M
                 fileLinks.push(`<p>${attachmentReferenceLink(note.noteId, attachment.attachmentId, attachment.title)}</p>`);
             }
         } else if (property.kind !== "relation") {
-            note.addLabel(toAttributeName(property.name), property.value);
+            addImportedAttribute(note, "label", toAttributeName(property.name), property.value,
+                { safeImport });
         }
     }
     return fileLinks.join("");
@@ -365,12 +390,13 @@ export function applyOwnedProperties(note: BNote, page: ParsedPage, resources: M
  * Adds a page's relation columns as Trilium relations, resolving each target's Notion id to its note via
  * `resolve` and dropping any target that wasn't part of this import.
  */
-export function applyRelationProperties(note: BNote, page: ParsedPage, resolve: (notionId: string) => LinkTarget | null) {
+export function applyRelationProperties(note: BNote, page: ParsedPage, resolve: (notionId: string) => LinkTarget | null, safeImport: boolean) {
     for (const property of page.properties) {
         if (property.kind === "relation") {
             const target = resolve(property.value);
             if (target) {
-                note.addRelation(toAttributeName(property.name), target.noteId);
+                addImportedAttribute(note, "relation", toAttributeName(property.name),
+                    target.noteId, { safeImport });
             }
         }
     }

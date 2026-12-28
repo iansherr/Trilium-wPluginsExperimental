@@ -1,18 +1,34 @@
-import { dayjs } from "@triliumnext/commons";
+import type { InboxTargetResponse } from "@triliumnext/commons";
 
 import type { FNoteRow } from "../entities/fnote.js";
 import froca from "./froca.js";
 import server from "./server.js";
+import utils from "./utils.js";
 import ws from "./ws.js";
 
 async function getInboxNote() {
-    const note = await server.get<FNoteRow>(`special-notes/inbox/${dayjs().format("YYYY-MM-DD")}`, "date-note");
+    const note = await server.get<FNoteRow>(`special-notes/inbox/${utils.formatDateISO(new Date())}`, "date-note");
 
     return await froca.getNote(note.noteId);
 }
 
+/** Resolves the inbox note to a note path, for callers that create notes there. */
+async function getInboxNotePath() {
+    const inboxNote = await getInboxNote();
+
+    return inboxNote?.getBestNotePathString();
+}
+
+/**
+ * Names where `getInboxNote()` would place a note, without creating the day note it would
+ * otherwise create. Honours the hoisted note, which the server reads from the request.
+ */
+async function getInboxTarget() {
+    return await server.get<InboxTargetResponse>("special-notes/inbox-target");
+}
+
 async function getTodayNote() {
-    return await getDayNote(dayjs().format("YYYY-MM-DD"));
+    return await getDayNote(utils.formatDateISO(new Date()));
 }
 
 async function getDayNote(date: string, calendarRootId?: string) {
@@ -84,6 +100,15 @@ async function createSearchNote(opts = {}) {
     return await froca.getNote(note.noteId);
 }
 
+/** Gets the one search note of links, set to `searchString`; see `openLinkSearch`. */
+async function getLinkSearchNote(searchString: string) {
+    const note = await server.post<FNoteRow>("special-notes/link-search-note", { searchString });
+
+    await ws.waitForMaxKnownEntityChangeId();
+
+    return await froca.getNote(note.noteId);
+}
+
 async function createLlmChat() {
     const note = await server.post<FNoteRow>("special-notes/llm-chat");
 
@@ -108,18 +133,6 @@ async function getMostRecentLlmChat() {
     return await froca.getNote(note.noteId);
 }
 
-/**
- * Gets the most recent LLM chat, or creates a new one if none exists.
- * Used by sidebar chat for persistent conversations across page refreshes.
- */
-async function getOrCreateLlmChat() {
-    const note = await server.get<FNoteRow>("special-notes/get-or-create-llm-chat");
-
-    await ws.waitForMaxKnownEntityChangeId();
-
-    return await froca.getNote(note.noteId);
-}
-
 export interface RecentLlmChat {
     noteId: string;
     title: string;
@@ -135,6 +148,8 @@ async function getRecentLlmChats(limit: number = 10): Promise<RecentLlmChat[]> {
 
 export default {
     getInboxNote,
+    getInboxNotePath,
+    getInboxTarget,
     getTodayNote,
     getDayNote,
     getWeekFirstDayNote,
@@ -144,8 +159,8 @@ export default {
     getYearNote,
     createSqlConsole,
     createSearchNote,
+    getLinkSearchNote,
     createLlmChat,
     getMostRecentLlmChat,
-    getOrCreateLlmChat,
     getRecentLlmChats
 };

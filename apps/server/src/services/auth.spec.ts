@@ -1,15 +1,30 @@
-import { attributes, options, password as passwordService, password_encryption as passwordEncryptionService } from "@triliumnext/core";
+import {
+    attributes,
+    authenticateSetup,
+    device_records,
+    enterSetupMode,
+    leaveSetupMode,
+    options,
+    password as passwordService,
+    password_encryption as passwordEncryptionService,
+    resetSetupAuth
+} from "@triliumnext/core";
+import { withServerTexts } from "@triliumnext/core/src/test/translations.js";
+import type { NextFunction, Request, Response } from "express";
 import { Application } from "express";
 import supertest from "supertest";
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { generateConfig, Totp } from "time2fa";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
-import auth, { refreshAuth, verifyLoginCredentials } from "./auth";
+import auth, { describeRefusal, refreshAuth, verifyLoginCredentials } from "./auth";
 import { cls } from "@triliumnext/core";
 import config from "./config";
 import { markAsInternalElectronRequest } from "./electron_request";
 import recoveryCodeService from "./encryption/recovery_codes";
 import etapiTokens from "./etapi_tokens";
 import openID from "./open_id";
+import { markEnrolled, readWrongCodes, takeResetWords } from "./second_factor";
+import sqlService from "./sql";
 import sqlInit from "./sql_init";
 import totp from "./totp";
 
@@ -134,6 +149,22 @@ describe("Auth", () => {
             spy.mockRestore();
         });
 
+        it("checkAuth lets the request through to the set-password screen when no password is set", () => {
+            vi.spyOn(passwordService, "isPasswordSet").mockReturnValue(false);
+            const totpSpy = vi.spyOn(totp, "isTotpEnabled");
+            const session = { loggedIn: false };
+            const res = makeRes();
+            const next = vi.fn();
+
+            auth.checkAuth(makeReq({ session }), res as never, next);
+
+            expect(next).toHaveBeenCalledOnce();
+            expect(res.redirectedTo).toBeUndefined();
+            // Passed through before any session check, and without logging the session in.
+            expect(totpSpy).not.toHaveBeenCalled();
+            expect(session.loggedIn).toBe(false);
+        });
+
         it("checkAuth lets internal electron requests through", () => {
             vi.spyOn(totp, "isTotpEnabled").mockReturnValue(false);
             vi.spyOn(openID, "isOpenIDEnabled").mockReturnValue(false);
@@ -205,12 +236,18 @@ describe("Auth", () => {
 
         it("checkAuth destroys the session and redirects when auth state changed", () => {
             vi.spyOn(totp, "isTotpEnabled").mockReturnValue(true);
+            vi.spyOn(totp, "getTotpSecret").mockReturnValue("JBSWY3DPEHPK3PXP");
             vi.spyOn(openID, "isOpenIDEnabled").mockReturnValue(false);
             const destroy = vi.fn((cb: (err?: Error) => void) => cb());
             const res = makeRes();
             auth.checkAuth(
                 makeReq({
-                    session: { loggedIn: true, lastAuthState: { totpEnabled: false, ssoEnabled: false }, destroy }
+                    session: {
+                        loggedIn: true,
+                        sessionKind: "interactive",
+                        lastAuthState: { totpEnabled: false, ssoEnabled: false },
+                        destroy
+                    }
                 }),
                 res as never,
                 vi.fn()
@@ -223,7 +260,12 @@ describe("Auth", () => {
             const destroyErr = vi.fn((cb: (err?: Error) => void) => cb(new Error("boom")));
             auth.checkAuth(
                 makeReq({
-                    session: { loggedIn: true, lastAuthState: { totpEnabled: false, ssoEnabled: false }, destroy: destroyErr }
+                    session: {
+                        loggedIn: true,
+                        sessionKind: "interactive",
+                        lastAuthState: { totpEnabled: false, ssoEnabled: false },
+                        destroy: destroyErr
+                    }
                 }),
                 makeRes() as never,
                 vi.fn()
@@ -239,7 +281,11 @@ describe("Auth", () => {
             const nextOk = vi.fn();
             auth.checkAuth(
                 makeReq({
-                    session: { loggedIn: true, lastAuthState: { totpEnabled: false, ssoEnabled: true } },
+                    session: {
+                        loggedIn: true,
+                        sessionKind: "interactive",
+                        lastAuthState: { totpEnabled: false, ssoEnabled: true }
+                    },
                     oidc: { isAuthenticated: () => true }
                 }),
                 makeRes() as never,
@@ -272,7 +318,12 @@ describe("Auth", () => {
             const next = vi.fn();
             // save() flushes the loggedIn:false flip before handoff; invoke its callback so next() runs.
             const save = vi.fn((cb: (err?: unknown) => void) => cb());
-            const session = { loggedIn: true, lastAuthState: { totpEnabled: false, ssoEnabled: true }, save };
+            const session = {
+                loggedIn: true,
+                sessionKind: "interactive",
+                lastAuthState: { totpEnabled: false, ssoEnabled: true },
+                save
+            };
             auth.checkAuth(
                 makeReq({ session, oidc: { isAuthenticated: () => false } }),
                 res as never,
@@ -288,12 +339,40 @@ describe("Auth", () => {
             expect(save).toHaveBeenCalled();
         });
 
+        it("checkAuth still serves the logged-out SPA when persisting a lapsed SSO session fails", () => {
+            vi.spyOn(totp, "isTotpEnabled").mockReturnValue(false);
+            vi.spyOn(openID, "isOpenIDEnabled").mockReturnValue(true);
+            const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+            const saveError = new Error("store unavailable");
+            const session = {
+                loggedIn: true,
+                sessionKind: "interactive",
+                lastAuthState: { totpEnabled: false, ssoEnabled: true },
+                save: (cb: (err?: unknown) => void) => cb(saveError)
+            };
+            const res = makeRes();
+            const next = vi.fn();
+
+            auth.checkAuth(makeReq({ session, oidc: { isAuthenticated: () => false } }), res as never, next);
+
+            expect(session.loggedIn).toBe(false);
+            expect(consoleError).toHaveBeenCalledWith("Error saving session after OIDC session lapse:", saveError);
+            expect(next).toHaveBeenCalledOnce();
+            expect(res.redirectedTo).toBeUndefined();
+        });
+
         it("checkAuth falls through to next on the normal logged-in path", () => {
             vi.spyOn(totp, "isTotpEnabled").mockReturnValue(false);
             vi.spyOn(openID, "isOpenIDEnabled").mockReturnValue(false);
             const next = vi.fn();
             auth.checkAuth(
-                makeReq({ session: { loggedIn: true, lastAuthState: { totpEnabled: false, ssoEnabled: false } } }),
+                makeReq({
+                    session: {
+                        loggedIn: true,
+                        sessionKind: "interactive",
+                        lastAuthState: { totpEnabled: false, ssoEnabled: false }
+                    }
+                }),
                 makeRes() as never,
                 next
             );
@@ -342,8 +421,52 @@ describe("Auth", () => {
 
             // logged in -> next
             const next3 = vi.fn();
-            auth.checkApiAuth(makeReq({ session: { loggedIn: true } }), makeRes() as never, next3);
+            auth.checkApiAuth(
+                makeReq({ session: { loggedIn: true, sessionKind: "interactive" } }),
+                makeRes() as never,
+                next3
+            );
             expect(next3).toHaveBeenCalled();
+        });
+
+        it("checkApiAuth refuses a sync session and a logged-in session without a kind", () => {
+            for (const session of [ { loggedIn: true, sessionKind: "sync" }, { loggedIn: true } ]) {
+                const res = makeRes();
+                auth.checkApiAuth(makeReq({ session }), res as never, vi.fn());
+                expect(res.statusCode).toBe(401);
+            }
+        });
+
+        it("checkSyncAuth takes a sync session alone, and what passes every route as today", () => {
+            const pass = (req: never) => {
+                const next = vi.fn();
+                const res = makeRes();
+                auth.checkSyncAuth(req, res as never, next);
+                return next.mock.calls.length > 0 ? "passed" : res.statusCode;
+            };
+
+            expect(pass(makeReq({ session: { loggedIn: true, sessionKind: "sync" } })))
+                .toBe("passed");
+            expect(pass(makeReq({ session: { loggedIn: true, sessionKind: "interactive" } })))
+                .toBe(401);
+            expect(pass(makeReq({ session: { loggedIn: true } }))).toBe(401);
+
+            const electronReq = makeReq();
+            markAsInternalElectronRequest(electronReq as object);
+            expect(pass(electronReq)).toBe("passed");
+
+            const dbSpy = vi.spyOn(sqlInit, "isDbInitialized").mockReturnValue(false);
+            expect(pass(makeReq())).toBe("passed");
+            dbSpy.mockRestore();
+
+            config.General.noAuthentication = true;
+            refreshAuth();
+            try {
+                expect(pass(makeReq())).toBe("passed");
+            } finally {
+                config.General.noAuthentication = false;
+                refreshAuth();
+            }
         });
 
         it("checkAppInitialized always calls next", () => {
@@ -479,6 +602,82 @@ describe("Auth", () => {
 
             expect(next).toHaveBeenCalled();
         });
+
+        it("checkCredentials requires a valid second factor when TOTP is enabled", async () => {
+            vi.spyOn(sqlInit, "isDbInitialized").mockReturnValue(true);
+            vi.spyOn(passwordService, "isPasswordSet").mockReturnValue(true);
+            vi.spyOn(totp, "isTotpEnabled").mockReturnValue(true);
+            vi.spyOn(totp, "getTotpSecret").mockReturnValue("JBSWY3DPEHPK3PXP");
+            const verifyPasswordSpy = vi.spyOn(passwordEncryptionService, "verifyPassword").mockResolvedValue(true as never);
+            vi.spyOn(totp, "verifyTOTP").mockImplementation((token) => token === "123456");
+            const recoverySpy = vi.spyOn(recoveryCodeService, "verifyRecoveryCode").mockReturnValue(false);
+            const cred = Buffer.from("user:correctpass").toString("base64");
+
+            async function call(headers: Record<string, unknown>) {
+                const res = makeRes();
+                const next = vi.fn();
+                await auth.checkCredentials(makeReq({ headers: { "trilium-cred": cred, ...headers } }), res as never, next);
+                return { res, next };
+            }
+
+            // Missing token -> 401 before the password is checked, so the answer reveals nothing about it.
+            const missing = await call({});
+            expect(missing.next).not.toHaveBeenCalled();
+            expect(missing.res.statusCode).toBe(401);
+            expect(missing.res.body).toBe("TOTP token is required");
+            expect(verifyPasswordSpy).not.toHaveBeenCalled();
+
+            const wrong = await call({ "trilium-totp": "000000" });
+            expect(wrong.next).not.toHaveBeenCalled();
+            expect(wrong.res.statusCode).toBe(401);
+            expect(wrong.res.body).toBe("Incorrect TOTP token");
+
+            // A wrong password is reported as such and never reaches the recovery codes.
+            verifyPasswordSpy.mockResolvedValueOnce(false as never);
+            recoverySpy.mockClear();
+            const wrongPassword = await call({ "trilium-totp": "000000" });
+            expect(wrongPassword.res.statusCode).toBe(401);
+            expect(wrongPassword.res.body).toBe("Incorrect password");
+            expect(recoverySpy).not.toHaveBeenCalled();
+
+            const valid = await call({ "trilium-totp": "123456" });
+            expect(valid.next).toHaveBeenCalled();
+
+            recoverySpy.mockReturnValue(true);
+            const recovery = await call({ "trilium-totp": "AAAAAAAAAAAAAAAAAAAAAA==" });
+            expect(recovery.next).toHaveBeenCalled();
+            expect(recoverySpy).toHaveBeenLastCalledWith("AAAAAAAAAAAAAAAAAAAAAA==");
+        });
+
+        // `checkCredentials` runs as middleware, before the route handler opens a CLS context, and
+        // `verifyTOTP()` records the code's time step as an option.
+        it("checkCredentials accepts a real TOTP code outside a CLS context and records its time step", async () => {
+            const { secret } = Totp.generateKey({ issuer: "Trilium", user: "spec" });
+            cls.init(() => {
+                options.setOption("mfaMethod", "totp");
+                totp.setSecret(secret);
+            });
+            vi.spyOn(sqlInit, "isDbInitialized").mockReturnValue(true);
+            vi.spyOn(passwordService, "isPasswordSet").mockReturnValue(true);
+            vi.spyOn(passwordEncryptionService, "verifyPassword").mockResolvedValue(true as never);
+            const [ code ] = Totp.generatePasscodes({ secret }, generateConfig());
+            expect(code).toBeDefined();
+
+            const res = makeRes();
+            const next = vi.fn();
+            await auth.checkCredentials(makeReq({
+                headers: { "trilium-cred": Buffer.from("user:pw").toString("base64"), "trilium-totp": code }
+            }), res as never, next);
+
+            expect(res.statusCode).toBe(0);
+            expect(next).toHaveBeenCalled();
+            expect(Number(options.getOptionOrNull("totpLastUsedStep"))).toBeGreaterThan(0);
+
+            cls.init(() => {
+                totp.resetTotp();
+                options.setOption("totpLastUsedStep", "");
+            });
+        });
     });
 
     describe("verifyLoginCredentials", () => {
@@ -492,10 +691,12 @@ describe("Auth", () => {
         it("does not consume a recovery code when the password is wrong", async () => {
             vi.spyOn(passwordEncryptionService, "verifyPassword").mockResolvedValue(false as never);
             vi.spyOn(totp, "isTotpEnabled").mockReturnValue(true);
-            const validateSpy = vi.spyOn(totp, "validateTOTP").mockReturnValue(false);
+            vi.spyOn(totp, "getTotpSecret").mockReturnValue("JBSWY3DPEHPK3PXP");
+            const validateSpy = vi.spyOn(totp, "verifyTOTP").mockReturnValue(false);
             const recoverySpy = vi.spyOn(recoveryCodeService, "verifyRecoveryCode").mockReturnValue(true);
 
-            expect(await verifyLoginCredentials("wrong-password", RECOVERY_CODE)).toBe("password");
+            expect(await cls.init(() => verifyLoginCredentials("wrong-password", RECOVERY_CODE)))
+                .toEqual({ factor: "password" });
 
             // The second factor must never be evaluated when the password is wrong: verifying a
             // recovery code consumes it, so doing so here would burn a single-use code on a login
@@ -507,9 +708,9 @@ describe("Auth", () => {
         it("returns null for a correct password when TOTP is disabled", async () => {
             vi.spyOn(passwordEncryptionService, "verifyPassword").mockResolvedValue(true as never);
             vi.spyOn(totp, "isTotpEnabled").mockReturnValue(false);
-            const validateSpy = vi.spyOn(totp, "validateTOTP").mockReturnValue(false);
+            const validateSpy = vi.spyOn(totp, "verifyTOTP").mockReturnValue(false);
 
-            expect(await verifyLoginCredentials("correct", "")).toBeNull();
+            expect(await cls.init(() => verifyLoginCredentials("correct", ""))).toBeNull();
             // With TOTP disabled the second factor is skipped entirely.
             expect(validateSpy).not.toHaveBeenCalled();
         });
@@ -517,10 +718,11 @@ describe("Auth", () => {
         it("returns null for a correct password with a valid TOTP token, without touching recovery codes", async () => {
             vi.spyOn(passwordEncryptionService, "verifyPassword").mockResolvedValue(true as never);
             vi.spyOn(totp, "isTotpEnabled").mockReturnValue(true);
-            vi.spyOn(totp, "validateTOTP").mockReturnValue(true);
+            vi.spyOn(totp, "getTotpSecret").mockReturnValue("JBSWY3DPEHPK3PXP");
+            vi.spyOn(totp, "verifyTOTP").mockReturnValue(true);
             const recoverySpy = vi.spyOn(recoveryCodeService, "verifyRecoveryCode").mockReturnValue(false);
 
-            expect(await verifyLoginCredentials("correct", "123456")).toBeNull();
+            expect(await cls.init(() => verifyLoginCredentials("correct", "123456"))).toBeNull();
             // A valid TOTP token short-circuits, so recovery codes are never inspected.
             expect(recoverySpy).not.toHaveBeenCalled();
         });
@@ -528,20 +730,293 @@ describe("Auth", () => {
         it("consumes a recovery code only after the password is verified", async () => {
             vi.spyOn(passwordEncryptionService, "verifyPassword").mockResolvedValue(true as never);
             vi.spyOn(totp, "isTotpEnabled").mockReturnValue(true);
-            vi.spyOn(totp, "validateTOTP").mockReturnValue(false);
+            vi.spyOn(totp, "getTotpSecret").mockReturnValue("JBSWY3DPEHPK3PXP");
+            vi.spyOn(totp, "verifyTOTP").mockReturnValue(false);
             const recoverySpy = vi.spyOn(recoveryCodeService, "verifyRecoveryCode").mockReturnValue(true);
 
-            expect(await verifyLoginCredentials("correct", RECOVERY_CODE)).toBeNull();
+            expect(await cls.init(() => verifyLoginCredentials("correct", RECOVERY_CODE)))
+                .toBeNull();
             expect(recoverySpy).toHaveBeenCalledWith(RECOVERY_CODE);
         });
 
         it("rejects a correct password paired with an invalid second factor", async () => {
             vi.spyOn(passwordEncryptionService, "verifyPassword").mockResolvedValue(true as never);
             vi.spyOn(totp, "isTotpEnabled").mockReturnValue(true);
-            vi.spyOn(totp, "validateTOTP").mockReturnValue(false);
+            vi.spyOn(totp, "getTotpSecret").mockReturnValue("JBSWY3DPEHPK3PXP");
+            vi.spyOn(totp, "verifyTOTP").mockReturnValue(false);
             vi.spyOn(recoveryCodeService, "verifyRecoveryCode").mockReturnValue(false);
 
-            expect(await verifyLoginCredentials("correct", "000000")).toBe("totp");
+            expect(await cls.init(() => verifyLoginCredentials("correct", "000000")))
+                .toEqual({ factor: "totp" });
+        });
+
+        describe("wrong codes, waits and states of the factor", () => {
+            const verify = (token: string) =>
+                cls.init(() => verifyLoginCredentials("correct", token));
+            const attempts = () => device_records.readDeviceRecord("signInAttemptRecord")
+                .map(({ name, count }) => `${name}:${count}`);
+
+            beforeEach(() => {
+                vi.spyOn(passwordEncryptionService, "verifyPassword")
+                    .mockResolvedValue(true as never);
+                vi.spyOn(totp, "isTotpEnabled").mockReturnValue(true);
+                vi.spyOn(totp, "getTotpSecret").mockReturnValue("JBSWY3DPEHPK3PXP");
+                cls.init(() => {
+                    for (const name of [
+                        "totpWrongCodeCount",
+                        "signInAttemptRecord",
+                        "secondFactorState"
+                    ] as const) {
+                        options.setOption(name, "");
+                    }
+                });
+            });
+
+            it("starts a wait after five wrong codes; recovery codes pass uncounted", async () => {
+                const verifyCode = vi.spyOn(totp, "verifyTOTP").mockReturnValue(false);
+                const recovery = vi.spyOn(recoveryCodeService, "verifyRecoveryCode")
+                    .mockReturnValue(false);
+                for (let i = 0; i < 5; i++) {
+                    expect(await verify("000000")).toEqual({ factor: "totp" });
+                }
+
+                verifyCode.mockReturnValue(true);
+                const waiting = await verify("123456");
+                expect(waiting).toMatchObject({ factor: "totp", reason: "wait" });
+                expect(waiting?.waitUntil).toBeGreaterThan(Date.now());
+                expect(describeRefusal(waiting as never)).toContain("Try again after");
+
+                recovery.mockReturnValue(true);
+                expect(await verify(RECOVERY_CODE)).toBeNull();
+                recovery.mockReturnValue(false);
+                expect(await verify(RECOVERY_CODE)).toEqual({ factor: "totp" });
+                expect(attempts()).toEqual([ "wrong-code:6", "wrong-recovery-code:1" ]);
+                expect(readWrongCodes().count).toBe(5);
+            });
+
+            it("refuses a code while the stored step lies ahead, without counting it", async () => {
+                vi.spyOn(totp, "verifyTOTP").mockReturnValue(false);
+                vi.spyOn(totp, "getStepWaitUntil").mockReturnValue(Date.now() + 3600 * 1000);
+
+                const refusal = await verify("123456");
+
+                expect(refusal).toMatchObject({ factor: "totp", reason: "step-ahead" });
+                expect(describeRefusal(refusal as never)).toContain("server clock was ahead");
+                expect(options.getOption("totpWrongCodeCount")).toBe("");
+            });
+
+            it("refuses every code of a factor that cannot be checked, and says why", async () => {
+                vi.spyOn(totp, "getTotpSecret").mockReturnValue(null);
+
+                const refusal = await verify("123456");
+
+                expect(refusal).toEqual({ factor: "totp", reason: "unreadable" });
+                expect(describeRefusal(refusal as never)).toContain("TRILIUM_RESET_SECOND_FACTOR");
+                expect(attempts()).toEqual([ "wrong-code:1" ]);
+            });
+
+            it("refuses logins without the reset words while the factor is removed", async () => {
+                cls.init(() => options.setOption("secondFactorState", "removed"));
+                expect(await verify("")).toEqual({ factor: "totp", reason: "removed" });
+                expect(describeRefusal({ factor: "totp", reason: "removed" }))
+                    .toContain("was removed");
+                expect(attempts()).toEqual([ "no-code:1" ]);
+
+                process.env.TRILIUM_RESET_SECOND_FACTOR = "the owner's long words of reset";
+                takeResetWords();
+                expect(await verify("123456")).toEqual({ factor: "totp" });
+                expect(await verify("the owner's long words of reset")).toBeNull();
+                expect(readWrongCodes().count).toBe(1);
+                cls.init(() => markEnrolled());
+            });
+
+            it("records a right password without a code, which starts no wait", async () => {
+                for (let i = 0; i < 10; i++) {
+                    expect(await verify("")).toEqual({ factor: "totp" });
+                }
+
+                expect(attempts()).toEqual([ "no-code:10" ]);
+                expect(readWrongCodes().count).toBe(0);
+                expect(describeRefusal({ factor: "totp" })).toBe("Incorrect TOTP token");
+            });
+
+            it("describes refusals in the server's language, wrong codes in English", async () => {
+                const waitUntil = Date.parse("2026-01-01T00:00:00.000Z");
+                const texts = {
+                    "second_factor.refused-wait": "wait {{time}}",
+                    "second_factor.refused-step-ahead": "ahead {{time}}",
+                    "second_factor.refused-unreadable": "unreadable",
+                    "second_factor.refused-removed": "removed"
+                };
+
+                const messages = await withServerTexts(texts, () => [
+                    describeRefusal({ factor: "totp", reason: "wait", waitUntil }),
+                    describeRefusal({ factor: "totp", reason: "step-ahead", waitUntil }),
+                    describeRefusal({ factor: "totp", reason: "unreadable" }),
+                    describeRefusal({ factor: "totp", reason: "removed" }),
+                    describeRefusal({ factor: "totp" })
+                ]);
+
+                expect(messages).toEqual([
+                    "wait 2026-01-01T00:00:00.000Z",
+                    "ahead 2026-01-01T00:00:00.000Z",
+                    "unreadable",
+                    "removed",
+                    "Incorrect TOTP token"
+                ]);
+            });
         });
     });
 }, 60_000);
+
+/**
+ * The gate that stands in for everything else while an instance is in setup mode with a knowledge
+ * base still behind it.
+ *
+ * Driven directly rather than over HTTP: setup mode makes the whole application report itself
+ * uninitialized, which is not a state the shared test fixture can be put into and taken back out of
+ * around a supertest call.
+ */
+describe("the setup wizard's gate", () => {
+    type GateOpts = {
+        token?: string;
+        internalElectron?: boolean;
+        /** Which guard to drive; `checkSetupAuth` by default. */
+        middleware?: "checkSetupAuth" | "checkApiAuth" | "checkApiAuthOrElectron";
+    };
+
+    /** A request carrying the token, or nothing, plus what the middleware did with it. */
+    function callGate({ token, internalElectron = false, middleware = "checkSetupAuth" }: GateOpts = {}) {
+        const req = {
+            headers: token ? { "trilium-setup-auth": token } : {},
+            method: "POST",
+            path: "/api/database/backup-database",
+            session: {}
+        } as unknown as Request;
+        if (internalElectron) {
+            markAsInternalElectronRequest(req);
+        }
+
+        const outcome = { passed: false, status: 0 };
+        const res = {
+            setHeader: () => res,
+            status: (code: number) => {
+                outcome.status = code;
+                return res;
+            },
+            send: () => res
+        } as unknown as Response & { setHeader: () => unknown };
+        const next: NextFunction = () => {
+            outcome.passed = true;
+        };
+
+        auth[middleware](req, res as unknown as Response, next);
+
+        return outcome;
+    }
+
+    beforeAll(() => {
+        config.General.noAuthentication = false;
+        refreshAuth();
+    });
+
+    beforeEach(() => {
+        resetSetupAuth();
+        // An instance the app sent back to setup, with the fixture's knowledge base behind it.
+        enterSetupMode({ lang: "en" });
+    });
+
+    afterEach(() => {
+        leaveSetupMode();
+        resetSetupAuth();
+    });
+
+    it("refuses a request that has not unlocked the knowledge base", () => {
+        // Nothing else in this file covers it: every other check here gives way while the database
+        // reports itself uninitialized, which is exactly what setup mode makes it report.
+        expect(callGate()).toEqual({ passed: false, status: 401 });
+        expect(callGate({ token: "not a token" })).toEqual({ passed: false, status: 401 });
+    });
+
+    it("lets through a request carrying the token the password bought", async () => {
+        vi.spyOn(passwordEncryptionService, "verifyPassword").mockResolvedValue(true as never);
+        const token = await authenticateSetup("whatever the fixture's is");
+
+        expect(callGate({ token: token ?? "" })).toMatchObject({ passed: true });
+
+        vi.restoreAllMocks();
+    });
+
+    it("lets the desktop's own renderer through, since nobody else can be it", () => {
+        expect(callGate({ internalElectron: true })).toMatchObject({ passed: true });
+    });
+
+    it("asks nothing of an instance that has already said it trusts whoever can reach it", () => {
+        config.General.noAuthentication = true;
+        refreshAuth();
+        try {
+            expect(callGate()).toMatchObject({ passed: true });
+        } finally {
+            config.General.noAuthentication = false;
+            refreshAuth();
+        }
+    });
+
+    it("stands down once the knowledge base is gone, which is where a first run begins", () => {
+        leaveSetupMode();
+
+        expect(callGate()).toMatchObject({ passed: true });
+    });
+
+    it("stays locked where no password is set, since the row of the password syncs", () => {
+        const hash = sqlService.getValue<string>(
+            "SELECT value FROM options WHERE name = 'passwordVerificationHash'"
+        );
+        sqlService.execute("UPDATE options SET value = '' WHERE name = 'passwordVerificationHash'");
+        try {
+            expect(callGate()).toEqual({ passed: false, status: 401 });
+            expect(callGate({ middleware: "checkApiAuth" }))
+                .toEqual({ passed: false, status: 401 });
+        } finally {
+            sqlService.execute(
+                "UPDATE options SET value = ? WHERE name = 'passwordVerificationHash'",
+                [ hash ]
+            );
+        }
+    });
+
+    describe("and the rest of the API, which stands down for the same reason", () => {
+        // The wizard's own routes are not the only ones reachable while it is open. Every ordinary
+        // API guard gives way on an instance that reports itself uninitialized — which setup mode
+        // makes it report — and the database is attached the whole time, so anything reaching it
+        // through SQL rather than through becca works. Backing the knowledge base up and then
+        // downloading that backup is two such requests, and would have been the whole of it.
+        for (const middleware of [ "checkApiAuth", "checkApiAuthOrElectron" ] as const) {
+            it(`refuses an unauthenticated request through ${middleware} while the wizard is locked`, () => {
+                expect(callGate({ middleware })).toEqual({ passed: false, status: 401 });
+            });
+
+            it(`lets ${middleware} through once the wizard has been unlocked`, async () => {
+                vi.spyOn(passwordEncryptionService, "verifyPassword").mockResolvedValue(true as never);
+                const token = await authenticateSetup("whatever the fixture's is");
+
+                // The client sends the token on every request once it holds one, so the rest of the
+                // wizard's own needs — keyboard actions, options, network addresses — keep working.
+                expect(callGate({ middleware, token: token ?? "" })).toMatchObject({ passed: true });
+
+                vi.restoreAllMocks();
+            });
+
+            it(`lets ${middleware} through on a first run, which has nothing to protect`, () => {
+                // No marker, so nothing behind the wizard, and no database open either: the state
+                // the bypass was written for, and the one it has to go on allowing.
+                leaveSetupMode();
+                vi.spyOn(sqlInit, "isDbInitialized").mockReturnValue(false);
+
+                expect(callGate({ middleware })).toMatchObject({ passed: true });
+
+                vi.restoreAllMocks();
+            });
+        }
+    });
+});

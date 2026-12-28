@@ -19,8 +19,8 @@ import * as ws from "./ws.js";
 // Provide a no-op so looking up an unknown branch id doesn't blow up.
 (globalThis as any).logError = (globalThis as any).logError ?? (() => {});
 
-branchService.moveAfterBranch = vi.fn(async () => {}) as typeof branchService.moveAfterBranch;
-branchService.moveToParentNote = vi.fn(async () => {}) as typeof branchService.moveToParentNote;
+branchService.moveAfterBranch = vi.fn(async () => true) as typeof branchService.moveAfterBranch;
+branchService.moveToParentNote = vi.fn(async () => true) as typeof branchService.moveToParentNote;
 branchService.cloneNoteAfter = vi.fn(async () => {}) as typeof branchService.cloneNoteAfter;
 branchService.cloneNoteToBranch = vi.fn(async () => {}) as typeof branchService.cloneNoteToBranch;
 toastService.showMessage = vi.fn() as typeof toastService.showMessage;
@@ -67,39 +67,38 @@ describe("isClipboardEmpty", () => {
 });
 
 describe("copy", () => {
+    const originalClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    let $link: JQuery<HTMLElement>;
+
+    /** Replace `navigator.clipboard`, which happy-dom exposes as a getter-only property. */
+    function setClipboard(value: unknown) {
+        Object.defineProperty(navigator, "clipboard", { configurable: true, get: () => value });
+    }
+
+    beforeEach(() => {
+        $link = $("<a>").attr("href", "ref").text("Child link");
+        linkService.createLink = vi.fn(async () => $link) as typeof linkService.createLink;
+    });
+
     afterEach(() => {
-        delete (window as any).electronApi;
+        vi.restoreAllMocks();
         delete (globalThis as any).ClipboardItem;
+        if (originalClipboard) {
+            Object.defineProperty(navigator, "clipboard", originalClipboard);
+        }
     });
 
-    it("sets copy mode and toasts on a non-Electron platform", async () => {
-        const { childBranchId } = buildParentWithChild();
-        expect(utils.isElectron()).toBe(false);
-
-        await clipboard.copy([childBranchId]);
-
-        expect(clipboard.isClipboardEmpty()).toBe(false);
-        expect(toastService.showMessage).toHaveBeenCalledTimes(1);
-    });
-
-    it("writes reference links to the system clipboard on Electron", async () => {
+    it("sets copy mode and writes reference links to the system clipboard", async () => {
         const { parent, childBranchId, childNoteId } = buildParentWithChild();
-
-        (window as any).electronApi = {};
         const writeSpy = vi.fn(async (..._args: any[]) => {});
-        // happy-dom exposes `navigator.clipboard` as a getter-only property, so define our own.
-        Object.defineProperty(navigator, "clipboard", {
-            configurable: true,
-            get: () => ({ write: writeSpy })
-        });
+        setClipboard({ write: writeSpy });
         (globalThis as any).ClipboardItem = class {
             constructor(public readonly data: Record<string, unknown>) {}
         };
 
-        const link = $("<a>").attr("href", "ref").text("Child link");
-        linkService.createLink = vi.fn(async () => link) as typeof linkService.createLink;
-
         await clipboard.copy([childBranchId]);
+
+        expect(clipboard.isClipboardEmpty()).toBe(false);
 
         // The link key is `${branch.parentNoteId}/${branch.noteId}` with the reference-link option.
         expect(linkService.createLink).toHaveBeenCalledTimes(1);
@@ -112,13 +111,99 @@ describe("copy", () => {
         // The html slot carries the link's outerHTML; the plain slot carries its text.
         const htmlBlob = items[0].data["text/html"] as Blob;
         const plainBlob = items[0].data["text/plain"] as Blob;
-        expect(htmlBlob).toBeInstanceOf(Blob);
-        expect(plainBlob).toBeInstanceOf(Blob);
         expect(htmlBlob.type).toBe("text/html");
         expect(plainBlob.type).toBe("text/plain");
-        expect(await htmlBlob.text()).toBe(link[0].outerHTML);
+        expect(await htmlBlob.text()).toBe($link[0].outerHTML);
         expect(await plainBlob.text()).toBe("Child link");
 
+        expect(toastService.showMessage).toHaveBeenCalledTimes(1);
+    });
+
+    it("links each copied note by its whole note path", async () => {
+        buildNote({
+            id: "root", title: "root", children: [
+                { id: "grandparent", title: "Grandparent", children: [
+                    { id: "parentNote", title: "Parent", children: [ { id: "childNote", title: "Child" } ] }
+                ] }
+            ]
+        });
+        const childBranchId = froca.getNoteFromCache("parentNote")?.childToBranch.childNote;
+        expect(childBranchId).toBeDefined();
+        setClipboard(undefined);
+        vi.spyOn(utils, "copyHtmlToClipboard").mockReturnValue(true);
+
+        await clipboard.copy([ childBranchId ?? "" ]);
+
+        expect(linkService.createLink).toHaveBeenCalledWith("root/grandparent/parentNote/childNote", { referenceLink: true });
+    });
+
+    it("writes links that also work in another application", async () => {
+        const { childBranchId } = buildParentWithChild();
+        setClipboard(undefined);
+        const copyHtmlToClipboard = vi.spyOn(utils, "copyHtmlToClipboard").mockReturnValue(true);
+        const isElectron = vi.spyOn(utils, "isElectron");
+        const copiedHtml = () => copyHtmlToClipboard.mock.lastCall?.[0];
+        const useNoteLink = () => {
+            $link = $(`<span><a class="reference-link" href="#root/parent/child">Child link</a></span>`);
+        };
+
+        // In a browser, the address of the page.
+        useNoteLink();
+        isElectron.mockReturnValue(false);
+        await clipboard.copy([childBranchId]);
+        const pageLink = new URL("#root/parent/child", document.baseURI).href;
+        expect(pageLink).toMatch(/^https?:.*#root\/parent\/child$/);
+        expect(copiedHtml()).toBe(`<span><a class="reference-link" href="${pageLink}">Child link</a></span>`);
+
+        // In the desktop app, an app link, with the scheme of a development build in one.
+        useNoteLink();
+        isElectron.mockReturnValue(true);
+        await clipboard.copy([childBranchId]);
+        expect(copiedHtml()).toBe(`<span><a class="reference-link" href="trilium://notes/root/parent/child">Child link</a></span>`);
+
+        useNoteLink();
+        glob.isDev = true;
+        try {
+            await clipboard.copy([childBranchId]);
+        } finally {
+            glob.isDev = false;
+        }
+        expect(copiedHtml()).toBe(`<span><a class="reference-link" href="trilium-dev://notes/root/parent/child">Child link</a></span>`);
+        expect(copyHtmlToClipboard).toHaveBeenLastCalledWith(expect.any(String), "Child link");
+    });
+
+    it("falls back to the copy event when the asynchronous Clipboard API is unavailable", async () => {
+        const { childBranchId } = buildParentWithChild();
+        // No `navigator.clipboard` at all, as when Trilium is served over plain HTTP on a LAN (#10723).
+        setClipboard(undefined);
+        const copyHtmlToClipboard = vi.spyOn(utils, "copyHtmlToClipboard").mockReturnValue(true);
+
+        await clipboard.copy([childBranchId]);
+
+        expect(copyHtmlToClipboard).toHaveBeenCalledWith($link[0].outerHTML, "Child link");
+        expect(clipboard.isClipboardEmpty()).toBe(false);
+        expect(toastService.showMessage).toHaveBeenCalledTimes(1);
+    });
+
+    it("still copies onto Trilium's own clipboard when the system clipboard refuses the links", async () => {
+        const { childBranchId } = buildParentWithChild();
+        setClipboard(undefined);
+        vi.spyOn(utils, "copyHtmlToClipboard").mockReturnValue(false);
+
+        await clipboard.copy([childBranchId]);
+
+        // The notes stay pasteable within the tree, so the toast reports the partial success.
+        expect(clipboard.isClipboardEmpty()).toBe(false);
+        expect(toastService.showMessage).toHaveBeenCalledTimes(1);
+        expect(vi.mocked(toastService.showMessage).mock.calls[0].slice(1)).toEqual([5000, "bx bx-error"]);
+    });
+
+    it("skips the system clipboard when there is nothing to copy", async () => {
+        const copyHtmlToClipboard = vi.spyOn(utils, "copyHtmlToClipboard");
+
+        await clipboard.copy([]);
+
+        expect(copyHtmlToClipboard).not.toHaveBeenCalled();
         expect(toastService.showMessage).toHaveBeenCalledTimes(1);
     });
 });
@@ -152,7 +237,7 @@ describe("pasteAfter", () => {
         } as any;
 
         // "missing-branch" is dropped by isClipboardEmpty()'s filter before the clone loop runs.
-        clipboard.copy([childBranchId, "missing-branch", orphanBranchId]);
+        await clipboard.copy([childBranchId, "missing-branch", orphanBranchId]);
         vi.clearAllMocks();
 
         await clipboard.pasteAfter("target-branch");
@@ -193,7 +278,7 @@ describe("pasteInto", () => {
             getNote: async () => null
         } as any;
 
-        clipboard.copy([childBranchId, "missing-branch", orphanBranchId]);
+        await clipboard.copy([childBranchId, "missing-branch", orphanBranchId]);
         vi.clearAllMocks();
 
         await clipboard.pasteInto("parent-branch");

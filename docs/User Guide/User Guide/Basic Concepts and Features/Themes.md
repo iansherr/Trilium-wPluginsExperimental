@@ -1,9 +1,15 @@
 # Themes
 ## Default Themes
 
-Trilium comes with a couple pre-installed color themes, with the default being a light theme. To switch to a dark theme or any other available theme, navigate to the Options menu (accessible via the app icon in the top-left corner), select the Appearance tab, and choose your preferred theme.
+Trilium comes with a couple pre-installed color themes, with the default being a light theme. To switch to a dark theme or any other available theme, navigate to the <span class="tn-icon bx bx-cog"></span> Options menu (accessible via the app icon in the top-left corner), select the Appearance tab, and choose your preferred theme. The _Theme_ submenu of the <a class="reference-link" href="UI%20Elements/Global%20menu.md">Global menu</a> switches the theme and the color scheme as well.
 
-![Dark Theme](Themes_dark-theme.png)
+<figure class="image"><img style="aspect-ratio:1616/720;" src="Themes_demo-dark.webp" width="1616" height="720"></figure>
+
+While a dark theme is active, Trilium asks the Dark Reader browser extension not to darken the page a second time. Dark Reader still darkens the light themes. After switching from a dark theme to a light one, reload the page (<kbd>Ctrl</kbd>+<kbd>R</kbd>) for Dark Reader to take effect again.
+
+## E-ink screens
+
+An e-paper screen refreshes slowly and shows no fine shading, so transitions, shadows and translucent panels come out as smudges and flicker. On such a device, go to the <span class="tn-icon bx bx-cog"></span> Options → _Appearance_ → _E-ink display_ and turn on _E-ink mode_. It shows the app in a plain light theme with white surfaces in place of the chosen theme, and turns off transitions and animations, shadows and background effects at once, whatever the _Performance_ settings say, hiding them while it is on. In a handwriting note laid out in pages, the area around the pages is white too, and each page has a black outline. The lines and dots of the paper are drawn in a solid gray. On a phone-sized screen, a swipe from the left edge does not open the note tree, as the palm resting on that edge while writing would set it off; the _Note tree_ button at the start of the title row and the system back button still open it. The login page follows the mode as well. The setting is per device, so the same notes keep their effects on other screens. The mobile app turns the mode on by itself when installed on an Onyx Boox tablet, from its first setup screen; it can be turned off as usual.
 
 ## Creating Custom CSS Themes
 
@@ -11,16 +17,16 @@ Trilium supports custom user themes, allowing you to personalize the application
 
 1.  **Create a CSS Code Note**: Start by creating a new [code note](../Note%20Types/Code.md) with the `CSS` type.
 2.  **Annotate with** `#appTheme`: Add the [attribute](../Advanced%20Usage/Attributes.md) `#appTheme=my-theme-name` to your note, where `my-theme-name` is the name of your custom theme.
-3.  **Define Your Styles**: Write your custom CSS within the note. Below is an example of a custom theme:
+3.  **Define Your Styles**: Write your custom CSS within the note.
 
-```
-@font-face {
+<details open="">
+    <summary>Example of a custom theme</summary>
+    <pre><code class="language-text-x-trilium-auto">@font-face {
   font-family: 'Raleway';
   font-style: normal;
   font-weight: 400;
   src: url('/custom/fonts/raleway.woff2') format('woff2');
-}
-
+}&#10;
 :root {
     --main-font-family: 'Raleway' !important;
     --main-font-size: normal;
@@ -28,8 +34,7 @@ Trilium supports custom user themes, allowing you to personalize the application
     --tree-font-size: normal;
     --detail-font-family: inherit;
     --detail-font-size: normal;
-    --detail-text-font-family: 'Garamond' !important;
-
+    --detail-text-font-family: 'Garamond' !important;&#10;
     --main-background-color: #404552;
     --main-text-color: #AFB8C6;
     --main-border-color: #AFB8C6;
@@ -57,27 +62,30 @@ Trilium supports custom user themes, allowing you to personalize the application
     --link-color: lightskyblue;
     --modal-background-color: #404552;
     --modal-backdrop-color: black;
-    --scrollbar-border-color: rgba(175, 184, 198, 0.5);
-}
-
+    --scrollbar-thumb-color: rgba(175, 184, 198, 0.5);
+}&#10;
 body .note-detail-text {
     font-size: 120%;
-}
-
+}&#10;
 body .CodeMirror {
     filter: invert(100%) hue-rotate(180deg);
-}
-```
+}</code></pre>
+    <p>&nbsp;</p>
+</details>
+
+ 
 
 ### Activating Your Custom Theme
 
 Once you've created your custom theme:
 
-1.  Go to "Menu" -> "Options" -> "Appearance."
+1.  Go to "Menu" -> "Options" (<span class="tn-icon bx bx-cog"></span>) -> "Appearance."
 2.  In the theme selection dropdown, you should see your custom theme listed under the name you provided with the `#appTheme` [label](../Advanced%20Usage/Attributes.md).
 3.  Select your custom theme to activate it.
 
-If you make changes to your theme, press <kbd>Ctrl</kbd> + <kbd>R</kbd> to reload the frontend and apply your updates.
+Your custom theme is also listed under <a class="reference-link" href="UI%20Elements/Global%20menu.md">Global menu</a> → _Theme_, with the icon of its note.
+
+If you make changes to your theme, press Ctrl + R to reload the frontend and apply your updates.
 
 ### Sharing and Importing Themes
 
@@ -110,9 +118,9 @@ For example:
 
 When Trilium's frontend starts, all notes labeled with `appCss` are automatically included in the style element of the HTML page.
 
-After making changes, press <kbd>Ctrl</kbd> + <kbd>R</kbd> to reload the frontend and apply your new styles.
+After making changes, press Ctrl + R to reload the frontend and apply your new styles.
 
-![](Themes_image.png)
+![](Themes_image.jpg)
 
 ### Styling Specific Notes in the Tree
 

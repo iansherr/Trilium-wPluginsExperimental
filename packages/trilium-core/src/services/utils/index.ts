@@ -1,21 +1,37 @@
+import { isFontMimeType } from "@triliumnext/commons/src/lib/font_mimes.js";
+import {
+    blobIdFromDigest, normalize, removeDiacritic
+} from "@triliumnext/commons/src/lib/utils.js";
+import {
+    CANVAS_ATTACHMENT_MIME, getNoteFileExtension as getKnownNoteFileExtension
+} from "@triliumnext/commons/src/lib/notes.js";
+
 import { getCrypto } from "../encryption/crypto";
 import { getPlatform } from "../platform";
 import { sanitizeFileName } from "../sanitizer";
 import { encodeBase64 } from "./binary";
 import { extensions as mimeToExt, types as extToMime } from "mime-types";
-import escape from "escape-html";
 import { basename, extname } from "./path";
+import { stripTags } from "./strip_tags";
 import { NoteMeta } from "../../meta";
+
+export { escapeHtml, isValidEntityId } from "@triliumnext/commons/src/lib/utils.js";
+export { stripTags };
 
 export function isDev() { return getPlatform().getEnv("TRILIUM_ENV") === "dev"; }
 export function isElectron() { return getPlatform().isElectron; }
 export function isMac() { return getPlatform().isMac; }
 export function isWindows() { return getPlatform().isWindows; }
 export function isLinux() { return getPlatform().isLinux; }
+/** Whether the app runs on an e-paper tablet: the mobile app sets `TRILIUM_EINK_DEVICE` on a Boox. */
+export function isEInkDevice() { return getPlatform().getEnv("TRILIUM_EINK_DEVICE") === "true"; }
 
 // render and book are string note in the sense that they are expected to contain empty string
-const STRING_NOTE_TYPES = new Set(["text", "code", "relationMap", "search", "render", "book", "mermaid", "canvas", "webView"]);
-const STRING_MIME_TYPES = new Set(["application/javascript", "application/x-javascript", "application/json", "application/x-sql", "image/svg+xml", "application/inkml+xml"]);
+const STRING_NOTE_TYPES = new Set(["text", "code", "relationMap", "search", "render", "book", "mermaid", "canvas", "webView", "plugin"]);
+const STRING_MIME_TYPES = new Set([
+    "application/javascript", "application/x-javascript", "application/json", "application/x-sql",
+    "image/svg+xml", "application/inkml+xml", CANVAS_ATTACHMENT_MIME
+]);
 
 export function hash(text: string) {
     return encodeBase64(getCrypto().createHash("sha1", text.normalize()));
@@ -49,13 +65,7 @@ export function hashedBlobId(content: string | Uint8Array) {
     }
 
     // sha512 is faster than sha256
-    const base64Hash = encodeBase64(getCrypto().createHash("sha512", content));
-
-    // we don't want such + and / in the IDs
-    const kindaBase62Hash = base64Hash.replaceAll("+", "X").replaceAll("/", "Y");
-
-    // 20 characters of base62 gives us ~120 bit of entropy which is plenty enough
-    return kindaBase62Hash.substr(0, 20);
+    return blobIdFromDigest(getCrypto().createHash("sha512", content));
 }
 
 export function quoteRegex(url: string) {
@@ -68,16 +78,44 @@ export function replaceAll(string: string, replaceWhat: string, replaceWith: str
     return string.replace(new RegExp(quotedReplaceWhat, "g"), replaceWith);
 }
 
-export function removeDiacritic(str: string) {
-    if (!str) {
-        return "";
+export { normalize, removeDiacritic };
+
+/**
+ * Diacritic-stripping + lowercasing normalizer that is GUARANTEED to preserve the
+ * original code-unit length, so a position found in the normalized string maps 1:1
+ * onto the original string for slicing/highlighting. This is what the search
+ * snippet/highlight index math relies on: it finds match offsets on the normalized
+ * text but inserts markers into (or slices) the original text at the same offsets.
+ *
+ * Each character (Unicode code point) is transformed individually, and the original character is
+ * kept whenever the transformed result is a different code-unit length: a bare combining mark that
+ * would vanish, or a ligature that would expand. This trades perfect folding of already-decomposed
+ * content for a hard length invariant.
+ */
+export function normalizePreservingLength(str: string) {
+    let result = "";
+    for (const char of str) {
+        const transformed = removeDiacritic(char).toLowerCase();
+        // Keep the transform only when it stays the same code-unit length as the
+        // source character, otherwise index alignment against the original breaks.
+        result += transformed.length === char.length ? transformed : char;
     }
-    str = str.toString();
-    return str.normalize("NFD").replace(/\p{Diacritic}/gu, "");
+
+    return result;
 }
 
-export function normalize(str: string) {
-    return removeDiacritic(str).toLowerCase();
+/**
+ * Removes every trailing `/` from `str`.
+ *
+ * Written as an index scan rather than `replace(/\/+$/, "")`: that pattern backtracks
+ * polynomially on a value with many slashes (CodeQL js/polynomial-redos).
+ */
+export function trimTrailingSlashes(str: string) {
+    let end = str.length;
+    while (end > 0 && str.charAt(end - 1) === "/") {
+        end--;
+    }
+    return str.slice(0, end);
 }
 
 /**
@@ -160,6 +198,19 @@ export function sanitizeSqlIdentifier(str: string) {
 export const SVG_CONTENT_SECURITY_POLICY = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:";
 
 /**
+ * Headers for stored, non-SVG content served without a `Content-Disposition`. A browser that
+ * navigates to such a response renders it as a document in Trilium's origin, so `sandbox` keeps
+ * its scripts from running. Embedders (`<img>`, `<video>`, `fetch()`, `@font-face`) ignore the
+ * policy. A PDF goes without it, because Chrome refuses to display a sandboxed PDF.
+ */
+export function getInlineContentHeaders(mime: string): Record<string, string> {
+    return {
+        "X-Content-Type-Options": "nosniff",
+        ...(mime === "application/pdf" ? {} : { "Content-Security-Policy": "sandbox" })
+    };
+}
+
+/**
  * Sanitize SVG to remove potentially dangerous elements and attributes.
  * This prevents XSS via script injection in SVG content.
  */
@@ -181,12 +232,19 @@ export function getContentDisposition(filename: string) {
     return `attachment; filename="${uriEncodedFilename}"; filename*=UTF-8''${uriEncodedFilename}`;
 }
 
-export function formatDownloadTitle(fileName: string, type: string | null, mime: string) {
+/**
+ * The name of the file that a download of a note, an attachment or a revision gives it.
+ * `typeExtension` names the file of a note type that this module cannot know, such as one of a
+ * plugin.
+ */
+export function formatDownloadTitle(fileName: string, type: string | null, mime: string, typeExtension?: string) {
     const fileNameBase = !fileName ? "untitled" : sanitizeFileName(fileName);
 
     const getExtension = () => {
-        if (type === "text") return ".html";
-        if (type === "relationMap" || type === "canvas" || type === "search") return ".json";
+        const ext = extname(fileName).toLowerCase().replace(".", "");
+
+        const noteTypeExtension = getNoteFileExtension(type, mime) ?? typeExtension;
+        if (noteTypeExtension) return ext === noteTypeExtension ? "" : `.${noteTypeExtension}`;
         if (!mime) return "";
 
         const mimeLc = mime.toLowerCase();
@@ -196,7 +254,6 @@ export function formatDownloadTitle(fileName: string, type: string | null, mime:
         if (mimeLc === "application/octet-stream") return "";
 
         // if fileName has an extension matching the mime already - reuse it
-        const ext = extname(fileName).toLowerCase().replace(".", "");
         if (ext && extToMime[ext] === mimeLc) return "";
 
         // as last resort try to get extension from mimeType
@@ -205,6 +262,38 @@ export function formatDownloadTitle(fileName: string, type: string | null, mime:
     };
 
     return `${fileNameBase}${getExtension()}`;
+}
+
+/**
+ * The extension, without the dot, of a file holding the content of a note of the given type, as
+ * both the download and the single-note export name it: the one `@triliumnext/commons` knows,
+ * or for a code note the one `mime-types` gives its MIME type; `null` for a type whose file is
+ * named by its MIME type alone, such as a file or an image note.
+ */
+export function getNoteFileExtension(type: string | null, mime: string): string | null {
+    const known = getKnownNoteFileExtension(type, mime);
+    if (known) return known;
+
+    return type === "code" ? (mimeToExt[mime]?.[0] ?? null) : null;
+}
+
+/**
+ * Extension fallback for MIME types the `mime-types` package doesn't recognize —
+ * mostly Trilium's `text/x-` custom MIMEs.
+ */
+export function mapCodeMimeToExtension(mime: string): string | null {
+    switch (mime) {
+        case "text/x-markdown":
+        case "text/markdown":
+        case "text/x-gfm":
+            return "md";
+        case "text/x-ini":
+            return "ini";
+        case "text/x-regex":
+            return "txt";
+        default:
+            return null;
+    }
 }
 
 export function toMap<T extends Record<string, any>>(list: T[], key: keyof T) {
@@ -219,7 +308,41 @@ export function toMap<T extends Record<string, any>>(list: T[], key: keyof T) {
     return map;
 }
 
-export const escapeHtml = escape;
+/**
+ * Escapes `value` for use inside a double-quoted CSS string, one hex escape per character.
+ * Covers the markup characters alongside the quote and the backslash, because the HTML
+ * parser ends a `<style>` element at `</style` no matter what CSS quoting says: an
+ * unescaped value carrying that sequence closes the element, and everything after it in
+ * the response is parsed as markup rather than as stylesheet content.
+ */
+export function escapeCssString(value: string): string {
+    return value.replace(/["'\\<>&\u0000-\u001F\u007F]/g, (char) => `\\${char.charCodeAt(0).toString(16)} `);
+}
+
+/**
+ * Decodes the CSS escape sequences (`\30 `, `\f015`) an icon pack manifest carries when its
+ * glyphs were copied out of a stylesheet instead of written as characters. Callers pass the
+ * result to `escapeCssString()`, which re-escapes a decoded `<` or `"` rather than emitting
+ * it raw, so decoding widens the accepted input without widening the output. A backslash
+ * that starts no hex sequence stays literal text. Code points CSS resolves to U+FFFD — zero,
+ * surrogates, and anything past the Unicode range — resolve to it here too.
+ */
+export function decodeCssEscapes(value: string): string {
+    return value.replace(/\\([0-9a-fA-F]{1,6})(?:\r\n|[ \t\n\f\r])?/g, (_, hex: string) => {
+        const codePoint = parseInt(hex, 16);
+        const isSurrogate = codePoint >= 0xD800 && codePoint <= 0xDFFF;
+        return (codePoint === 0 || codePoint > 0x10FFFF || isSurrogate) ? "\uFFFD" : String.fromCodePoint(codePoint);
+    });
+}
+
+/**
+ * Escapes the `</style` sequences in `stylesheet` so it can be embedded in an inline
+ * `<style>` element without ending it early. `\3c ` is the CSS escape for `<`, so a
+ * sequence inside a string keeps its value; generated CSS carries none anywhere else.
+ */
+export function escapeInlineStylesheet(stylesheet: string): string {
+    return stylesheet.replace(/<(?=\/style)/gi, "\\3c ");
+}
 
 /**
  * Decodes the five HTML entities (and their numeric short forms) that the
@@ -262,6 +385,13 @@ export function safeExtractMessageAndStackFromError(err: unknown): [errMessage: 
     return ["Unknown Error", undefined] as const;
 }
 
+/** The frames of an error's stack, each on a new line, without its message. */
+export function getStackFrames(error: unknown) {
+    const stack = error instanceof Error ? error.stack ?? "" : "";
+    const frames = stack.split("\n").filter((line) => line.trimStart().startsWith("at "));
+    return frames.map((frame) => `\n${frame}`).join("");
+}
+
 export function isEmptyOrWhitespace(str: string | null | undefined) {
     if (!str) return true;
     return str.match(/^ *$/) !== null;
@@ -271,10 +401,28 @@ export function escapeRegExp(str: string) {
     return str.replace(/([.*+?^=!:${}()|\[\]\/\\])/g, "\\$1");
 }
 
+/** The longest text that `toLogText()` keeps. */
+export const LOG_TEXT_MAX_LENGTH = 10_000;
+
+/**
+ * Text from outside the instance as one line of a log: each control character but the tab is
+ * written as its code point, `[U+000A]`, and what goes past `maxLength` is cut. A line feed would
+ * start a line that looks like one of the instance's own.
+ */
+export function toLogText(text: string, maxLength = LOG_TEXT_MAX_LENGTH) {
+    const cut = text.length > maxLength ? `${text.slice(0, maxLength)}…` : text;
+    return cut.replace(CONTROL_CHARACTERS, (character) =>
+        `[U+${character.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0")}]`);
+}
+
+const CONTROL_CHARACTERS = /[\u0000-\u0008\u000A-\u001F\u007F-\u009F\u2028\u2029]/g;
+
 export function removeFileExtension(filePath: string, mime?: string) {
     const extension = extname(filePath).toLowerCase();
 
-    if (mime?.startsWith("video/") || mime?.startsWith("audio/")) {
+    // Dropped by media type rather than by extension: what these carry after the dot is the
+    // format the file is in, which the note's own mime already records.
+    if (mime?.startsWith("video/") || mime?.startsWith("audio/") || isFontMimeType(mime)) {
         return filePath.substring(0, filePath.length - extension.length);
     }
 
@@ -290,7 +438,12 @@ export function removeFileExtension(filePath: string, mime?: string) {
         case ".pdf":
         case ".xlsx":
         case ".csv":
+        case ".gpx":
         case ".triliumsheet":
+        case ".triliummind":
+        case ".triliumrelmap":
+        case ".triliumink":
+        case ".triliumchat":
             return filePath.substring(0, filePath.length - extension.length);
         default:
             return filePath;
@@ -298,8 +451,8 @@ export function removeFileExtension(filePath: string, mime?: string) {
 }
 
 export function getNoteTitle(filePath: string, replaceUnderscoresWithSpaces: boolean, noteMeta?: NoteMeta) {
-    const trimmedNoteMeta = noteMeta?.title?.trim();
-    if (trimmedNoteMeta) return trimmedNoteMeta;
+    // An empty title in `!!!meta.json` is an untitled note, not a missing title.
+    if (noteMeta?.title !== undefined) return noteMeta.title.trim();
 
     const fileBasename = basename(removeFileExtension(filePath, noteMeta?.mime));
     return replaceUnderscoresWithSpaces ? fileBasename.replace(/_/g, " ").trim() : fileBasename;
@@ -413,10 +566,6 @@ export function slugify(text: string) {
         .replace(/(^-|-$)+/g, ""); // trim dashes
 }
 
-export function stripTags(text: string) {
-    return text.replace(/<(?:.|\n)*?>/gm, "");
-}
-
 /**
  * Generates a list of unique slugs for the given heading titles, preserving
  * document order. Titles are stripped of HTML tags and slugified; when the same
@@ -425,9 +574,10 @@ export function stripTags(text: string) {
  *
  * This keeps anchor IDs and their table-of-contents links unique on shared
  * pages, so clicking a duplicate heading in the ToC jumps to the right one.
+ * No slug is one of `reserved`, the IDs the page already uses.
  */
-export function slugifyHeadings(titles: string[]): string[] {
-    const used = new Set<string>();
+export function slugifyHeadings(titles: string[], reserved: Iterable<string> = []): string[] {
+    const used = new Set(reserved);
     return titles.map((title) => {
         const base = slugify(stripTags(title));
         let slug = base;

@@ -3,7 +3,7 @@
   "version": "0.102.2",
   "description": "Capacitor-based mobile app for TriliumNext, built on the standalone client.",
   "private": true,
-  "license": "AGPL-3.0-only",
+  "license": "AGPL-3.0-or-later",
   "type": "module",
   "scripts": {
     "build": "pnpm --filter @triliumnext/standalone build",
@@ -14,13 +14,15 @@
     "run:ios": "cap run ios"
   },
   "dependencies": {
-    "@capacitor/android": "8.4.2",
-    "@capacitor/core": "8.4.2",
-    "@capacitor/ios": "8.4.2",
-    "@capacitor/keyboard": "8.0.5",
-    "@capacitor/splash-screen": "8.0.2"
+    "@capacitor/android": "9.2.0",
+    "@capacitor/core": "9.2.0",
+    "@capacitor/filesystem": "^9.0.0",
+    "@capacitor/ios": "9.2.0",
+    "@capacitor/keyboard": "9.0.0",
+    "@capacitor/share": "^9.0.0",
+    "@capacitor/splash-screen": "9.0.2"
   },
   "devDependencies": {
-    "@capacitor/cli": "8.4.2"
+    "@capacitor/cli": "9.2.0"
   }
 }

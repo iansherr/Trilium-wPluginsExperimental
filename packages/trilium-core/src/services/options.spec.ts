@@ -51,6 +51,28 @@ describe("options service (real DB)", () => {
             }
         });
 
+        it("does not query the options table while becca is not loaded and the table does not exist", () => {
+            // A query against a missing table fails and sql.ts logs it, even though the caller expects it.
+            const sql = getSql();
+            const originalGetValue = sql.getValue.bind(sql);
+            const getValueSpy = vi.spyOn(sql, "getValue").mockImplementation((query, params) =>
+                query.includes("sqlite_master") ? null : originalGetValue(query, params)
+            );
+            const getRowSpy = vi.spyOn(sql, "getRow");
+            const wasLoaded = becca.loaded;
+            becca.loaded = false;
+
+            try {
+                expect(optionService.getOptionOrNull("mainFontSize" as any)).toBeNull();
+                expect(getValueSpy).toHaveBeenCalledWith(expect.stringContaining("sqlite_master"));
+                expect(getRowSpy).not.toHaveBeenCalled();
+            } finally {
+                becca.loaded = wasLoaded;
+                getValueSpy.mockRestore();
+                getRowSpy.mockRestore();
+            }
+        });
+
         it("throws from getOption for a non-existent option", () => {
             expect(() => optionService.getOption("doesNotExistOption" as any)).toThrow(
                 /doesn't exist/
@@ -118,6 +140,41 @@ describe("options service (real DB)", () => {
 
             expect(readFromDb(syncedName)).toBe("synced-value");
             expect(readFromDb(localName)).toBe("local-value");
+        });
+
+        it("creates an option with the date it is given", () => {
+            const name = uniqueName();
+
+            getContext().init(() =>
+                optionService.createOption(name as any, "v", true, "1970-01-01 00:00:00.000Z"));
+
+            expect(getSql().getValue(
+                "SELECT utcDateModified FROM options WHERE name = ?",
+                [ name ]
+            )).toBe("1970-01-01 00:00:00.000Z");
+        });
+
+        it("refuses to create an option only an opening creates, before the database opens", () => {
+            const zoomFactor = readFromDb("zoomFactor");
+            getContext().init(() => {
+                getSql().execute("DELETE FROM options WHERE name = 'zoomFactor'");
+                getSql().execute("UPDATE options SET value = 'false' WHERE name = 'initialized'");
+            });
+            try {
+                expect(() => getContext().init(() =>
+                    optionService.createOption("zoomFactor", "1.5", false)))
+                    .toThrow("created only when the database opens");
+                expect(readFromDb("zoomFactor")).toBeNull();
+            } finally {
+                getContext().init(() => {
+                    getSql().execute(
+                        "UPDATE options SET value = 'true' WHERE name = 'initialized'"
+                    );
+                    getSql().execute(/*sql*/`INSERT INTO options
+                        (name, value, isSynced, utcDateModified)
+                        VALUES ('zoomFactor', ?, 0, '2020-01-01 00:00:00.000Z')`, [ zoomFactor ]);
+                });
+            }
         });
     });
 

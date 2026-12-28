@@ -90,6 +90,24 @@ describe("Image API (core)", () => {
             expect(res.status).toBe(404);
         });
 
+        it("keeps the style that makes the picture of a plugin note follow the theme", async () => {
+            const style = "<style>svg:root { color: #000; } @media (prefers-color-scheme: dark) { svg:root { color: #ededed; } }</style>";
+            const noteId = await createImageNote({
+                type: "plugin",
+                mime: "text/vnd.abc",
+                attachments: [ { title: "plugin-export.svg", content: `<svg xmlns="http://www.w3.org/2000/svg" fill="currentColor">${style}<path d="M0 0h1"/></svg>` } ]
+            });
+            const res = await api.get<string>(`/api/images/${noteId}/file.svg`);
+            expect(res.body).toContain(style);
+            expect(res.body).toContain(`fill="currentColor"`);
+        });
+
+        it("404s for a plugin note without a picture, which only some plugin note types save", async () => {
+            const noteId = await createImageNote({ type: "plugin", mime: "application/x-hello-world" });
+            const res = await api.get(`/api/images/${noteId}/file.svg`);
+            expect(res.status).toBe(404);
+        });
+
         it("400s when the note is not an image type", async () => {
             const { noteId } = await createTextNote(api);
             const res = await api.get(`/api/images/${noteId}/file.png`);
@@ -103,6 +121,26 @@ describe("Image API (core)", () => {
             expect(res.headers["Content-Type"]).toBe("image/png");
             expect(res.headers["Cache-Control"]).toContain("no-cache");
             expect(Buffer.from(res.body as Buffer)).toEqual(PNG_BYTES);
+        });
+
+        it("sandboxes an image note or attachment whose mime renders as HTML", async () => {
+            const payload = "<html><script>alert(document.domain)</script></html>";
+            const noteId = await createImageNote({
+                mime: "text/html",
+                content: payload,
+                attachments: [ { title: "page.html", role: "image", mime: "text/html", content: payload } ]
+            });
+
+            const fromNote = await api.get<string>(`/api/images/${noteId}/file.png`);
+            expect(fromNote.status).toBe(200);
+            expect(fromNote.headers["Content-Security-Policy"]).toBe("sandbox");
+            expect(fromNote.headers["X-Content-Type-Options"]).toBe("nosniff");
+
+            const [ attachment ] = becca.getNoteOrThrow(noteId).getAttachments();
+            const fromAttachment = await api.get<string>(`/api/attachments/${attachment.attachmentId}/image/file.png`);
+            expect(fromAttachment.status).toBe(200);
+            expect(fromAttachment.headers["Content-Security-Policy"]).toBe("sandbox");
+            expect(fromAttachment.headers["X-Content-Type-Options"]).toBe("nosniff");
         });
 
         it("sanitizes a real SVG image note", async () => {
@@ -119,13 +157,16 @@ describe("Image API (core)", () => {
         });
 
         it.each([
-            [ "canvas", "canvas-export.svg" ],
-            [ "mermaid", "mermaid-export.svg" ],
-            [ "mindMap", "mindmap-export.svg" ]
-        ])("renders a real %s note from its SVG attachment", async (type, attachmentTitle) => {
+            [ "canvas", "application/json", "canvas-export.svg" ],
+            [ "mermaid", "application/json", "mermaid-export.svg" ],
+            [ "mindMap", "application/json", "mindmap-export.svg" ],
+            [ "plugin", "text/vnd.abc", "plugin-export.svg" ],
+            // A handwriting note is a code note of a media type of its own.
+            [ "code", "application/vnd.triliumnotes.handwriting+json", "handwriting-export.svg" ]
+        ])("renders a real %s note from its SVG attachment", async (type, mime, attachmentTitle) => {
             const noteId = await createImageNote({
                 type,
-                mime: "application/json",
+                mime,
                 attachments: [ { title: attachmentTitle, content: `<svg id='${type}'><script>alert(9)</script></svg>` } ]
             });
             const res = await api.get<string>(`/api/images/${noteId}/file.svg`);
@@ -215,11 +256,23 @@ describe("Image API (core)", () => {
             expect(res.status).toBe(404);
         });
 
-        it("400s when the attachment role is not image", async () => {
+        it("400s when the attachment role is not a picture", async () => {
             const attachmentId = await createAttachment({ role: "file", mime: "text/plain", content: "hi" });
             const res = await api.get<string>(`/api/attachments/${attachmentId}/image/file.png`);
             expect(res.status).toBe(400);
             expect(res.headers["Content-Type"]).toBe("text/plain");
+        });
+
+        it("serves every picture role, not just the user's own images", async () => {
+            // A link preview's favicon and cover are pictures under their own roles; a route that
+            // knew only "image" would answer 400 and leave every preview showing a placeholder.
+            for (const role of [ "favicon", "coverImage" ]) {
+                const attachmentId = await createAttachment({ role, mime: "image/png", content: PNG_BYTES });
+                const res = await api.get(`/api/attachments/${attachmentId}/image/file.png`);
+
+                expect(res.status, role).toBe(200);
+                expect(Buffer.from(res.body as Buffer), role).toEqual(PNG_BYTES);
+            }
         });
 
         it("serves a real raster attachment image", async () => {
@@ -284,6 +337,18 @@ describe("Image API (core)", () => {
         });
     });
 
+    describe("cancelImageCompression (POST /api/image-compression/:taskId/cancel)", () => {
+        it("calls off the run of that name, which then leaves every image alone", async () => {
+            const noteId = await createImageNote({ content: PNG_BYTES });
+
+            expect((await api.post("/api/image-compression/cancelledSpecRun/cancel")).status).toBe(204);
+
+            const res = await api.post<{ items: { compressed: boolean; skipReason?: string }[] }>(
+                `/api/notes/${noteId}/compress-images`, { body: { taskId: "cancelledSpecRun" } });
+            expect(res.body.items).toEqual([ expect.objectContaining({ compressed: false, skipReason: "cancelled" }) ]);
+        });
+    });
+
     it("sets Content-Security-Policy header on SVG responses", () => {
         const parentNote = mockNote("note").note;
         const response = new MockResponse();
@@ -305,7 +370,13 @@ class MockResponse {
     body?: string;
     headers: Record<string, string> = {};
 
+    // Express answers to both spellings, so the double has to as well: the routes under test
+    // reach header-setting helpers that pick either one.
     set(name: string, value: string) {
+        this.headers[name] = value;
+    }
+
+    setHeader(name: string, value: string) {
         this.headers[name] = value;
     }
 

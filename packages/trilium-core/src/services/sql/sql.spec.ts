@@ -1,10 +1,10 @@
-import { beforeAll, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { getContext } from "../context.js";
+import { getLog } from "../log.js";
 import { getSql } from "./index.js";
-
-// happy-dom (standalone/WASM) exposes `window`; the Node server suite does not.
-const isBrowserRuntime = typeof window !== "undefined";
+import { SqlService, type SqlServiceParams } from "./sql.js";
+import type { DatabaseProvider, Statement } from "./types.js";
 
 let tableCounter = 0;
 
@@ -74,6 +74,22 @@ describe("SqlService (real DB)", () => {
             expect(getSql().getValue<number>(`SELECT COUNT(*) FROM "${table}"`)).toBe(1);
         });
 
+        it("insert, replace and upsert refuse a table or column name that is not a plain identifier", () => {
+            const table = createTempTable();
+            const smuggled = `"${table}" (name, val) SELECT 'smuggled', 1 WHERE ? IS NOT NULL /*`;
+
+            const attempts = [
+                () => getSql().insert(smuggled, { val: 1 }),
+                () => getSql().replace(smuggled, { val: 1 }),
+                () => getSql().insert(table, { "name) SELECT 'smuggled' WHERE ? IS NOT NULL /*": 1 }),
+                () => getSql().upsert(table, "id", { id: 1, "name = 'smuggled', val": 1 }),
+                () => getSql().upsert(table, "id) DO NOTHING /*", { id: 1 })
+            ];
+
+            expect(attempts.map(outcomeOf)).toEqual(attempts.map(() => "refused"));
+            expect(getSql().getValue<number>(`SELECT COUNT(*) FROM "${table}" WHERE name = 'smuggled'`)).toBe(0);
+        });
+
         it("upsert is a no-op for an empty record", () => {
             const table = createTempTable();
             getSql().upsert(table, "id", {});
@@ -88,15 +104,12 @@ describe("SqlService (real DB)", () => {
             getSql().insert(table, { name: "b", val: 2 });
 
             expect(getSql().getValue<number>(`SELECT COUNT(*) FROM "${table}"`)).toBe(2);
-            // Distinct query strings: getColumn pluck-mode and getRows row-mode
-            // share the statement cache by query text, so reusing the exact same
-            // string would leave the cached statement stuck in pluck mode.
             expect(
-                getSql().getColumn<string>(`SELECT name FROM "${table}" /*col*/ ORDER BY val`)
+                getSql().getColumn<string>(`SELECT name FROM "${table}" ORDER BY val`)
             ).toEqual(["a", "b"]);
 
             const all = getSql().getRows<{ name: string }>(
-                `SELECT name FROM "${table}" /*rows*/ ORDER BY val`
+                `SELECT name FROM "${table}" ORDER BY val`
             );
             expect(all.map((r) => r.name)).toEqual(["a", "b"]);
 
@@ -110,6 +123,27 @@ describe("SqlService (real DB)", () => {
                 [2]
             );
             expect(single).toEqual({ name: "b" });
+        });
+
+        it("keeps a plucking reader from changing what the same query returns to a row reader", () => {
+            // The statement cache is keyed by query text and both pluck and raw stick to a statement
+            // once set, so a plucking read used to leave every later read of the byte-identical query
+            // returning bare values instead of rows — for the rest of the process, and wherever in the
+            // codebase that query happened to be repeated.
+            const table = createTempTable();
+            getSql().insert(table, { name: "a", val: 1 });
+            const query = `SELECT name FROM "${table}" WHERE val = ?`;
+
+            expect(getSql().getValue<string>(query, [1])).toBe("a");
+            expect(getSql().getRow<{ name: string }>(query, [1])).toEqual({ name: "a" });
+            expect(getSql().getRowOrNull<{ name: string }>(query, [1])).toEqual({ name: "a" });
+            expect(getSql().getRows<{ name: string }>(query, [1])).toEqual([{ name: "a" }]);
+
+            // ...and in the other order, so neither mode is merely winning by going first.
+            const reverse = `SELECT name FROM "${table}" WHERE val = ? /* reverse */`;
+            expect(getSql().getRows<{ name: string }>(reverse, [1])).toEqual([{ name: "a" }]);
+            expect(getSql().getColumn<string>(reverse, [1])).toEqual(["a"]);
+            expect(getSql().getRow<{ name: string }>(reverse, [1])).toEqual({ name: "a" });
         });
 
         it("getRowOrNull returns null when no rows match", () => {
@@ -132,6 +166,31 @@ describe("SqlService (real DB)", () => {
 
             const raw = getSql().getRawRows<[string, number]>(`SELECT name, val FROM "${table}"`);
             expect(raw).toEqual([["x", 7]]);
+        });
+
+        it("getRawRowsBulk returns the same positional arrays getRawRows does", () => {
+            const table = createTempTable();
+            getSql().insert(table, { name: "x", val: 7 });
+            getSql().insert(table, { name: null, val: 0 });
+            getSql().insert(table, { name: `quote" and \\ backslash and ünïcode ☃`, val: -3 });
+
+            const columns = ["name", "val"];
+            const from = /*sql*/`FROM "${table}" ORDER BY rowid`;
+
+            expect(getSql().getRawRowsBulk<[string, number]>(columns, from)).toEqual(
+                getSql().getRawRows<[string, number]>(`SELECT ${columns.join(", ")} ${from}`)
+            );
+        });
+
+        it("getRawRowsBulk returns an empty array when nothing matches, and binds params", () => {
+            const table = createTempTable();
+            getSql().insert(table, { name: "keep", val: 1 });
+            getSql().insert(table, { name: "drop", val: 2 });
+
+            const name = ["name"];
+            expect(getSql().getRawRowsBulk(name, /*sql*/`FROM "${table}" WHERE val > 99`)).toEqual([]);
+            expect(getSql().getRawRowsBulk(name, /*sql*/`FROM "${table}" WHERE val = ?`, [1]))
+                .toEqual([["keep"]]);
         });
 
         it("iterateRows yields rows lazily", () => {
@@ -157,15 +216,20 @@ describe("SqlService (real DB)", () => {
             expect(a).toBe(b);
         });
 
-        // Node's better-sqlite3 provider prepares a fresh statement object per
-        // cache key, so raw vs non-raw yield distinct instances. The WASM
-        // (sql.js) provider may hand back the same object for identical SQL, so
-        // this distinctness is a Node-provider impl detail, not a portable contract.
-        it.skipIf(isBrowserRuntime)("keeps raw and non-raw statements as distinct cache entries", () => {
-            const sql = getSql();
-            const plain = sql.stmt("SELECT 2");
-            const raw = sql.stmt("SELECT 2", true);
-            expect(plain).not.toBe(raw);
+        it("reads one query in every shape, whichever was asked for first", () => {
+            // Statements are shared and their output mode sticks, so the shape a read gets has to come
+            // from the read rather than from whatever the last one left behind. Keeping the modes in
+            // separate cache entries was not enough: the browser provider caches by query text too, and
+            // handed both entries the same statement.
+            const table = createTempTable();
+            getSql().insert(table, { name: "a", val: 1 });
+            const query = `SELECT name, val FROM "${table}"`;
+
+            expect(getSql().getColumn<string>(query)).toEqual(["a"]);
+            expect(getSql().getRawRows<[string, number]>(query)).toEqual([["a", 1]]);
+            expect(getSql().getRows<{ name: string; val: number }>(query)).toEqual([{ name: "a", val: 1 }]);
+            expect(getSql().getValue<string>(query)).toBe("a");
+            expect(getSql().getRow<{ name: string; val: number }>(query)).toEqual({ name: "a", val: 1 });
         });
     });
 
@@ -221,6 +285,14 @@ describe("SqlService (real DB)", () => {
             // The early-return for an empty list skips the DELETE, so the
             // previous single entry is still present.
             expect(getSql().getColumn<string>("SELECT paramId FROM param_list")).toEqual(["only"]);
+        });
+
+        it("splits more than 30000 ids into several inserts without truncating in between", () => {
+            const ids = Array.from({ length: 30005 }, (_, i) => `big${i}`);
+            getSql().fillParamList(ids);
+
+            expect(getSql().getValue<number>("SELECT COUNT(*) FROM param_list")).toBe(30005);
+            expect(getSql().getValue<number>("SELECT COUNT(*) FROM param_list WHERE paramId IN ('big0', 'big30004')")).toBe(2);
         });
 
         it("accepts a Set as input", () => {
@@ -350,17 +422,202 @@ describe("SqlService (real DB)", () => {
         });
     });
 
+    describe("detaching", () => {
+        it("lets go once, and says nothing the second time", () => {
+            // The setup screen erases the database, which detaches it; a restore started straight
+            // afterwards detaches again on its way to swapping the files in. That second one has
+            // nothing to do, and used to fail on a connection that was already gone.
+            let attached = true;
+            const provider = {
+                detach: () => { attached = false; },
+                isAttached: () => attached,
+                get inTransaction(): boolean {
+                    if (!attached) throw new Error("DB not open.");
+                    return false;
+                }
+            };
+            const sql = new SqlService({ provider } as unknown as SqlServiceParams, getLog());
+
+            sql.detachConnection();
+            expect(attached).toBe(false);
+            expect(() => sql.detachConnection()).not.toThrow();
+        });
+    });
+
     describe("serialize", () => {
-        it("either throws (provider unsupported) or returns the serialized bytes", () => {
-            // Capability-aware: the server's better-sqlite3 provider has no
-            // serialize() and throws, while the WASM (sql.js) provider supports
-            // it and returns the database as a Uint8Array.
-            if (isBrowserRuntime) {
-                const bytes = getSql().serialize();
-                expect(bytes).toBeInstanceOf(Uint8Array);
-            } else {
-                expect(() => getSql().serialize()).toThrow("does not support serialization");
+        it("returns the database as bytes", () => {
+            expect(getSql().serialize()).toBeInstanceOf(Uint8Array);
+        });
+    });
+
+    describe("setting a database aside", () => {
+        it("keeps each database apart and takes it back as it was left", () => {
+            const sql = getSql();
+            const hasTable = () => sql.getValue<number>(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name = 'set_aside_marker'") === 1;
+            const bytes = sql.serialize();
+            const spec = sql.setAside();
+            sql.restore({ bytes });
+            sql.execute("CREATE TABLE set_aside_marker (id INTEGER)");
+
+            const copy = sql.setAside();
+            sql.restore(spec);
+            expect(hasTable()).toBe(false);
+
+            const specAgain = sql.setAside();
+            sql.restore(copy);
+            expect(hasTable()).toBe(true);
+
+            sql.restore(specAgain);
+            expect(hasTable()).toBe(false);
+            expect(sql.getValue<number>("SELECT COUNT(*) FROM notes")).toBeGreaterThan(0);
+        });
+    });
+
+    describe("with a stand-in provider", () => {
+        afterEach(() => {
+            vi.restoreAllMocks();
+        });
+
+        it("serializes through the provider where it can, and refuses where it cannot", () => {
+            const bytes = Uint8Array.of(1, 2, 3);
+            expect(buildService({ serialize: () => bytes }).serialize()).toBe(bytes);
+            expect(() => buildService({}).serialize()).toThrow("does not support serialization");
+        });
+
+        it("sets the connection aside where the provider hands it over, and copies it otherwise", () => {
+            const connection = { name: "open" };
+            const adoptConnection = vi.fn();
+            const sql = buildService({ releaseConnection: () => connection, adoptConnection });
+            const aside = sql.setAside();
+            expect(aside).toEqual({ connection });
+            sql.restore(aside);
+            expect(adoptConnection).toHaveBeenCalledExactlyOnceWith(connection);
+
+            const bytes = Uint8Array.of(1, 2, 3);
+            const loadFromBuffer = vi.fn();
+            const copying = buildService({ serialize: () => bytes, loadFromBuffer });
+            const copy = copying.setAside();
+            expect(copy).toEqual({ bytes });
+            copying.restore(copy);
+            expect(loadFromBuffer).toHaveBeenCalledExactlyOnceWith(bytes);
+
+            expect(() => copying.restore({ connection })).toThrow("cannot adopt a connection");
+        });
+
+        it("refuses to detach where the provider cannot, or while a transaction is open", () => {
+            expect(() => buildService({ detach: undefined }).detachConnection())
+                .toThrow("does not support detaching");
+
+            const detach = vi.fn();
+            expect(() => buildService({ detach, inTransaction: true }).detachConnection())
+                .toThrow("middle of a transaction");
+            expect(detach).not.toHaveBeenCalled();
+        });
+
+        it("logs and skips writes on a read-only database, but still runs reads", () => {
+            const prepared: string[] = [];
+            const sql = buildService({ prepare: (query) => { prepared.push(query); return fakeStatement(); } }, true);
+            const error = vi.spyOn(getLog(), "error").mockImplementation(() => {});
+
+            for (const query of [ "UPDATE t SET a = 1", "INSERT INTO t VALUES (1)", "DELETE FROM t" ]) {
+                expect(sql.execute(query)).toEqual({ changes: 0, lastInsertRowid: 0 });
             }
+            sql.execute("SELECT 1");
+
+            expect(error).toHaveBeenCalledTimes(3);
+            expect(prepared).toEqual([ "SELECT 1" ]);
+        });
+
+        it("returns empty results from every reader once the connection is closed", () => {
+            const sql = buildService({
+                prepare: () => { throw new Error("The database connection is not open"); }
+            });
+            vi.spyOn(console, "log").mockImplementation(() => {});
+
+            expect(sql.insert("t", { a: 1 })).toBeNull();
+            expect(sql.getRowOrNull("SELECT 1")).toBeNull();
+            expect(sql.getRawRows("SELECT 1")).toEqual([]);
+            expect(sql.getRawRowsBulk([ "a" ], "FROM t")).toEqual([]);
+            expect(sql.getMap("SELECT a, b FROM t")).toEqual({});
+        });
+
+        it("logs and skips a null record on insert and upsert", () => {
+            const prepare = vi.fn(() => fakeStatement());
+            const sql = buildService({ prepare });
+            const error = vi.spyOn(getLog(), "error").mockImplementation(() => {});
+            const nullRecord = null as unknown as Record<string, unknown>;
+
+            expect(sql.insert("t", nullRecord)).toBeUndefined();
+            expect(sql.upsert("t", "id", nullRecord)).toBeUndefined();
+            expect(error).toHaveBeenCalledTimes(2);
+            expect(prepare).not.toHaveBeenCalled();
+        });
+
+        it("logs slow queries, naming recursive ones without their text, unless disabled", () => {
+            const sql = buildService({});
+            const info = vi.spyOn(getLog(), "info").mockImplementation(() => {});
+            let now = 0;
+            vi.spyOn(Date, "now").mockImplementation(() => (now += 25));
+
+            getContext().init(() => {
+                sql.execute("WITH RECURSIVE x AS (SELECT 1) SELECT * FROM x");
+                sql.execute("SELECT   slow\n  FROM t");
+                sql.disableSlowQueryLogging(() => sql.execute("SELECT quiet"));
+            });
+
+            expect(info.mock.calls).toEqual([
+                [ "Slow recursive query took 25ms." ],
+                [ "Slow query took 25ms: SELECT slow FROM t" ]
+            ]);
+        });
+
+        it("does not report a commit while an outer transaction is still open", async () => {
+            const onTransactionCommit = vi.fn();
+            const sql = buildService({ inTransaction: true }, false, onTransactionCommit);
+
+            await expect(getContext().init(() => sql.transactionalAsync(async () => "nested"))).resolves.toBe("nested");
+            expect(onTransactionCommit).not.toHaveBeenCalled();
         });
     });
 });
+
+function fakeStatement(): Statement {
+    const statement: Statement = {
+        run: () => ({ changes: 1, lastInsertRowid: 1 }),
+        get: () => undefined,
+        all: () => [],
+        iterate: () => [][Symbol.iterator](),
+        raw: () => statement,
+        pluck: () => statement
+    };
+    return statement;
+}
+
+function buildService(overrides: Partial<DatabaseProvider>, isReadOnly = false, onTransactionCommit = () => {}) {
+    const provider: DatabaseProvider = {
+        loadFromFile: () => {},
+        loadFromMemory: () => {},
+        loadFromBuffer: () => {},
+        backup: () => {},
+        detach: () => {},
+        prepare: () => fakeStatement(),
+        transaction: () => ({ deferred: () => {} }),
+        inTransaction: false,
+        exec: () => {},
+        close: () => {},
+        ...overrides
+    };
+    return new SqlService({ provider, isReadOnly, onTransactionCommit, onTransactionRollback: () => {} }, getLog());
+}
+
+/** Whether `attempt` was refused for its identifiers, ran, or failed for another reason. */
+function outcomeOf(attempt: () => unknown): string {
+    try {
+        attempt();
+        return "ran";
+    } catch (e) {
+        const message = e instanceof Error ? e.message : String(e);
+        return /identifier/.test(message) ? "refused" : message;
+    }
+}

@@ -1,3 +1,5 @@
+import dataDir from "@triliumnext/server/src/services/data_dir.js";
+import path from "path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 const showErrorBox = vi.fn();
@@ -46,6 +48,7 @@ describe("DesktopPlatformProvider", () => {
         withPlatform("darwin", () => {
             const p = new DesktopPlatformProvider();
             expect(p.isElectron).toBe(true);
+            expect(p.isStandalone).toBe(false);
             expect(p.isMac).toBe(true);
             expect(p.isWindows).toBe(false);
             expect(p.isLinux).toBe(false);
@@ -80,6 +83,12 @@ describe("DesktopPlatformProvider", () => {
         } finally {
             delete process.env.TRILIUM_PLATFORM_PROVIDER_TEST;
         }
+    });
+
+    it("getDatabasePath resolves the document path from the data dir", () => {
+        const databasePath = new DesktopPlatformProvider().getDatabasePath();
+        expect(databasePath).toBe(path.resolve(dataDir.DOCUMENT_PATH));
+        expect(path.isAbsolute(databasePath)).toBe(true);
     });
 
     describe("shouldIgnoreStartupError", () => {

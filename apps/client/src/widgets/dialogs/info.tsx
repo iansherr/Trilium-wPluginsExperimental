@@ -3,8 +3,8 @@ import Modal, { type ModalProps } from "../react/Modal";
 import { t } from "../../services/i18n";
 import Button from "../react/Button";
 import { useRef, useState } from "preact/hooks";
-import { RawHtmlBlock } from "../react/RawHtml";
-import { useTriliumEvent } from "../react/hooks";
+import { SanitizedHtml } from "../react/RawHtml";
+import { useTriliumEvent } from "../react/hooks/events";
 import { isValidElement } from "preact";
 import { ConfirmWithMessageOptions } from "./confirm";
 import "./info.css";
@@ -67,7 +67,7 @@ export default function InfoDialog() {
     >
         {isValidElement(opts?.message)
         ? opts?.message
-        : <RawHtmlBlock className="info-dialog-content" html={opts?.message} />
+        : <SanitizedHtml className="info-dialog-content" html={opts?.message} />
         }
     </Modal>);
 }

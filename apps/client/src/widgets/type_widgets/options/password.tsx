@@ -1,29 +1,35 @@
 import "./password.css";
 
-import { ChangePasswordResponse, OAuthStatus, TOTPStatus } from "@triliumnext/commons";
-import { createPortal } from "preact/compat";
+import type {
+    ChangePasswordResponse,
+    DeviceRecordEntry,
+    OAuthStatus,
+    SignInRecords,
+    TOTPStatus
+} from "@triliumnext/commons";
+import { type ComponentChildren, createPortal } from "preact";
 import { useCallback, useEffect, useState } from "preact/hooks";
 
 import dialog from "../../../services/dialog";
 import { t } from "../../../services/i18n";
 import { oauthAccountLabel, oauthProviderDisplayName } from "../../../services/oauth_status";
-import protected_session_holder from "../../../services/protected_session_holder";
-import server from "../../../services/server";
+import protectedSessionService from "../../../services/protected_session";
+import server, { type Credentials } from "../../../services/server";
 import toast from "../../../services/toast";
-import { isElectron } from "../../../services/utils";
+import { isElectron, isStandalone } from "../../../services/utils";
 import { ExtendedAdmonition } from "../../react/Admonition";
 import Button from "../../react/Button";
+import { Card, CardSection, OptionCardSection } from "../../react/Card";
 import FormGroup from "../../react/FormGroup";
 import FormSelect from "../../react/FormSelect";
 import FormText from "../../react/FormText";
 import FormTextBox from "../../react/FormTextBox";
-import { useTriliumOption } from "../../react/hooks";
+import { useTriliumOption } from "../../react/hooks/options";
 import Modal from "../../react/Modal";
 import RawHtml from "../../react/RawHtml";
+import { type CredentialsRequest, useCredentialsPrompt } from "./components/CredentialsModal";
 import MfaStatusBadge, { MfaStatusTone } from "./components/MfaStatusBadge";
 import OptionsPageHeader from "./components/OptionsPageHeader";
-import OptionsRow, { OptionsRowWithButton } from "./components/OptionsRow";
-import OptionsSection from "./components/OptionsSection";
 import TimeSelector from "./components/TimeSelector";
 import { TotpSettings } from "./totp";
 
@@ -31,12 +37,12 @@ export default function PasswordSettings() {
     return (
         <>
             <OptionsPageHeader />
-            {/* The sign-in method (and its two-factor / OAuth settings) is only available on the server
-                build — the desktop app authenticates differently — matching the former MFA page's
-                serverOnly scope. */}
-            {!isElectron() && <SignInMethod />}
+            {/* Sign-in, two-factor and OAuth are the server's: the desktop app authenticates
+                differently, and the standalone build has no routes for them. */}
+            {!isElectron() && !isStandalone && <SignInMethod />}
             <ChangePassword />
             <ProtectedSessionTimeout />
+            {!isStandalone && <SecurityRecordsCard />}
         </>
     );
 }
@@ -44,35 +50,48 @@ export default function PasswordSettings() {
 function ChangePassword() {
     const [showModal, setShowModal] = useState(false);
 
-    return (
-        <OptionsSection title={t("password.heading")}>
-            <OptionsRowWithButton
+    return (<>
+        <Card heading={t("password.heading")}>
+            <OptionCardSection
                 label={t("password.change_password")}
                 description={t("password.change_password_description")}
-                buttonText={t("password.change_password_button")}
-                onClick={() => setShowModal(true)}
-            />
+            >
+                <Button
+                    name="change-password-button"
+                    text={t("password.change_password_button")}
+                    size="micro"
+                    onClick={() => setShowModal(true)}
+                />
+            </OptionCardSection>
 
-            <OptionsRowWithButton
+            <OptionCardSection
                 label={t("password.reset_password")}
                 description={t("password.reset_password_description")}
-                buttonText={t("password.reset_password_button")}
-                onClick={async () => {
-                    if (!await dialog.confirm(t("password.reset_confirmation"))) {
-                        return;
-                    }
+            >
+                <Button
+                    name="reset-password-button"
+                    text={t("password.reset_password_button")}
+                    size="micro"
+                    onClick={async () => {
+                        const confirmation = protectedSessionService.wasDataKeyUnreadable()
+                            ? t("password.reset_confirmation_data_key_unreadable")
+                            : t("password.reset_confirmation");
+                        if (!await dialog.confirm(confirmation)) {
+                            return;
+                        }
 
-                    await server.post("password/reset?really=yesIReallyWantToResetPasswordAndLoseAccessToMyProtectedNotes");
-                    toast.showError(t("password.reset_success_message"));
-                }}
-            />
+                        await server.post("password/reset?really=yesIReallyWantToResetPasswordAndLoseAccessToMyProtectedNotes");
+                        toast.showError(t("password.reset_success_message"));
+                    }}
+                />
+            </OptionCardSection>
+        </Card>
 
-            {createPortal(
-                <ChangePasswordModal show={showModal} onHidden={() => setShowModal(false)} />,
-                document.body
-            )}
-        </OptionsSection>
-    );
+        {createPortal(
+            <ChangePasswordModal show={showModal} onHidden={() => setShowModal(false)} />,
+            document.body
+        )}
+    </>);
 }
 
 interface ChangePasswordModalProps {
@@ -91,10 +110,16 @@ function ChangePasswordModal({ show, onHidden }: ChangePasswordModalProps) {
             return;
         }
 
-        const result = await server.post<ChangePasswordResponse>("password/change", {
-            current_password: oldPassword,
-            new_password: newPassword1
-        });
+        let result: ChangePasswordResponse;
+        try {
+            result = await server.post<ChangePasswordResponse>("password/change", {
+                current_password: oldPassword,
+                new_password: newPassword1
+            });
+        } catch {
+            // The server's message, such as that of a wrong password, is already shown as a toast.
+            return;
+        }
 
         if (result.success) {
             onHidden();
@@ -102,9 +127,8 @@ function ChangePasswordModal({ show, onHidden }: ChangePasswordModalProps) {
             setNewPassword1("");
             setNewPassword2("");
             toast.showMessage(t("password.password_changed_success"));
-
-            // password changed so current protected session is invalid and needs to be cleared
-            protected_session_holder.resetProtectedSession();
+        } else if (result.code === "data-key-unreadable") {
+            toast.showError(t("password.data_key_unreadable"));
         } else if (result.message) {
             toast.showError(result.message);
         }
@@ -162,8 +186,8 @@ function ChangePasswordModal({ show, onHidden }: ChangePasswordModalProps) {
 
 function ProtectedSessionTimeout() {
     return (
-        <OptionsSection title={t("password.protected_session_timeout")}>
-            <OptionsRow
+        <Card heading={t("password.protected_session_timeout")}>
+            <OptionCardSection
                 name="protected-session-timeout"
                 label={t("password.protected_session_timeout_label")}
                 description={<>{t("password.protected_session_timeout_description")} <a class="tn-link" href="https://triliumnext.github.io/Docs/Wiki/protected-notes.html">{t("password.wiki")}</a> {t("password.for_more_info")}</>}
@@ -174,8 +198,8 @@ function ProtectedSessionTimeout() {
                     optionTimeScaleId="protectedSessionTimeoutTimeScale"
                     minimumSeconds={60}
                 />
-            </OptionsRow>
-        </OptionsSection>
+            </OptionCardSection>
+        </Card>
     );
 }
 
@@ -184,13 +208,118 @@ function ProtectedSessionTimeout() {
  * `totpStatus.set` to know whether to offer switching methods) and delegates the heavier TOTP UI to
  * its own module; OAuth is small and read-only, so it lives here.
  */
+/**
+ * Shows what this device recorded about sign-ins: the state of its second factor, wrong codes,
+ * right passwords sent without a right code, and the device options a start repaired after a sync
+ * peer wrote them. No route clears these records, so neither a peer nor a page script
+ * can hide them.
+ */
+function SecurityRecordsCard() {
+    const [ records, setRecords ] = useState<SignInRecords>();
+    useEffect(() => {
+        server.get<SignInRecords>("sign-in/records").then(setRecords);
+    }, []);
+
+    if (!records) {
+        return null;
+    }
+
+    const stateNotice = describeSecondFactorState(records.secondFactorState);
+    return (
+        <Card className="security-records" heading={t("sign_in_records.title")}>
+            {stateNotice && (
+                <CardSection>
+                    <FormText>{stateNotice}</FormText>
+                </CardSection>
+            )}
+
+            {records.waitUntil !== null && (
+                <CardSection>
+                    <FormText>
+                        {t("sign_in_records.waiting", {
+                            count: records.wrongCodeCount,
+                            time: formatRecordTime(records.waitUntil)
+                        })}
+                    </FormText>
+                </CardSection>
+            )}
+
+            <OptionCardSection
+                label={t("sign_in_records.attempts")}
+                description={t("sign_in_records.attempts_description")}
+            >
+                <RecordList entries={records.attempts} describe={describeAttempt} />
+            </OptionCardSection>
+
+            <OptionCardSection
+                label={t("sign_in_records.repairs")}
+                description={t("sign_in_records.repairs_description")}
+            >
+                <RecordList
+                    entries={records.repairs}
+                    describe={({ name, lastAt }) => (
+                        <><code>{name}</code> {formatRecordTime(lastAt)}</>
+                    )}
+                />
+            </OptionCardSection>
+        </Card>
+    );
+}
+
+function RecordList({ entries, describe }: {
+    entries: DeviceRecordEntry[];
+    describe: (entry: DeviceRecordEntry) => ComponentChildren;
+}) {
+    if (!entries.length) {
+        return <span>{t("sign_in_records.none")}</span>;
+    }
+
+    return (
+        <ul className="security-records-list">
+            {entries.map((entry) => <li key={entry.name}>{describe(entry)}</li>)}
+        </ul>
+    );
+}
+
+function describeSecondFactorState(state: string) {
+    switch (state) {
+        case "legacy":
+            return t("sign_in_records.state_legacy");
+        case "blocked":
+            return t("sign_in_records.state_blocked");
+        case "removed":
+            return t("sign_in_records.state_removed");
+        default:
+            return null;
+    }
+}
+
+function describeAttempt({ name, count, lastAt }: DeviceRecordEntry) {
+    const time = formatRecordTime(lastAt);
+    switch (name) {
+        case "no-code":
+            return t("sign_in_records.attempt_no_code", { count, time });
+        case "wrong-code":
+            return t("sign_in_records.attempt_wrong_code", { count, time });
+        default:
+            return t("sign_in_records.attempt_wrong_recovery_code", { count, time });
+    }
+}
+
+function formatRecordTime(time: string | number) {
+    return new Date(time).toLocaleString();
+}
+
 function SignInMethod() {
     // `mfaMethod` is the persisted choice: "oauth" means sign in via an OAuth provider, anything else
     // ("totp") means the local password (with TOTP as optional second factor). The dropdown speaks in
     // the user-facing "local"/"oauth" terms and maps back to the option here.
-    const [ mfaMethod, setMfaMethod ] = useTriliumOption("mfaMethod");
+    const [ mfaMethod ] = useTriliumOption("mfaMethod");
     const [ totpStatus, setTotpStatus ] = useState<TOTPStatus>();
     const [ oauthStatus, setOauthStatus ] = useState<OAuthStatus>();
+    const [ askCredentials, credentialsModal ] = useCredentialsPrompt();
+    // Incremented when a change is canceled or fails, so the select shows the stored method again.
+    const [ selectKey, setSelectKey ] = useState(0);
 
     const refreshTotpStatus = useCallback(() => {
         server.get<TOTPStatus>("totp/status").then(setTotpStatus);
@@ -207,31 +336,63 @@ function SignInMethod() {
 
     const usingOAuth = mfaMethod === "oauth";
 
+    // The method decides which factor the login asks for, so its route asks for credentials.
+    const changeMethod = async (value: string) => {
+        const credentials = await askCredentials({
+            title: t("multi_factor_authentication.signin_method"),
+            isCodeAsked: totpStatus?.isCodeAsked ?? false
+        });
+        try {
+            if (credentials) {
+                await server.withCredentials(
+                    "PUT",
+                    "totp/method",
+                    { method: value === "oauth" ? "oauth" : "totp" },
+                    credentials
+                );
+                return;
+            }
+        } catch {
+            // `server.withCredentials()` already showed the failure in a toast.
+        }
+        setSelectKey((key) => key + 1);
+    };
+
     return (
         <>
-            <OptionsSection className="signin-method" title={t("multi_factor_authentication.authentication_title")}>
-                <OptionsRow name="signin-method" label={t("multi_factor_authentication.signin_method")}>
+            <Card className="signin-method" heading={t("multi_factor_authentication.authentication_title")}>
+                <OptionCardSection name="signin-method" label={t("multi_factor_authentication.signin_method")}>
                     <FormSelect
+                        key={selectKey}
                         values={[
                             { value: "local", label: t("multi_factor_authentication.signin_local") },
                             { value: "oauth", label: t("multi_factor_authentication.signin_oauth") }
                         ]}
                         keyProperty="value" titleProperty="label"
                         currentValue={usingOAuth ? "oauth" : "local"}
-                        onChange={(value) => setMfaMethod(value === "oauth" ? "oauth" : "totp")}
+                        onChange={(value) => void changeMethod(value)}
                     />
-                </OptionsRow>
+                </OptionCardSection>
 
-                <FormText>
-                    { usingOAuth
-                        ? <RawHtml html={t("multi_factor_authentication.oauth_description")} />
-                        : t("multi_factor_authentication.signin_local_description") }
-                </FormText>
-            </OptionsSection>
+                {/* What the chosen method means, below the choice rather than above it — it
+                    describes what was picked, not what is on offer. */}
+                <CardSection className="signin-method-description">
+                    <FormText>
+                        { usingOAuth
+                            ? <RawHtml html={t("multi_factor_authentication.oauth_description")} />
+                            : t("multi_factor_authentication.signin_local_description") }
+                    </FormText>
+                </CardSection>
+            </Card>
 
             { usingOAuth
-                ? <OAuthStatusCard status={oauthStatus} refreshStatus={refreshOauthStatus} />
+                ? <OAuthStatusCard
+                    status={oauthStatus}
+                    refreshStatus={refreshOauthStatus}
+                    askCredentials={askCredentials}
+                />
                 : <TotpSettings totpStatus={totpStatus} refreshTotpStatus={refreshTotpStatus} /> }
+            {credentialsModal}
         </>
     );
 }
@@ -245,7 +406,11 @@ function SignInMethod() {
  *    binds the returned identity. SSO only becomes the live login method once this completes;
  *  - **enrolled** → show the connected account and a "Disconnect" action.
  */
-function OAuthStatusCard({ status, refreshStatus }: { status?: OAuthStatus, refreshStatus: () => void }) {
+function OAuthStatusCard({ status, refreshStatus, askCredentials }: {
+    status?: OAuthStatus,
+    refreshStatus: () => void,
+    askCredentials: (request: CredentialsRequest) => Promise<Credentials | null>
+}) {
     // "Configured" is purely about the server-side variables being present (the server's `enabled` flag
     // additionally requires mfaMethod === 'oauth', which is implied here since this card only renders then).
     const configured = (status?.missingVars?.length ?? 1) === 0;
@@ -273,86 +438,104 @@ function OAuthStatusCard({ status, refreshStatus }: { status?: OAuthStatus, refr
             return;
         }
 
+        // With OpenID as the sign-in method, the server asks for the password only.
+        const credentials = await askCredentials({
+            title: t("multi_factor_authentication.oauth_disconnect_label"),
+            isCodeAsked: false
+        });
+        if (!credentials) {
+            return;
+        }
+
         // Resolve the labels before disconnecting, while the account is still bound.
         const account = oauthAccountLabel(status);
         const provider = oauthProviderDisplayName(status);
 
-        await server.post("oauth/disconnect");
+        await server.withCredentials("POST", "oauth/disconnect", {}, credentials);
         toast.showMessage(t("multi_factor_authentication.oauth_disconnected", { account, provider }));
         refreshStatus();
-    }, [ status, refreshStatus ]);
+    }, [ status, refreshStatus, askCredentials ]);
 
     return (
-        <OptionsSection
-            title={
-                <span className="mfa-status-title">
-                    {t("multi_factor_authentication.oauth_title")}
-                    <MfaStatusBadge tone={badge.tone} text={badge.text} />
-                </span>
-            }
-            noCard={!configured}
+        <Card
+            heading={t("multi_factor_authentication.oauth_title")}
+            actions={<MfaStatusBadge tone={badge.tone} text={badge.text} />}
         >
             { !configured ? (
-                <ExtendedAdmonition
-                    type="note"
-                    icon="bx bx-info-circle"
-                    title={t("multi_factor_authentication.oauth_not_configured_title")}
-                    detailsLabel={t("multi_factor_authentication.oauth_how_to_enable")}
-                    details={<OAuthConfigInstructions />}
-                >
-                    <p>{t("multi_factor_authentication.oauth_not_configured_hint")}</p>
-
-                    { status?.missingVars && status.missingVars.length > 0 && (
-                        <p>
-                            {t("multi_factor_authentication.oauth_missing_vars", {
-                                variables: status.missingVars.map(v => `"${v}"`).join(", ")
-                            })}
-                        </p>
-                    )}
-                </ExtendedAdmonition>
-            ) : enrolled ? (
-                <>
-                    <OAuthProviderRows status={status} />
-                    <OptionsRow name="oauth-user-account" label={t("multi_factor_authentication.oauth_user_account")}>
-                        <span>{status?.name ?? t("multi_factor_authentication.oauth_user_not_logged_in")}</span>
-                    </OptionsRow>
-                    <OptionsRow name="oauth-user-email" label={t("multi_factor_authentication.oauth_user_email")}>
-                        <span>{status?.email ?? t("multi_factor_authentication.oauth_user_not_logged_in")}</span>
-                    </OptionsRow>
-
-                    <OptionsRowWithButton
-                        label={t("multi_factor_authentication.oauth_disconnect_label")}
-                        description={t("multi_factor_authentication.oauth_disconnect_description")}
-                        icon="bx-trash"
-                        buttonClassName="oauth-disconnect-button"
-                        buttonText={t("multi_factor_authentication.oauth_disconnect_button")}
-                        onClick={() => void disconnectAccount()}
-                    />
-                </>
-            ) : (
-                <>
+                <CardSection className="mfa-notice">
                     <ExtendedAdmonition
                         type="note"
                         icon="bx bx-info-circle"
-                        title={t("multi_factor_authentication.oauth_not_enrolled_title")}
-                        detailsLabel={t("multi_factor_authentication.oauth_not_enrolled_details_label")}
-                        details={t("multi_factor_authentication.oauth_not_enrolled_details")}
+                        title={t("multi_factor_authentication.oauth_not_configured_title")}
+                        detailsLabel={t("multi_factor_authentication.oauth_how_to_enable")}
+                        details={<OAuthConfigInstructions />}
                     >
-                        {t("multi_factor_authentication.oauth_not_enrolled_hint")}
+                        <p>{t("multi_factor_authentication.oauth_not_configured_hint")}</p>
+
+                        { status?.missingVars && status.missingVars.length > 0 && (
+                            <p>
+                                {t("multi_factor_authentication.oauth_missing_vars", {
+                                    variables: status.missingVars.map(v => `"${v}"`).join(", ")
+                                })}
+                            </p>
+                        )}
                     </ExtendedAdmonition>
+                </CardSection>
+            ) : enrolled ? (
+                <>
+                    <OAuthProviderRows status={status} />
+                    <OptionCardSection label={t("multi_factor_authentication.oauth_user_account")}>
+                        <span>{status?.name ?? t("multi_factor_authentication.oauth_user_not_logged_in")}</span>
+                    </OptionCardSection>
+                    <OptionCardSection label={t("multi_factor_authentication.oauth_user_email")}>
+                        <span>{status?.email ?? t("multi_factor_authentication.oauth_user_not_logged_in")}</span>
+                    </OptionCardSection>
+
+                    <OptionCardSection
+                        label={t("multi_factor_authentication.oauth_disconnect_label")}
+                        description={t("multi_factor_authentication.oauth_disconnect_description")}
+                    >
+                        <Button
+                            name="oauth-disconnect-button"
+                            className="oauth-disconnect-button"
+                            icon="bx-trash"
+                            text={t("multi_factor_authentication.oauth_disconnect_button")}
+                            size="micro"
+                            onClick={() => void disconnectAccount()}
+                        />
+                    </OptionCardSection>
+                </>
+            ) : (
+                <>
+                    <CardSection className="mfa-notice">
+                        <ExtendedAdmonition
+                            type="note"
+                            icon="bx bx-info-circle"
+                            title={t("multi_factor_authentication.oauth_not_enrolled_title")}
+                            detailsLabel={t("multi_factor_authentication.oauth_not_enrolled_details_label")}
+                            details={t("multi_factor_authentication.oauth_not_enrolled_details")}
+                        >
+                            {t("multi_factor_authentication.oauth_not_enrolled_hint")}
+                        </ExtendedAdmonition>
+                    </CardSection>
 
                     <OAuthProviderRows status={status} />
 
-                    <OptionsRowWithButton
+                    <OptionCardSection
                         label={t("multi_factor_authentication.oauth_connect_label")}
                         description={t("multi_factor_authentication.oauth_connect_description")}
-                        icon="bx-log-in"
-                        buttonText={t("multi_factor_authentication.oauth_connect_button")}
-                        onClick={connectAccount}
-                    />
+                    >
+                        <Button
+                            name="oauth-connect-button"
+                            icon="bx-log-in"
+                            text={t("multi_factor_authentication.oauth_connect_button")}
+                            size="micro"
+                            onClick={connectAccount}
+                        />
+                    </OptionCardSection>
                 </>
             )}
-        </OptionsSection>
+        </Card>
     );
 }
 
@@ -364,16 +547,16 @@ function OAuthProviderRows({ status }: { status?: OAuthStatus }) {
     const displayName = oauthProviderDisplayName(status);
     return (
         <>
-            <OptionsRow name="oauth-provider" label={t("multi_factor_authentication.oauth_provider")}>
+            <OptionCardSection label={t("multi_factor_authentication.oauth_provider")}>
                 <span className="oauth-provider">
                     <OAuthProviderIcon src={status?.issuerIcon} />
                     <span>{displayName}</span>
                 </span>
-            </OptionsRow>
+            </OptionCardSection>
             { status?.issuerUrl && (
-                <OptionsRow name="oauth-provider-url" label={t("multi_factor_authentication.oauth_provider_url")}>
+                <OptionCardSection label={t("multi_factor_authentication.oauth_provider_url")}>
                     <span>{status.issuerUrl}</span>
-                </OptionsRow>
+                </OptionCardSection>
             )}
         </>
     );

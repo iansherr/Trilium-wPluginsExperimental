@@ -136,8 +136,12 @@ describe("#sanitizeSqlIdentifier", () => {
 });
 
 describe("#escapeHtml", () => {
-    it("should re-export 'escape-html' npm module as escapeHtml", () => {
-        expect(utils.escapeHtml).toBeTypeOf("function");
+    it("escapes the five markup characters and leaves everything else alone", () => {
+        expect(utils.escapeHtml(`<a href="x?a=1&b=2" title='t'>`))
+            .toBe("&lt;a href=&quot;x?a=1&amp;b=2&quot; title=&#39;t&#39;&gt;");
+        expect(utils.escapeHtml("&amp; is escaped again")).toBe("&amp;amp; is escaped again");
+        expect(utils.escapeHtml("plain text, ünïcödé")).toBe("plain text, ünïcödé");
+        expect(utils.escapeHtml("")).toBe("");
     });
 });
 
@@ -288,6 +292,11 @@ describe("#isStringNote", () => {
             "w/ 'undefined' note type and the InkML mime type, it should return true",
             [ undefined, "application/inkml+xml" ],
             true
+        ],
+        [
+            "w/ 'undefined' note type and the mime type of a canvas drawing, it should return true",
+            [ undefined, "application/vnd.excalidraw+json" ],
+            true
         ]
     ];
 
@@ -312,6 +321,7 @@ describe("#removeFileExtension", () => {
         [ "w/ 'test.htm' it should strip '.htm'", [ "test.htm" ], "test" ],
         [ "w/ 'test.xlsx' it should strip '.xlsx'", [ "test.xlsx" ], "test" ],
         [ "w/ 'test.csv' it should strip '.csv'", [ "test.csv" ], "test" ],
+        [ "w/ 'test.gpx' it should strip '.gpx'", [ "test.gpx" ], "test" ],
         [ "w/ 'test.zip' it should NOT strip '.zip'", [ "test.zip" ], "test.zip" ]
     ];
 
@@ -367,14 +377,19 @@ describe("#getNoteTitle", () => {
             "some other title"
         ],
         [
-            "when a noteMeta object is passed, but the title prop is empty, it should try to handle the filename as if no noteMeta was passed",
-            [ "test_file.md", true, { title: "" } ],
-            "test file"
+            "when a noteMeta object is passed with an empty title, it should keep the note untitled",
+            [ "note.html", true, { title: "" } ],
+            ""
         ],
         [
-            "when a noteMeta object is passed, but the title prop is empty, it should try to handle the filename as if no noteMeta was passed",
-            [ "test_file.json", false, { title: " " } ],
-            "test_file.json"
+            "when a noteMeta object is passed with a blank title, it should keep the note untitled",
+            [ "1_note.html", false, { title: " " } ],
+            ""
+        ],
+        [
+            "when a noteMeta object is passed without a title, it should handle the filename as if no noteMeta was passed",
+            [ "test_file.md", true, { mime: "text/markdown" } ],
+            "test file"
         ]
     ];
 
@@ -460,6 +475,7 @@ describe("#removeDiacritic", () => {
         [ "w/ 'Été' it should replace the 'É' and 'é'", [ "Été" ], "Ete" ],
         [ "w/ 'Fête' it should replace the 'ê'", [ "Fête" ], "Fete" ],
         [ "w/ 'Αλφαβήτα' it should replace the 'ή'", [ "Αλφαβήτα" ], "Αλφαβητα" ],
+        [ "w/ '그래픽' it should keep the Hangul syllables composed", [ "그래픽" ], "그래픽" ],
         [ "w/ '' (empty string) it should return empty string", [ "" ], "" ]
     ];
 
@@ -599,6 +615,23 @@ describe("#safeExtractMessageAndStackFromError", () => {
     });
 });
 
+describe("#getStackFrames", () => {
+    it("keeps the frames of a stack, each on a new line, and drops the message", () => {
+        const error = new Error("secret text");
+        const frames = "\n    at first (a.ts:1:1)\n    at second (b.ts:2:2)";
+        error.stack = `Error: secret text\nsecond line${frames}`;
+        expect(utils.getStackFrames(error)).toBe(frames);
+    });
+
+    it("is empty for an error without a stack and for a value that is no error", () => {
+        const error = new Error("no stack");
+        error.stack = undefined;
+        for (const value of [ error, "at text", { stack: "    at frame" }, null, undefined ]) {
+            expect(utils.getStackFrames(value)).toBe("");
+        }
+    });
+});
+
 describe("#formatDownloadTitle", () => {
     //prettier-ignore
     const testCases: [fnValue: Parameters<typeof utils.formatDownloadTitle>, expectedValue: ReturnType<typeof utils.formatDownloadTitle>][] = [
@@ -610,7 +643,7 @@ describe("#formatDownloadTitle", () => {
         ],
         [
             [ "", "canvas", "" ],
-            "untitled.json"
+            "untitled.excalidraw"
         ],
         [
             [ "", null, "" ],
@@ -620,12 +653,66 @@ describe("#formatDownloadTitle", () => {
 
         // json extension from type tests
         [
+            [ "drawing", "code", "application/vnd.triliumnotes.handwriting+json" ],
+            "drawing.triliumink"
+        ],
+        [
+            [ "drawing.triliumink", "code", "application/vnd.triliumnotes.handwriting+json" ],
+            "drawing.triliumink"
+        ],
+        [
             [ "test_file", "canvas", "" ],
-            "test_file.json"
+            "test_file.excalidraw"
+        ],
+        [
+            [ "test_file", "mindMap", "application/json" ],
+            "test_file.triliummind"
+        ],
+
+
+        // the extension of the note type's own format, as the single-note export names it
+        [
+            [ "sheet", "spreadsheet", "application/json" ],
+            "sheet.triliumsheet"
+        ],
+        [
+            [ "diagram", "mermaid", "text/vnd.mermaid" ],
+            "diagram.mermaid"
+        ],
+        [
+            [ "page.html", "text", "text/html" ],
+            "page.html"
+        ],
+
+
+        // the extension of a code note's language
+        [
+            [ "script", "code", "text/x-python" ],
+            "script.py"
+        ],
+        [
+            [ "script.py", "code", "text/x-python" ],
+            "script.py"
+        ],
+        [
+            [ "notes", "code", "text/x-markdown" ],
+            "notes.md"
+        ],
+        [
+            [ "query", "code", "text/x-sqlite;schema=trilium" ],
+            "query.sql"
+        ],
+        [
+            [ "snippet", "code", "text/x-unknown-language" ],
+            "snippet"
         ],
         [
             [ "test_file", "relationMap", "" ],
-            "test_file.json"
+            "test_file.triliumrelmap"
+        ],
+        [
+            [ "Planning", "llmChat", "application/json" ],
+            "Planning.triliumchat"
         ],
         [
             [ "test_file", "search", "" ],
@@ -746,6 +833,21 @@ describe("#normalizeUrl", () => {
     });
 });
 
+describe("#trimTrailingSlashes", () => {
+    it("removes every trailing slash and nothing else", () => {
+        expect(utils.trimTrailingSlashes("http://localhost:8888///")).toBe("http://localhost:8888");
+        expect(utils.trimTrailingSlashes("https://example.com/a//b")).toBe("https://example.com/a//b");
+        expect(utils.trimTrailingSlashes("///")).toBe("");
+        expect(utils.trimTrailingSlashes("")).toBe("");
+    });
+
+    it("stays linear on a long run of slashes", () => {
+        const start = performance.now();
+        utils.trimTrailingSlashes(`${"/".repeat(100_000)}x`);
+        expect(performance.now() - start).toBeLessThan(100);
+    });
+});
+
 describe("#normalizeCustomHandlerPattern", () => {
     const testCases: TestCase<typeof utils.normalizeCustomHandlerPattern>[] = [
         [ "should handle pattern without ending - add both versions", [ "foo" ], [ "foo", "foo/" ] ],
@@ -814,6 +916,10 @@ describe("#slugifyHeadings", () => {
     it("avoids colliding a suffix with an existing slug", () => {
         // "Notes 1" naturally slugifies to "notes-1", so the second "Notes" must skip to "notes-2"
         expect(utils.slugifyHeadings(["Notes", "Notes 1", "Notes"])).toStrictEqual(["notes", "notes-1", "notes-2"]);
+    });
+
+    it("skips the reserved slugs", () => {
+        expect(utils.slugifyHeadings(["Notes", "Notes"], ["notes", "notes-1"])).toStrictEqual(["notes-2", "notes-3"]);
     });
 
     it("strips HTML tags before slugifying", () => {
@@ -1038,6 +1144,16 @@ describe("#removeFileExtension (media types)", () => {
         expect(utils.removeFileExtension("clip.mov", "video/quicktime")).toBe("clip");
         expect(utils.removeFileExtension("song.flac", "audio/flac")).toBe("song");
     });
+
+    it("strips the extension for the fonts Trilium draws, and leaves the rest alone", () => {
+        expect(utils.removeFileExtension("Iosevka-Regular.ttf", "font/ttf")).toBe("Iosevka-Regular");
+        expect(utils.removeFileExtension("Inter.woff2", "font/woff2")).toBe("Inter");
+        expect(utils.removeFileExtension("Legacy.ttf", "application/x-font-ttf")).toBe("Legacy");
+        // Neither an EOT nor a font arriving as an opaque binary is one Trilium can draw, so the
+        // name it was uploaded under is all there is to say what it holds.
+        expect(utils.removeFileExtension("Old.eot", "application/vnd.ms-fontobject")).toBe("Old.eot");
+        expect(utils.removeFileExtension("Mystery.ttf", "application/octet-stream")).toBe("Mystery.ttf");
+    });
 });
 
 describe("#compareVersions", () => {
@@ -1060,5 +1176,76 @@ describe("#compareVersions", () => {
         it(desc, () => {
             expect(utils.compareVersions(...fnParams)).toBe(expected);
         });
+    });
+});
+
+describe("#escapeCssString", () => {
+    it("hex-escapes the characters that could escape a double-quoted CSS string", () => {
+        expect(utils.escapeCssString(`a"b\\c'd`)).toBe("a\\22 b\\5c c\\27 d");
+        expect(utils.escapeCssString("a\nb")).toBe("a\\a b");
+    });
+
+    it("hex-escapes the markup characters that could end the surrounding <style> element", () => {
+        expect(utils.escapeCssString("</style><script>x</script>")).toBe(
+            "\\3c /style\\3e \\3c script\\3e x\\3c /script\\3e "
+        );
+    });
+
+    it("leaves the private-use glyphs an icon pack actually carries untouched", () => {
+        expect(utils.escapeCssString("")).toBe("");
+    });
+});
+
+describe("#decodeCssEscapes", () => {
+    it("decodes a hex escape with or without its terminating space", () => {
+        expect(utils.decodeCssEscapes("\\30 ")).toBe("0");
+        expect(utils.decodeCssEscapes("\\f015")).toBe("\uf015");
+        expect(utils.decodeCssEscapes("\\1F600")).toBe("\u{1F600}");
+        expect(utils.decodeCssEscapes("\\61\\62")).toBe("ab");
+    });
+
+    it("resolves the code points CSS maps to the replacement character", () => {
+        expect(utils.decodeCssEscapes("\\0")).toBe("\uFFFD");
+        expect(utils.decodeCssEscapes("\\d800 ")).toBe("\uFFFD");
+        expect(utils.decodeCssEscapes("\\ffffff")).toBe("\uFFFD");
+    });
+
+    it("leaves text carrying no hex escape untouched", () => {
+        expect(utils.decodeCssEscapes("")).toBe("");
+        expect(utils.decodeCssEscapes("\uf015")).toBe("\uf015");
+        expect(utils.decodeCssEscapes("</style>")).toBe("</style>");
+        expect(utils.decodeCssEscapes("\\")).toBe("\\");
+    });
+
+    it("cannot widen what the generated stylesheet emits, since escaping follows it", () => {
+        // A glyph spelling `</style>` as escapes decodes to the markup, then escapes back to it.
+        const smuggled = "\\3c /style\\3e ";
+        expect(utils.decodeCssEscapes(smuggled)).toBe("</style>");
+        expect(utils.escapeCssString(utils.decodeCssEscapes(smuggled))).toBe("\\3c /style\\3e ");
+
+        // A backslash reaching the output would let the glyph end its own CSS string.
+        expect(utils.escapeCssString(utils.decodeCssEscapes("\\5c "))).toBe("\\5c ");
+    });
+});
+
+describe("#escapeInlineStylesheet", () => {
+    it("escapes every closing style tag, whatever its casing", () => {
+        const escaped = utils.escapeInlineStylesheet(`.a::before { content: "</style><SCRIPT>x</STYLE>"; }`);
+        expect(escaped).not.toMatch(/<\/style/i);
+        expect(escaped).toBe(`.a::before { content: "\\3c /style><SCRIPT>x\\3c /STYLE>"; }`);
+    });
+
+    it("leaves a stylesheet without a closing style tag byte-identical", () => {
+        const css = `.bx.bx-ball::before { content: ""; }\n@media (width > 40em) { .a { color: red; } }`;
+        expect(utils.escapeInlineStylesheet(css)).toBe(css);
+    });
+});
+
+describe("#toLogText", () => {
+    it("writes text on one line and cuts it", () => {
+        expect(utils.toLogText("a\r\nb\tc\u001b[31m\u0085\u2028é"))
+            .toBe("a[U+000D][U+000A]b\tc[U+001B][31m[U+0085][U+2028]é");
+        expect(utils.toLogText("abcdef", 3)).toBe("abc…");
+        expect(utils.toLogText("a".repeat(utils.LOG_TEXT_MAX_LENGTH))).toHaveLength(utils.LOG_TEXT_MAX_LENGTH);
     });
 });

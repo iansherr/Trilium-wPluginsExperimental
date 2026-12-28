@@ -1,3 +1,5 @@
+import "./Slider.css";
+
 interface SliderProps {
     value: number;
     onChange(newValue: number);
@@ -5,6 +7,9 @@ interface SliderProps {
     max?: number;
     step?: number;
     title?: string;
+    disabled?: boolean;
+    "aria-label"?: string;
+    tabIndex?: number;
 }
 
 export default function Slider({ onChange, value, min = 0, max = 100, ...restProps }: SliderProps) {

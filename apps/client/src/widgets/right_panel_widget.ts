@@ -1,5 +1,4 @@
 import type BasicWidget from "./basic_widget.js";
-import type AbstractButtonWidget from "./buttons/abstract_button.js";
 import NoteContextAwareWidget from "./note_context_aware_widget.js";
 
 const WIDGET_TPL = `
@@ -23,12 +22,11 @@ class RightPanelWidget extends NoteContextAwareWidget {
     private $title!: JQuery<HTMLElement>;
     private $buttons!: JQuery<HTMLElement>;
 
-    /** Title to show in the panel. */
     get widgetTitle() {
         return "Untitled widget";
     }
 
-    get widgetButtons(): AbstractButtonWidget<any>[] {
+    get widgetButtons(): BasicWidget[] {
         return [];
     }
 
@@ -76,12 +74,6 @@ class RightPanelWidget extends NoteContextAwareWidget {
         }
     }
 
-    /**
-     * Method used for rendering the body of the widget (via existing this.$body)
-     *
-     * Your class should override this method.
-     * @returns {Promise|undefined} if widget needs async operation to initialize, it can return a Promise
-     */
     doRenderBody(): Promise<void> | void {}
 }
 

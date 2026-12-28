@@ -1,4 +1,6 @@
-import { ActionHandlers, BulkAction, BulkActionData } from "@triliumnext/commons";
+import {
+    ActionHandlers, BulkAction, BulkActionData, evaluateTemplate, isReminderServiceLabel
+} from "@triliumnext/commons";
 import branchService from "./branches";
 import eraseService from "./erase.js";
 
@@ -7,7 +9,6 @@ import type BNote from "../becca/entities/bnote.js";
 import cloningService from "./cloning.js";
 import { getLog } from "./log";
 import noteFormatConversionService from "./note_format_conversion.js";
-import { evaluateTemplate } from "./safe_template.js";
 import { executeBundle } from "./script.js";
 import { assertScriptingEnabled } from "./scripting_guard.js";
 import { randomString } from "./utils/index.js";
@@ -20,7 +21,9 @@ type ActionHandlerMap = {
 
 const ACTION_HANDLERS: ActionHandlerMap = {
     addLabel: (action, note) => {
-        note.addLabel(action.labelName, action.labelValue);
+        if (!isReminderServiceLabel(action.labelName)) {
+            note.addLabel(action.labelName, action.labelValue);
+        }
     },
     addRelation: (action, note) => {
         note.addRelation(action.relationName, action.targetNoteId);
@@ -47,7 +50,7 @@ const ACTION_HANDLERS: ActionHandlerMap = {
         eraseService.eraseRevisions(revisionIds);
     },
     deleteLabel: (action, note) => {
-        for (const label of note.getOwnedLabels(action.labelName)) {
+        for (const label of getChangeableLabels(note, action.labelName)) {
             label.markAsDeleted();
         }
     },
@@ -67,7 +70,10 @@ const ACTION_HANDLERS: ActionHandlerMap = {
         }
     },
     renameLabel: (action, note) => {
-        for (const label of note.getOwnedLabels(action.oldLabelName)) {
+        if (isReminderServiceLabel(action.newLabelName)) {
+            return;
+        }
+        for (const label of getChangeableLabels(note, action.oldLabelName)) {
             // attribute name is immutable, renaming means delete old + create new
             const newLabel = label.createClone("label", action.newLabelName, label.value);
 
@@ -85,7 +91,7 @@ const ACTION_HANDLERS: ActionHandlerMap = {
         }
     },
     updateLabelValue: (action, note) => {
-        for (const label of note.getOwnedLabels(action.labelName)) {
+        for (const label of getChangeableLabels(note, action.labelName)) {
             label.value = action.labelValue;
             label.save();
         }
@@ -113,7 +119,8 @@ const ACTION_HANDLERS: ActionHandlerMap = {
             res = branchService.moveBranchToNote(note.getParentBranches()[0], action.targetParentNoteId);
         }
 
-        if ("success" in res && !res.success) {
+        // `moveBranchToNote()` answers a refused move with a `[status, validationResult]` array.
+        if (Array.isArray(res) || !res.success) {
             getLog().info(`Moving/cloning note ${note.noteId} to ${action.targetParentNoteId} failed with error ${JSON.stringify(res)}`);
         }
     },
@@ -206,3 +213,8 @@ export default {
     executeActions,
     executeActionsFromNote
 };
+
+/** The labels of a name that a bulk action changes, which no label of the reminder service is. */
+function getChangeableLabels(note: BNote, name: string) {
+    return isReminderServiceLabel(name) ? [] : note.getOwnedLabels(name);
+}

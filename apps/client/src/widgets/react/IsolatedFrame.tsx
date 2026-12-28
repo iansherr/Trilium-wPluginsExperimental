@@ -1,8 +1,7 @@
-import { ComponentChildren } from "preact";
-import { createPortal } from "preact/compat";
+import { ComponentChildren, createPortal } from "preact";
 import { useLayoutEffect, useRef, useState } from "preact/hooks";
 
-import { useColorScheme } from "./hooks";
+import { useColorScheme } from "./hooks/options";
 
 interface IsolatedFrameProps {
     className?: string;
@@ -26,6 +25,11 @@ interface IsolatedFrameProps {
  * Provide the frame's own styling via {@link IsolatedFrameProps.css}; theme values can be forwarded
  * with {@link IsolatedFrameProps.cssVars}. Because the document has no base URL, any URLs referenced
  * from that CSS must be absolute.
+ *
+ * They must also not point at the backend: an `about:blank` document is not controlled by a service
+ * worker, so in standalone an `/api/...` subresource never reaches the local backend — it hits the
+ * network and comes back as the SPA fallback HTML. Fetch such content from the host document and
+ * reference it here as a `blob:` URL instead (see `loadIconPackFont`).
  */
 export default function IsolatedFrame({ className, title, css, cssVars, bodyClassName, children }: IsolatedFrameProps) {
     const iframeRef = useRef<HTMLIFrameElement>(null);
