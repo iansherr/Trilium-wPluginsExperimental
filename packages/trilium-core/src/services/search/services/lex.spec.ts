@@ -1,3 +1,4 @@
+import { blankSearchQuotes } from "@triliumnext/commons";
 import { describe, it, expect } from "vitest";
 import lex from "./lex.js";
 
@@ -63,8 +64,44 @@ describe("Lexer fulltext", () => {
         expect(lex("# abc+=-def**-+d").expressionTokens.map((t) => t.token)).toEqual(["#", "abc", "+=-", "def", "**-+", "d"]);
     });
 
+    it("a parenthesis that opens a word starting an expression opens the expression part", () => {
+        const tokens = (query: string) => lex(query).expressionTokens.map((t) => t.token);
+
+        expect(tokens("(#a)")).toEqual([ "(", "#a", ")" ]);
+        expect(tokens("((#a))")).toEqual([ "(", "(", "#a", ")", ")" ]);
+        expect(tokens("( #a)")).toEqual([ "(", "#a", ")" ]);
+        expect(tokens("(~rel)")).toEqual([ "(", "~rel", ")" ]);
+        expect(tokens("(#a) and (#b)")).toEqual([ "(", "#a", ")", "and", "(", "#b", ")" ]);
+        expect(tokens("(note.title=x)")).toEqual([ "(", "note", ".", "title", "=", "x", ")" ]);
+
+        const afterText = lex("towers (#a)");
+        expect(afterText.fulltextTokens.map((t) => t.token)).toEqual([ "towers" ]);
+        expect(afterText.expressionTokens.map((t) => t.token)).toEqual([ "(", "#a", ")" ]);
+
+        // Brackets around plain words, and escaped ones, stay full text.
+        const fulltext = (query: string) => lex(query).fulltextTokens.map((t) => t.token);
+        expect(fulltext("(hello world)")).toEqual([ "(hello", "world)" ]);
+        expect(fulltext("(notebook)")).toEqual([ "(notebook)" ]);
+        expect(fulltext("foo(#a)")).toEqual([ "foo(#a)" ]);
+        expect(fulltext("\\(#a")).toEqual([ "(#a" ]);
+        expect(lex("\\(#a").expressionTokens).toEqual([]);
+    });
+
     it("escaping special characters", () => {
         expect(lex("hello \\#\\~\\'").fulltextTokens.map((t) => t.token)).toEqual(["hello", "#~'"]);
+    });
+
+    it("# and ~ inside a word are literal characters", () => {
+        const towers = lex("towers#book");
+        expect(towers.fulltextTokens.map((t) => t.token)).toEqual(["towers#book"]);
+        expect(towers.expressionTokens).toEqual([]);
+
+        expect(lex("learn c# and f#").fulltextTokens.map((t) => t.token)).toEqual(["learn", "c#", "and", "f#"]);
+        expect(lex("issue#42 a~b").fulltextTokens.map((t) => t.token)).toEqual(["issue#42", "a~b"]);
+
+        const spaced = lex("towers #book");
+        expect(spaced.fulltextTokens.map((t) => t.token)).toEqual(["towers"]);
+        expect(spaced.expressionTokens.map((t) => t.token)).toEqual(["#book"]);
     });
 
     it("recognizes leading = operator for exact match", () => {
@@ -148,6 +185,18 @@ describe("Lexer expression", () => {
         expect(lex(`hello fulltext note.labels.capital = Prague`).expressionTokens.map((t) => t.token)).toEqual(["note", ".", "labels", ".", "capital", "=", "prague"]);
     });
 
+    it("an AND joining the fulltext to the expression is not a fulltext word", () => {
+        const lexed = lex(`"Trilium" AND note.noteId != abc`);
+        expect(lexed.fulltextTokens.map((t) => t.token)).toEqual(["trilium"]);
+        expect(lexed.fulltextQuery).toBe(lex(`"Trilium"`).fulltextQuery);
+        expect(lexed.expressionTokens.map((t) => t.token)).toEqual(["note", ".", "noteid", "!=", "abc"]);
+
+        expect(lex(`rings and #book`).fulltextTokens.map((t) => t.token)).toEqual(["rings"]);
+        // Quoted, or not followed by an expression, "and" is searched for.
+        expect(lex(`rings "and" #book`).fulltextTokens.map((t) => t.token)).toEqual(["rings", "and"]);
+        expect(lex(`rock and roll`).fulltextTokens.map((t) => t.token)).toEqual(["rock", "and", "roll"]);
+    });
+
     it("note. prefix in quotes will note start expression", () => {
         expect(lex(`hello fulltext "note.txt"`).expressionTokens.map((t) => t.token)).toEqual([]);
 
@@ -213,6 +262,32 @@ describe("Lexer expression", () => {
     it("order by multiple labels", () => {
         expect(lex(`# orderby #a,#b`).expressionTokens.map((t) => t.token)).toEqual(["#", "orderby", "#a", ",", "#b"]);
     });
+
+    it("every unquoted comma of the expression part is a token of its own", () => {
+        const tokens = (query: string) => lex(query).expressionTokens.map((t) => t.token);
+
+        expect(tokens("note.a(1,,\"works\")"))
+            .toEqual([ "note", ".", "a", "(", "1", ",", ",", "works", ")" ]);
+        expect(tokens("note.a(,x)")).toEqual([ "note", ".", "a", "(", ",", "x", ")" ]);
+        expect(tokens("note.a(x , )")).toEqual([ "note", ".", "a", "(", "x", ",", ")" ]);
+        expect(tokens("note.a(,,,)")).toEqual([ "note", ".", "a", "(", ",", ",", ",", ")" ]);
+        // A comma next to an operator character is a token of its own.
+        expect(tokens("note.a(today-1,-2)"))
+            .toEqual([ "note", ".", "a", "(", "today", "-", "1", ",", "-", "2", ")" ]);
+        expect(tokens("#a =,x")).toEqual([ "#a", "=", ",", "x" ]);
+
+        // A quoted comma is a character of its value, and a quote opens right after a comma.
+        const quoted = lex("note.a(\"x, y\",'z')").expressionTokens;
+        expect(quoted.map((t) => [ t.token, t.inQuotes ])).toEqual([
+            [ "note", false ], [ ".", false ], [ "a", false ], [ "(", false ], [ "x, y", true ],
+            [ ",", false ], [ "z", true ], [ ")", false ]
+        ]);
+        expect(lex("note.a(1,,2)").expressionTokens.slice(4, 7)).toEqual([
+            { token: "1", inQuotes: false, startIndex: 7, endIndex: 7 },
+            { token: ",", inQuotes: false, startIndex: 8, endIndex: 8 },
+            { token: ",", inQuotes: false, startIndex: 9, endIndex: 9 }
+        ]);
+    });
 });
 
 describe("Lexer whitespace", () => {
@@ -261,3 +336,88 @@ describe("Lexer invalid queries and edge cases", () => {
         expect(lex("abc \\").fulltextTokens.map((t) => t.token)).toEqual(["abc", "\\"]);
     });
 });
+
+describe("blankSearchQuotes() of commons, which the search editor reads a query with", () => {
+    // No query has an escape inside a quoted token or inside the first expression token, whose
+    // start index the lexer counts one too far.
+    const queries = [
+        "\"note.isEditedOn(TODAY)\"", "#x = \"note.isEditedOn\"", "note.title = 'note.isEditedOn'",
+        "d'Artagnan #book", "O'Connor note.isEditedOn(today)", "#x = \"a (b\"",
+        "#title *= \"(draft\"", "#scope = ')' orderBy note.title",
+        "note.isEditedOn(\"2026-12-01\"->\"2026-12-09\")",
+        "note.isEditedOn(\"2026-12-01\"→\"2026-12-09\")",
+        "note.isEditedOn(\"2026-12-01\" → \"2026-12-09\")", "foo(\"x\") #a",
+        "note.a(1,,\"works\")", "note.a(\"x, y\",'z')", "#x and note.a(,\"b\")",
+        "note.a(x,-\"y\")", "note.a(x\"y\",\"z\")", "#!x,\"y\"",
+        "(#a = \"x\") and note.title = 'y z'", "#x=\"a\"", "#x = 'it''s'",
+        "note.title = \"a 'b' c\" #d", "#a = `x` or #b = \"y\"", "a,\"b\" #c", "#x = a\"b\"",
+        "note.title *=* \"x y\" orderBy note.title", "#title = 'unclosed", "\"full text\" #x",
+        "note.isEditedOn(\"today", "#x = \"(\"", "~rel.title = \"a\"", "#!x = \"y\"",
+        "not(note.isEditedOn(x", "foo(note.title = x", "learn c# towers#book",
+        "towers note.title = x", "towers (#a or #b)", "towers ~author.title = \"x\"",
+        "#c a,\"b\"", "#c =,\"b\"", "=\"exact phrase\"", "=#book", "hello \\\"world\\\"",
+        "\\#tolkien #book", "note.title = \"a\nb\"", "#x = 'a' #y = \"b\" #z = `c`",
+        "NOTE.title = 'x'", "note.labels.x = \"1,2\"", "#a ~= \"x y\"",
+        "(note.title = \"a)\") or #b", "#x = \"\"", "\"\" #x", "#x = 'a\"b'"
+    ];
+
+    it("blanks exactly the quoted tokens of lex(), their quotes and the escapes", () => {
+        for (const query of queries) {
+            const { bare } = blankSearchQuotes(query);
+            const changed = query.split("")
+                .flatMap((char, at) => (bare[at] !== char ? [ at ] : []));
+            expect(changed, query).toEqual(readQuotesByLex(query).blanked);
+        }
+    });
+
+    it("leaves a quote open where lex() does, and starts the expression part at its first token",
+        () => {
+            for (const query of queries) {
+                const { isQuoteOpen, expressionStart } = blankSearchQuotes(query);
+                const expected = readQuotesByLex(query);
+                expect({ isQuoteOpen, expressionStart }, query).toEqual({
+                    isQuoteOpen: expected.isQuoteOpen,
+                    expressionStart: expected.expressionStart
+                });
+            }
+            expect(queries.filter((query) => blankSearchQuotes(query).isQuoteOpen))
+                .toEqual([ "#title = 'unclosed", "note.isEditedOn(\"today" ]);
+        });
+});
+
+/**
+ * What `lex()` reads as quoted: the non-space characters of its quoted tokens with their quotes and
+ * of its escapes; whether a character added at the end would be quoted; where its first expression
+ * token starts. Its indices count from after a leading `=` that it drops.
+ */
+function readQuotesByLex(query: string) {
+    const { fulltextTokens, expressionTokens, leadingOperator } = lex(query);
+    const offset = leadingOperator.length;
+    const blanked = new Set<number>();
+    for (const token of [ ...fulltextTokens, ...expressionTokens ]) {
+        const { inQuotes, startIndex = 0, endIndex = 0 } = token;
+        for (let at = startIndex - 1; inQuotes && at <= endIndex + 1; at++) {
+            blanked.add(at + offset);
+        }
+    }
+    for (let at = 0; at < query.length - 1; at++) {
+        if (query[at] === "\\") {
+            blanked.add(at);
+            blanked.add(at + 1);
+            at++;
+        }
+    }
+
+    // A quote is open when a character added at the end lands in a quoted token.
+    const probe = lex(`${query}x`);
+    const probeEnd = query.length - probe.leadingOperator.length;
+    const isQuoteOpen = [ ...probe.fulltextTokens, ...probe.expressionTokens ]
+        .some(({ inQuotes, endIndex }) => inQuotes && endIndex === probeEnd);
+    const [ first ] = expressionTokens;
+    return {
+        blanked: [ ...blanked ].filter((at) => at < query.length && query[at] !== " ")
+            .sort((a, b) => a - b),
+        isQuoteOpen,
+        expressionStart: first?.startIndex === undefined ? query.length : first.startIndex + offset
+    };
+}

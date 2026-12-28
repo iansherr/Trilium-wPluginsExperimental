@@ -204,6 +204,16 @@ describe("extraction from a real document", () => {
         expect(viewer.lastMessageOfType("pdfjs-viewer-annotations").annotations).toEqual(EXPECTED);
     });
 
+    it("names the load of its frame in the list", async () => {
+        viewer = await installViewerApp(allFeaturesPdf());
+        window.TRILIUM_LOAD_TOKEN = "load-7";
+
+        await setupPdfAnnotations();
+
+        expect(viewer.lastMessageOfType("pdfjs-viewer-annotations"))
+            .toMatchObject({ loadToken: "load-7" });
+    });
+
     it("lets editor state override the colour and comment of a stored annotation", async () => {
         viewer = await installViewerApp(allFeaturesPdf());
         // getEditor() is pinned as existing by the contract spec; its return is stubbed here
@@ -345,78 +355,16 @@ describe("live updates", () => {
         await vi.advanceTimersByTimeAsync(500);
         expect(viewer.messagesOfType("pdfjs-viewer-annotations")).toHaveLength(2);
     });
-});
 
-describe("scrolling to an annotation", () => {
-    let viewer: InstalledViewer;
-
-    afterEach(() => uninstallViewerApp());
-
-    /** Appends the element pdf.js would render for an annotation. */
-    function renderAnnotation(id: string) {
-        const el = document.createElement("div");
-        el.setAttribute("data-annotation-id", id);
-        viewer.viewerEl.append(el);
-        return el;
-    }
-
-    it("scrolls straight to an annotation that is already rendered", async () => {
+    it("drops a pending refresh when the viewer is uninstalled", async () => {
+        vi.useFakeTimers();
         viewer = await installViewerApp(allFeaturesPdf());
-        await setupPdfAnnotations();
-        renderAnnotation("5R");
+        setupAnnotationLiveUpdates();
+        viewer.eventBus.dispatch("annotationeditorparamschanged", { source: null });
 
-        viewer.sendFromParent({ type: "trilium-scroll-to-annotation", annotationId: "5R", pageNumber: 1 });
-
-        await vi.waitFor(() => expect(viewer.scrollRequests).toHaveBeenCalled());
-        expect(viewer.scrollRequests).toHaveBeenCalledWith(expect.objectContaining({ behavior: "smooth" }));
-    });
-
-    it("ignores a scroll request from another origin", async () => {
-        viewer = await installViewerApp(allFeaturesPdf());
-        await setupPdfAnnotations();
-        renderAnnotation("5R");
-
-        window.dispatchEvent(new MessageEvent("message", {
-            data: { type: "trilium-scroll-to-annotation", annotationId: "5R", pageNumber: 1 },
-            origin: "https://evil.example"
-        }));
-        await new Promise((resolve) => setTimeout(resolve, 10));
-
-        expect(viewer.scrollRequests).not.toHaveBeenCalled();
-    });
-
-    it("scrolls to an annotation that only exists in the editor", async () => {
-        viewer = await installViewerApp(allFeaturesPdf());
-        await setupPdfAnnotations();
-        // pdf.js gives an editor no data-annotation-id — it is not in the document yet — so the
-        // element carries the editor's own id and that is what the sidebar entry holds.
-        const editorEl = document.createElement("div");
-        editorEl.id = "pdfjs_internal_editor_0";
-        viewer.viewerEl.append(editorEl);
-
-        viewer.sendFromParent({
-            type: "trilium-scroll-to-annotation", annotationId: "pdfjs_internal_editor_0", pageNumber: 1
-        });
-
-        await vi.waitFor(() => expect(viewer.scrollRequests).toHaveBeenCalled());
-    });
-
-    it("jumps to the page and waits for an annotation that has not rendered yet", async () => {
-        viewer = await installViewerApp(allFeaturesPdf());
-        await setupPdfAnnotations();
-
-        viewer.sendFromParent({ type: "trilium-scroll-to-annotation", annotationId: "14R", pageNumber: 2 });
-
-        // Nothing to scroll to yet, so the viewer is asked to page there first.
-        await vi.waitFor(() => expect(window.PDFViewerApplication?.pdfViewer.currentPageNumber).toBe(2));
-        expect(viewer.scrollRequests).not.toHaveBeenCalled();
-
-        // Other things render meanwhile; only the annotation itself ends the wait.
-        viewer.viewerEl.append(document.createElement("div"));
-        await new Promise((resolve) => setTimeout(resolve, 0));
-        expect(viewer.scrollRequests).not.toHaveBeenCalled();
-        // Once pdf.js renders the annotation, the observer picks it up.
-        renderAnnotation("14R");
-        await vi.waitFor(() => expect(viewer.scrollRequests).toHaveBeenCalled());
+        uninstallViewerApp();
+        const error = vi.spyOn(console, "error");
+        await vi.advanceTimersByTimeAsync(500);
+        expect(error).not.toHaveBeenCalled();
     });
 });

@@ -1,5 +1,8 @@
 import "./UserAttributesList.css";
 
+import {
+    extractAttributeDefinitionTypeAndName
+} from "@triliumnext/commons/src/lib/promoted_attribute_definition_parser.js";
 import type { DefinitionObject } from "@triliumnext/commons";
 import { ComponentChildren, CSSProperties } from "preact";
 import { useEffect, useState } from "preact/hooks";
@@ -8,7 +11,8 @@ import FNote from "../../entities/fnote";
 import attributes from "../../services/attributes";
 import { getReadableTextColor } from "../../services/css_class_manager";
 import { formatDateTime } from "../../utils/formatters";
-import { useTriliumEvent } from "../react/hooks";
+import { safeUrlHref } from "../../utils/url";
+import { useTriliumEvent } from "../react/hooks/events";
 import Icon from "../react/Icon";
 import NoteLink from "../react/NoteLink";
 
@@ -93,9 +97,10 @@ function buildUserAttribute(attr: AttributeWithDefinitions): ComponentChildren {
                 break;
             case "date":
             case "datetime": {
-                const date = new Date(value);
                 const timeFormat = attr.def.labelType !== "date" ? "short" : "none";
-                const formattedValue = formatDateTime(date, "short", timeFormat);
+                // formatDateTime() takes the stored string so it reads a date-only value as a local
+                // calendar day, not as UTC midnight.
+                const formattedValue = formatDateTime(value, "short", timeFormat);
                 content = <>{defaultLabel}{formattedValue}</>;
                 break;
             }
@@ -109,7 +114,7 @@ function buildUserAttribute(attr: AttributeWithDefinitions): ComponentChildren {
                 content = <><Icon icon={value === "true" ? "bx bx-check-square" : "bx bx-square"} />{" "}<strong>{attr.friendlyName}</strong></>;
                 break;
             case "url":
-                content = <a href={value} target="_blank" rel="noopener noreferrer" onClick={(e) => e.stopPropagation()}>{attr.friendlyName}</a>;
+                content = <a href={safeUrlHref(value)} target="_blank" rel="noopener noreferrer" onClick={(e) => e.stopPropagation()}>{attr.friendlyName}</a>;
                 break;
             // The address is short enough to show, and is the part worth clicking; the scheme check
             // keeps a value imported as a url label (already schemed) from being doubled.
@@ -142,7 +147,7 @@ function getAttributesWithDefinitions(
     const result: AttributeWithDefinitions[] = [];
     for (const attr of attributeDefintions) {
         const def = attr.getDefinition();
-        const [ type, name ] = attr.name.split(":", 2);
+        const [ type, name ] = extractAttributeDefinitionTypeAndName(attr.name);
         const friendlyName = def?.promotedAlias || name;
         const props: Omit<AttributeWithDefinitions, "value"> = { def, name, type, friendlyName };
 

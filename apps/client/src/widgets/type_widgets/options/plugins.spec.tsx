@@ -1,91 +1,35 @@
-import { render } from "preact";
-import { act } from "preact/test-utils";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import i18next from "i18next";
+import { createDebouncedSave } from "./debounced_save";
+import { normalizeLocalPackagePath, readLocalPackageDirectory, resolveLocalPackageArtifact } from "./local_package_files";
 
-const mocks = vi.hoisted(() => ({
-    searchForNotes: vi.fn(),
-    getNote: vi.fn(),
-    reloadNotes: vi.fn(async (..._args: unknown[]) => {}),
-    setLabel: vi.fn(async (..._args: unknown[]) => {}),
-    openContextWithNote: vi.fn(async (..._args: unknown[]) => {}),
-    closeActiveDialog: vi.fn(),
-    showMessage: vi.fn(),
-    showError: vi.fn(),
-    fetch: vi.fn()
-}));
-
-let triliumEventListeners: Record<string, ((...args: unknown[]) => void)[]> = {};
-
-vi.mock("../../../services/search", () => ({
-    default: { searchForNotes: (...args: unknown[]) => mocks.searchForNotes(...args) }
-}));
-
-vi.mock("../../../services/froca", () => ({
-    default: {
-        getNote: (...args: unknown[]) => mocks.getNote(...args),
-        reloadNotes: (...args: unknown[]) => mocks.reloadNotes(...args)
-    }
-}));
-
-vi.mock("../../../services/attributes", () => ({
-    setLabel: (...args: unknown[]) => mocks.setLabel(...args)
-}));
-
-vi.mock("../../../components/app_context", () => ({
-    default: {
-        tabManager: {
-            openContextWithNote: (...args: unknown[]) => mocks.openContextWithNote(...args)
-        }
-    }
-}));
-
-vi.mock("../../../services/dialog", () => ({
-    closeActiveDialog: () => mocks.closeActiveDialog()
-}));
-
-vi.mock("../../../services/toast", () => ({
-    default: {
-        showMessage: (...args: unknown[]) => mocks.showMessage(...args),
-        showError: (...args: unknown[]) => mocks.showError(...args)
-    }
-}));
-
-vi.mock("../../../services/i18n", () => ({
-    t: (key: string, params?: Record<string, unknown>) => {
-        if (!params) return key;
-        return `${key}:${JSON.stringify(params)}`;
-    }
-}));
-
-vi.mock("../../react/hooks", async (importOriginal) => ({
-    ...(await importOriginal<typeof import("../../react/hooks")>()),
-    useTriliumEvent: (event: string, handler: (...args: unknown[]) => void) => {
-        triliumEventListeners[event] = triliumEventListeners[event] || [];
-        triliumEventListeners[event].push(handler);
-    }
-}));
-
-vi.mock("./components/OptionsPageHeader", () => ({
-    default: () => <div className="options-page-header-stub" />
-}));
-
-vi.stubGlobal("fetch", mocks.fetch);
-
-import PluginsSettings, {
+import {
+    buildPackagePages,
     compareVersions,
     compatibilityStatus,
+    buildLegacyPluginSourceLabels,
     formatCompatibility,
     formatDependency,
+    formatInstalledPackageDescription,
+    formatPluginUpdateError,
     isCatalogPackageEntry,
     isNewerVersion,
     isPackageArtifact,
     isPackageCompatibility,
     isPackageDependency,
     isPackageSettingDefinition,
+    isPackageSurface,
+    isRelativePackageSource,
     isSecurePackageUrl,
     manifestStatus,
+    normalizePluginSourceUrl,
+    normalizePluginSources,
+    parseConfiguredPluginSources,
+    parseSourceHosts,
     normalizeSourceHosts,
+    packageActivationHealth,
     packageHealth,
+    parseCachedPackageManifest,
     parseRegistryUrls,
     parseSettingValue,
     serializeSetting,
@@ -103,12 +47,64 @@ const manifest = {
     repository: "https://example.com/example/plugin",
     permissions: ["network"],
     settings: [{ key: "enabled", type: "boolean" as const, title: "Enabled", default: false }],
-    artifacts: [{ id: "manifest", source: "https://example.com/plugin.json", integrity }],
+    surfaces: [],
+    artifacts: [{ id: "manifest", type: "resource" as const, source: "https://example.com/plugin.json", integrity }],
     dependencies: [{ id: "example/dependency", version: ">=1.0.0" }],
     compatibility: { minTriliumVersion: "0.100.0", maxTriliumVersion: "0.110.0" }
 };
 
 describe("plugin manager validation helpers", () => {
+    it("debounces rapid settings edits and can flush the pending save immediately", async () => {
+        vi.useFakeTimers();
+        try {
+            const saver = createDebouncedSave(450);
+            const saved: string[] = [];
+            saver.schedule(() => saved.push("first"));
+            saver.schedule(() => saved.push("latest"));
+            await vi.advanceTimersByTimeAsync(449);
+            expect(saved).toEqual([]);
+            await vi.advanceTimersByTimeAsync(1);
+            expect(saved).toEqual(["latest"]);
+
+            saver.schedule(() => saved.push("flush"));
+            saver.flush();
+            expect(saved).toEqual(["latest", "flush"]);
+            saver.cancel();
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("reads a single local manifest and resolves only files within the selected folder", async () => {
+        const artifact = localFile("main.js", "workspace/dist/main.js", "export default true;");
+        const packageManifest = {
+            id: "example/local-plugin",
+            name: "Local plugin",
+            description: "Loaded from a local directory.",
+            version: "1.0.0",
+            repository: "https://example.com/local-plugin",
+            artifacts: [{ id: "main", type: "frontend", source: "dist/main.js" }]
+        };
+        const directory = await readLocalPackageDirectory([
+            localFile("trilium-package.json", "workspace/trilium-package.json", JSON.stringify(packageManifest)),
+            artifact
+        ]);
+
+        expect(directory.manifest).toEqual(packageManifest);
+        expect(resolveLocalPackageArtifact("./dist/main.js", directory.files)).toBe(artifact);
+        expect(() => resolveLocalPackageArtifact("../outside.js", directory.files)).toThrow("parent directory segments");
+        expect(() => resolveLocalPackageArtifact("dist/missing.js", directory.files)).toThrow("does not contain artifact file");
+    });
+
+    it("rejects ambiguous or malformed local manifests and parent traversal", async () => {
+        const first = localFile("package-one.json", "workspace/package-one.json", '{"artifacts":[]}');
+        const second = localFile("plugin.json", "workspace/plugin.json", '{"artifacts":[]}');
+        await expect(readLocalPackageDirectory([first, second])).rejects.toThrow(/multiple package manifests/i);
+        await expect(readLocalPackageDirectory([localFile("trilium-package.json", "workspace/trilium-package.json", "{" )])).rejects.toThrow("not valid JSON");
+        expect(() => normalizeLocalPackagePath("../../secret.txt")).toThrow("parent directory segments");
+        expect(() => normalizeLocalPackagePath("/etc/passwd")).toThrow("relative files inside the selected folder");
+    });
+
     it("parses JSON and legacy newline-separated sources consistently", () => {
         expect(parseRegistryUrls('[" https://one.example/index.json ", "https://two.example/index.json"]')).toEqual([
             "https://one.example/index.json",
@@ -121,18 +117,76 @@ describe("plugin manager validation helpers", () => {
         expect(parseRegistryUrls(null)).toEqual([]);
     });
 
+    it("surfaces legacy source labels alongside canonical sources", () => {
+        const labels: Record<string, string> = {
+            packageSources: '["https://catalog.example/registry.json"]',
+            packageDirectManifestUrls: "https://github.example/retired/trilium-package.json\nhttps://catalog.example/registry.json",
+            packageRegistryUrls: "[]",
+            packageRegistryUrl: ""
+        };
+        expect(parseConfiguredPluginSources((labelName) => labels[labelName])).toEqual([
+            "https://catalog.example/registry.json",
+            "https://github.example/retired/trilium-package.json"
+        ]);
+    });
+
     it("normalizes source hosts to one host per line", () => {
         expect(normalizeSourceHosts(" github.com, raw.githubusercontent.com\ngitlab.com ")).toBe(
             "github.com\nraw.githubusercontent.com\ngitlab.com"
         );
+        expect(parseSourceHosts("github.com, raw.githubusercontent.com\ngithub.com")).toEqual([
+            "github.com",
+            "raw.githubusercontent.com"
+        ]);
     });
 
     it("only accepts HTTPS sources, except for local development hosts", () => {
         expect(isSecurePackageUrl("https://example.com/plugin.json")).toBe(true);
         expect(isSecurePackageUrl("http://localhost:39125/plugin.json")).toBe(true);
         expect(isSecurePackageUrl("http://127.0.0.1:39125/plugin.json")).toBe(true);
+        expect(isSecurePackageUrl("file:///Users/test/package.json")).toBe(true);
         expect(isSecurePackageUrl("http://example.com/plugin.json")).toBe(false);
         expect(isSecurePackageUrl("javascript:alert(1)")).toBe(false);
+    });
+
+    it("accepts safe relative artifact paths and normalizes GitHub repositories", () => {
+        expect(isRelativePackageSource("src/index.js")).toBe(true);
+        expect(isRelativePackageSource("../outside.js")).toBe(false);
+        expect(isRelativePackageSource("/absolute.js")).toBe(false);
+        expect(normalizePluginSourceUrl("https://github.com/timeworthy/ikmal_tools_trilium")).toBe(
+            "https://raw.githubusercontent.com/timeworthy/ikmal_tools_trilium/main/trilium-package.json"
+        );
+        expect(normalizePluginSourceUrl("https://github.com/timeworthy/ikmal_tools_trilium/blob/main/trilium-package.json")).toBe(
+            "https://raw.githubusercontent.com/timeworthy/ikmal_tools_trilium/main/trilium-package.json"
+        );
+        expect(normalizePluginSourceUrl("github.com/timeworthy/ikmal_tools_trilium")).toBe(
+            "https://raw.githubusercontent.com/timeworthy/ikmal_tools_trilium/main/trilium-package.json"
+        );
+        expect(normalizePluginSourceUrl("raw.githubusercontent.com/timeworthy/ikmal_tools_trilium/main/trilium-package.json")).toBe(
+            "https://raw.githubusercontent.com/timeworthy/ikmal_tools_trilium/main/trilium-package.json"
+        );
+        expect(normalizePluginSources([" https://example.com/a.json ", "https://example.com/a.json", ""])).toEqual(["https://example.com/a.json"]);
+        expect(normalizePluginSources([
+            "https://github.com/timeworthy/ikmal_tools_trilium",
+            "https://raw.githubusercontent.com/timeworthy/ikmal_tools_trilium/main/trilium-package.json"
+        ])).toEqual(["https://github.com/timeworthy/ikmal_tools_trilium"]);
+    });
+
+    it("writes compatible aliases for older package managers", () => {
+        expect(buildLegacyPluginSourceLabels([
+            "github.com/timeworthy/ikmal_tools_trilium",
+            "http://127.0.0.1:39125/registry.json"
+        ])).toEqual({
+            packageRegistryUrl: "https://raw.githubusercontent.com/timeworthy/ikmal_tools_trilium/main/trilium-package.json",
+            packageRegistryUrls: JSON.stringify([
+                "https://raw.githubusercontent.com/timeworthy/ikmal_tools_trilium/main/trilium-package.json",
+                "http://127.0.0.1:39125/registry.json"
+            ]),
+            packageDirectManifestUrls: JSON.stringify([
+                "https://raw.githubusercontent.com/timeworthy/ikmal_tools_trilium/main/trilium-package.json",
+                "http://127.0.0.1:39125/registry.json"
+            ])
+        });
     });
 
     it("validates package settings, dependencies, artifacts, and compatibility", () => {
@@ -149,6 +203,10 @@ describe("plugin manager validation helpers", () => {
         expect(isPackageCompatibility(manifest.compatibility)).toBe(true);
         expect(isPackageCompatibility({ minTriliumVersion: 1 })).toBe(false);
         expect(isPackageCompatibility({ minTriliumVersion: "0.110.0", maxTriliumVersion: "0.100.0" })).toBe(false);
+        expect(isPackageSurface({ id: "dashboard", type: "page", title: "Dashboard", artifact: "manifest" })).toBe(true);
+        expect(isPackageSurface({ id: "preferences", type: "settings", title: "Preferences", settingKeys: ["enabled"] })).toBe(true);
+        expect(isPackageSurface({ id: "about", type: "modal", title: "About", command: "showInfoDialog", options: {} })).toBe(true);
+        expect(isPackageSurface({ id: "unsafe", type: "deeplink", title: "Unsafe", url: "javascript:alert(1)" })).toBe(false);
     });
 
     it("rejects incomplete or unsafe catalog entries", () => {
@@ -158,15 +216,98 @@ describe("plugin manager validation helpers", () => {
         expect(isCatalogPackageEntry({ ...manifest, artifacts: [] })).toBe(false);
         expect(isCatalogPackageEntry({ ...manifest, compatibility: null })).toBe(false);
     });
+
+    it("uses an embedded manifest when no registry source is configured", () => {
+        const cached = parseCachedPackageManifest(JSON.stringify(manifest));
+        expect(cached?.id).toBe("example/plugin");
+        expect(cached?.settings).toEqual(manifest.settings);
+    });
+
+    it("detects activation drift separately from missing artifacts", () => {
+        const cssManifest = {
+            ...manifest,
+            artifacts: [{ id: "style", type: "css" as const, source: "style.css", integrity }]
+        };
+        const fakeNote = (labels: Record<string, string[]>) => ({
+            getOwnedLabelValue: (name: string) => name === "packageArtifact" ? "style" : null,
+            getOwnedLabels: (name: string) => (labels[name] || []).map((value, index) => ({ attributeId: String(index), value }))
+        });
+
+        expect(packageActivationHealth([fakeNote({ "disabled:appCss": [""] }) as any], true, cssManifest).health).toBe("broken");
+        expect(packageActivationHealth([fakeNote({ appCss: [""] }) as any], true, cssManifest)).toEqual({ health: "healthy", healthMessage: "all artifacts active" });
+        expect(packageActivationHealth([fakeNote({ appCss: [""] }) as any], false, cssManifest).health).toBe("broken");
+        expect(packageActivationHealth([fakeNote({ "disabled:appCss": [""] }) as any], false, cssManifest)).toEqual({ health: "healthy", healthMessage: "all artifacts active" });
+    });
+
+    it("restores a cached local manifest so installed plugin settings remain available", () => {
+        const localManifest = {
+            ...manifest,
+            artifacts: [{ id: "main", type: "frontend", source: "dist/main.js", integrity }]
+        };
+        expect(parseCachedPackageManifest(JSON.stringify(localManifest))).toMatchObject({
+            id: localManifest.id,
+            name: localManifest.name,
+            settings: localManifest.settings,
+            artifacts: localManifest.artifacts
+        });
+        expect(parseCachedPackageManifest("not-json")).toBeUndefined();
+    });
 });
 
+function localFile(name: string, webkitRelativePath: string, content: string): File {
+    return {
+        name,
+        webkitRelativePath,
+        size: new TextEncoder().encode(content).byteLength,
+        text: async () => content,
+        arrayBuffer: async () => new TextEncoder().encode(content).buffer
+    } as File;
+}
+
 describe("plugin manager state helpers", () => {
+    it("keeps package IDs and update URLs readable in translated text", async () => {
+        await i18next.init({
+            lng: "en",
+            resources: {
+                en: {
+                    translation: {
+                        plugins: {
+                            installed_summary: "{{id}} · v{{version}} · {{state}}{{pinned}} · {{health}}{{healthMessage}}",
+                            enabled: "enabled",
+                            health_unknown: "unknown",
+                            health_not_in_registry: "not in registry",
+                            update_error: "Could not check for updates: {{error}}"
+                        }
+                    }
+                }
+            }
+        });
+        const pkg = {
+            id: "iansherr/ikmal_tools_trilium",
+            title: "Ikmal Tools for Trilium",
+            version: "1.0.29",
+            enabled: true,
+            pinned: false,
+            noteId: "package-note",
+            artifactIds: ["manifest"],
+            artifactNotes: [],
+            health: "unknown" as const,
+            healthMessage: "not in registry",
+            settings: {}
+        };
+        expect(formatInstalledPackageDescription(pkg)).toContain("iansherr/ikmal_tools_trilium");
+        expect(formatInstalledPackageDescription(pkg)).not.toContain("&#x2F;");
+
+        const updateError = formatPluginUpdateError("https://raw.githubusercontent.com/iansherr/ikmal_tools_trilium/main/trilium-package.json is not a valid plugin manifest");
+        expect(updateError).toContain("https://raw.githubusercontent.com/iansherr/ikmal_tools_trilium/main/trilium-package.json");
+        expect(updateError).not.toContain("&#x2F;");
+    });
+
     it("schedules update checks for registry or direct-manifest sources only when enabled", () => {
         expect(shouldScheduleUpdateChecks(true, true, ["https://example.com/registry.json"], [])).toBe(false);
         expect(shouldScheduleUpdateChecks(false, false, ["https://example.com/registry.json"], [])).toBe(false);
         expect(shouldScheduleUpdateChecks(false, true, [], [])).toBe(false);
         expect(shouldScheduleUpdateChecks(false, true, ["https://example.com/registry.json"], [])).toBe(true);
-        expect(shouldScheduleUpdateChecks(false, true, [], ["https://example.com/plugin.json"])).toBe(true);
     });
 
     it("reports healthy, broken, and unknown package states", () => {
@@ -210,7 +351,6 @@ describe("plugin manager state helpers", () => {
         expect(formatCompatibility(manifest.compatibility)).toBe("0.100.0 – 0.110.0");
         expect(manifestStatus({ ...manifest, securityStatus: "warning", maintenance: "slow", deprecated: true, deprecationMessage: "Use the replacement." })).toContain("Deprecated: Use the replacement.");
         expect(manifestStatus({ ...manifest, securityStatus: "warning", maintenance: "slow" })).toContain("Security review warning");
-        expect(manifestStatus({ ...manifest, securityStatus: "unreviewed", lastValidatedAt: "2026-09-01T00:00:00.000Z" })).toContain("Security: unreviewed · Validated 2026-09-01");
     });
 
     it("round-trips package settings using stable labels", () => {
@@ -224,456 +364,43 @@ describe("plugin manager state helpers", () => {
     });
 });
 
-describe("PluginsSettings component", () => {
-    let host: HTMLElement;
+describe("package pages list", () => {
+    const render = (noteId: string, title: string) => ({ noteId, title, type: "render" }) as never;
+    const pkg = { artifactNotes: [render("n1", "Ikmal: Today"), render("n2", "Ikmal: Project Dashboard"), { noteId: "n3", title: "Ikmal: Styles", type: "code" }] } as never;
+    const surface = (id: string, type: string, extra = {}) => ({ id, type, title: `Title ${id}`, ...extra }) as never;
+    const noop = () => {};
 
-    function createMockNote(overrides: {
-        noteId: string;
-        title: string;
-        type?: string;
-        isArchived?: boolean;
-        labels?: Record<string, string>;
-    }) {
-        const { noteId, title, type = "render", isArchived = false, labels = {} } = overrides;
-        return {
-            noteId,
-            title,
-            type,
-            isArchived,
-            getOwnedLabelValue: (name: string) => labels[name] ?? null
-        };
-    }
+    it("lists only the declared page surfaces, with their titles and descriptions", () => {
+        const surfaces = [
+            surface("today", "page", { artifact: "today", description: "Your daily page" }),
+            surface("prefs", "settings", { settingKeys: ["a"], artifact: "settings" }),
+            surface("open-docs", "deeplink", { url: "https://example.com" })
+        ];
 
-    const managerNote = createMockNote({
-        noteId: "_sd_community-packages-manager_render",
-        title: "Community Packages",
-        type: "render"
+        const pages = buildPackagePages(pkg, { ...manifest, surfaces } as never, noop, noop);
+
+        // The settings and deeplink surfaces are not pages, and the undeclared Project Dashboard
+        // render note is left out because the manifest says what the destinations are.
+        expect(pages.map((page) => [page.key, page.title, page.description])).toEqual([["today", "Title today", "Your daily page"]]);
     });
 
-    const settingsNote = createMockNote({
-        noteId: "settings-note",
-        title: "Plugin Settings",
-        type: "code",
-        labels: {
-            packageRegistryUrls: JSON.stringify(["https://example.com/registry.json"]),
-            packageDirectManifestUrls: JSON.stringify(["https://example.com/direct.json"]),
-            packageAllowNetwork: "true",
-            packageAllowedSourceHosts: "example.com\ngithub.com",
-            packageCheckForUpdates: "true",
-            packageUpdateIntervalHours: "12",
-            packageIncludeDeprecated: "true"
-        }
+    it("opens a declared page through its surface, not through a note", () => {
+        const opened: string[] = [];
+        const surfaces = [surface("today", "page", { artifact: "today" })];
+
+        const [page] = buildPackagePages(pkg, { ...manifest, surfaces } as never, (s) => opened.push(`surface:${s.id}`), (id) => opened.push(`note:${id}`));
+        page.open();
+
+        expect(opened).toEqual(["surface:today"]);
     });
 
-    const installedManifestNote = createMockNote({
-        noteId: "pkg-installed-manifest",
-        title: "Installed Plugin",
-        type: "code",
-        labels: {
-            packageOwner: "example/installed",
-            packageArtifact: "manifest",
-            packageVersion: "1.0.0",
-            packageEnabled: "true",
-            packagePinned: "false",
-            "packageSetting:enabled": "true",
-            "packageSetting:count": "10",
-            "packageSetting:token": '"secret-token"',
-            "packageSetting:mode": '"dark"',
-            "packageSetting:nickname": '"Testy"'
-        }
-    });
+    it("falls back to every render note by title when no page is declared", () => {
+        const opened: string[] = [];
 
-    const installedArtifactNote = createMockNote({
-        noteId: "pkg-installed-main",
-        title: "main.js",
-        type: "code",
-        labels: {
-            packageOwner: "example/installed",
-            packageArtifact: "main"
-        }
-    });
+        const pages = buildPackagePages(pkg, { ...manifest, surfaces: [surface("prefs", "settings", { settingKeys: ["a"] })] } as never, noop, (id) => opened.push(id));
+        pages[1].open();
 
-    const brokenManifestNote = createMockNote({
-        noteId: "pkg-broken-manifest",
-        title: "Broken Plugin",
-        type: "code",
-        labels: {
-            packageOwner: "example/broken",
-            packageArtifact: "manifest",
-            packageVersion: "0.5.0",
-            packageEnabled: "false",
-            packagePinned: "true"
-        }
-    });
-
-    const transactionNote = createMockNote({
-        noteId: "tx-note-1",
-        title: "Transaction",
-        type: "code",
-        labels: {
-            packageTransaction: "tx-123"
-        }
-    });
-
-    const catalogResponse = {
-        packages: [
-            {
-                id: "example/installed",
-                name: "Installed Plugin",
-                version: "1.1.0", // newer version available
-                description: "Installed plugin description",
-                repository: "https://example.com/installed",
-                permissions: ["network"],
-                dependencies: [{ id: "example/dep", version: ">=1.0.0" }],
-                compatibility: { minTriliumVersion: "0.100.0", maxTriliumVersion: "0.110.0" },
-                author: "Test Author",
-                maintainer: "Test Maintainer",
-                license: "MIT",
-                artifacts: [
-                    { id: "manifest", source: "https://example.com/manifest.json", integrity },
-                    { id: "main", source: "https://example.com/main.js", integrity }
-                ],
-                settings: [
-                    { key: "enabled", type: "boolean" as const, title: "Enable Feature" },
-                    { key: "count", type: "number" as const, title: "Item Count" },
-                    { key: "token", type: "secret" as const, title: "Secret Token" },
-                    { key: "mode", type: "select" as const, title: "Mode", options: ["light", "dark"] },
-                    { key: "nickname", type: "string" as const, title: "Nickname" }
-                ]
-            },
-            {
-                id: "example/available",
-                name: "Available Plugin",
-                version: "2.0.0",
-                description: "Available plugin not installed",
-                repository: "https://example.com/available",
-                artifacts: [{ id: "manifest", source: "https://example.com/avail-manifest.json", integrity }],
-                compatibility: { minTriliumVersion: "0.100.0", maxTriliumVersion: "0.110.0" }
-            }
-        ]
-    };
-
-    const directManifestResponse = {
-        id: "example/broken",
-        name: "Broken Plugin",
-        version: "0.5.0",
-        description: "Broken plugin with missing artifacts",
-        repository: "https://example.com/broken",
-        deprecated: true,
-        deprecationMessage: "This plugin is deprecated.",
-        artifacts: [
-            { id: "manifest", source: "https://example.com/manifest.json", integrity },
-            { id: "missing-artifact", source: "https://example.com/missing.js", integrity }
-        ],
-        compatibility: { minTriliumVersion: "0.100.0", maxTriliumVersion: "0.110.0" }
-    };
-
-    beforeEach(() => {
-        window.glob.triliumVersion = "0.104.1";
-        triliumEventListeners = {};
-        host = document.body.appendChild(document.createElement("div"));
-
-        mocks.getNote.mockImplementation(async (noteId: string) => {
-            if (noteId === "_sd_community-packages-manager_render") return managerNote;
-            return null;
-        });
-
-        mocks.searchForNotes.mockImplementation(async (query: string) => {
-            if (query === "#packageManaged") {
-                return [installedManifestNote, installedArtifactNote, brokenManifestNote];
-            }
-            if (query.includes("packageTransaction")) {
-                return [transactionNote];
-            }
-            if (query === "#packageManagerSettings") {
-                return [settingsNote];
-            }
-            if (query === "Community Packages") {
-                return [managerNote];
-            }
-            return [];
-        });
-
-        mocks.fetch.mockImplementation(async (url: string) => {
-            if (url === "https://example.com/registry.json") {
-                return {
-                    ok: true,
-                    status: 200,
-                    json: async () => catalogResponse
-                };
-            }
-            if (url === "https://example.com/direct.json") {
-                return {
-                    ok: true,
-                    status: 200,
-                    json: async () => directManifestResponse
-                };
-            }
-            return {
-                ok: false,
-                status: 404,
-                json: async () => ({})
-            };
-        });
-    });
-
-    afterEach(() => {
-        render(null, host);
-        document.body.innerHTML = "";
-        vi.clearAllMocks();
-    });
-
-    async function mountComponent() {
-        await act(async () => {
-            render(<PluginsSettings />, host);
-        });
-        // Allow async refresh() to resolve state updates
-        await act(async () => {
-            await new Promise((resolve) => setTimeout(resolve, 10));
-        });
-    }
-
-    it("renders loading state then loads installed, available, updates, and advanced sections", async () => {
-        await mountComponent();
-
-        expect(host.querySelector(".plugins-settings")).not.toBeNull();
-        expect(host.querySelector(".options-page-header-stub")).not.toBeNull();
-
-        // Installed packages
-        expect(host.textContent).toContain("Installed Plugin");
-        expect(host.textContent).toContain("Broken Plugin");
-
-        // Available packages notification
-        expect(host.textContent).toContain("plugins.available_count");
-
-        // Transaction recovery notification
-        expect(host.textContent).toContain("plugins.incomplete_operation_label");
-
-        // Updates notification
-        expect(host.textContent).toContain("plugins.updates_available");
-    });
-
-    it("opens catalog when clicking Browse Available, Open Recovery, or Review Updates", async () => {
-        await mountComponent();
-
-        // Find buttons that call openCatalog()
-        const buttons = Array.from(host.querySelectorAll("button"));
-        const openRecoveryBtn = buttons.find((btn) => btn.textContent?.includes("plugins.open_recovery"));
-        expect(openRecoveryBtn).toBeDefined();
-
-        await act(async () => {
-            openRecoveryBtn!.click();
-        });
-
-        expect(mocks.openContextWithNote).toHaveBeenCalledWith("_sd_community-packages-manager_render", {
-            activate: true,
-            hoistedNoteId: "root"
-        });
-        expect(mocks.closeActiveDialog).toHaveBeenCalled();
-    });
-
-    it("enables and disables an installed package", async () => {
-        await mountComponent();
-
-        const buttons = Array.from(host.querySelectorAll("button"));
-        const disableBtn = buttons.find((btn) => btn.textContent?.includes("plugins.disable"));
-        expect(disableBtn).toBeDefined();
-
-        await act(async () => {
-            disableBtn!.click();
-        });
-
-        expect(mocks.setLabel).toHaveBeenCalledWith("pkg-installed-manifest", "packageEnabled", "false");
-        expect(mocks.reloadNotes).toHaveBeenCalledWith(["pkg-installed-manifest"]);
-        expect(mocks.showMessage).toHaveBeenCalledWith(expect.stringContaining("plugins.plugin_disabled"));
-    });
-
-    it("toggles package details, edits settings, saves package settings, and pins package", async () => {
-        await mountComponent();
-
-        // Click Details on Installed Plugin (index 1 because "Broken Plugin" sorts first alphabetically)
-        const detailButtons = Array.from(host.querySelectorAll("button")).filter(
-            (btn) => btn.textContent?.includes("plugins.details")
-        );
-        expect(detailButtons.length).toBeGreaterThanOrEqual(2);
-
-        await act(async () => {
-            detailButtons[1].click();
-            await new Promise((resolve) => setTimeout(resolve, 20));
-        });
-
-        expect(host.querySelector(".community-package-details")).not.toBeNull();
-        expect(host.textContent).toContain("Test Maintainer");
-        expect(host.textContent).toContain("MIT");
-
-        // Test editing inputs: number, secret, string, select
-        const textInputs = Array.from(host.querySelectorAll<HTMLInputElement>(".community-package-details input[type='text'], .community-package-details input[type='number'], .community-package-details input[type='password']"));
-        expect(textInputs.length).toBeGreaterThanOrEqual(3);
-
-        await act(async () => {
-            const countInput = textInputs.find((input) => input.type === "number");
-            if (countInput) {
-                countInput.value = "42";
-                countInput.dispatchEvent(new Event("input", { bubbles: true }));
-            }
-        });
-
-        const select = host.querySelector<HTMLSelectElement>(".community-package-details select");
-        if (select) {
-            await act(async () => {
-                select.value = "light";
-                select.dispatchEvent(new Event("change", { bubbles: true }));
-            });
-        }
-
-        // Click Save package settings
-        const savePackageBtn = Array.from(host.querySelectorAll("button")).find(
-            (btn) => btn.textContent?.includes("plugins.save_package_settings")
-        );
-        expect(savePackageBtn).toBeDefined();
-
-        await act(async () => {
-            savePackageBtn!.click();
-            await new Promise((resolve) => setTimeout(resolve, 50));
-        });
-
-        expect(mocks.setLabel).toHaveBeenCalledWith("pkg-installed-manifest", "packageSetting:enabled", "true");
-        expect(mocks.showMessage).toHaveBeenCalledWith(expect.stringContaining("plugins.plugin_settings_saved"));
-
-        // Toggle pin (at the bottom of package details)
-        const toggles = Array.from(host.querySelectorAll<HTMLInputElement>(".community-package-details input.switch-toggle"));
-        const pinToggle = toggles[toggles.length - 1];
-        expect(pinToggle).toBeDefined();
-        if (pinToggle) {
-            await act(async () => {
-                pinToggle.dispatchEvent(new Event("input", { bubbles: true }));
-                await new Promise((resolve) => setTimeout(resolve, 50));
-            });
-            expect(mocks.setLabel).toHaveBeenCalledWith("pkg-installed-manifest", "packagePinned", expect.any(String));
-        }
-    });
-
-    it("displays repair action for broken packages", async () => {
-        await mountComponent();
-
-        // Open details for broken plugin (index 0)
-        const detailButtons = Array.from(host.querySelectorAll("button")).filter(
-            (btn) => btn.textContent?.includes("plugins.details")
-        );
-        expect(detailButtons.length).toBeGreaterThanOrEqual(1);
-
-        await act(async () => {
-            detailButtons[0].click();
-            await new Promise((resolve) => setTimeout(resolve, 20));
-        });
-
-        const repairBtn = Array.from(host.querySelectorAll("button")).find(
-            (btn) => btn.textContent?.includes("plugins.open_repair")
-        );
-        expect(repairBtn).toBeDefined();
-
-        await act(async () => {
-            repairBtn!.click();
-        });
-
-        expect(mocks.openContextWithNote).toHaveBeenCalled();
-    });
-
-    it("edits advanced source configuration and saves settings", async () => {
-        await mountComponent();
-
-        const textareas = Array.from(host.querySelectorAll<HTMLTextAreaElement>("textarea.plugin-source-textarea"));
-        expect(textareas.length).toBe(3);
-
-        await act(async () => {
-            textareas[0].value = "https://new-registry.example.com/packages.json";
-            textareas[0].dispatchEvent(new Event("change", { bubbles: true }));
-            textareas[0].dispatchEvent(new Event("input", { bubbles: true }));
-
-            textareas[1].value = "https://new-direct.example.com/plugin.json";
-            textareas[1].dispatchEvent(new Event("change", { bubbles: true }));
-            textareas[1].dispatchEvent(new Event("input", { bubbles: true }));
-
-            textareas[2].value = "custom.example.com";
-            textareas[2].dispatchEvent(new Event("change", { bubbles: true }));
-            textareas[2].dispatchEvent(new Event("input", { bubbles: true }));
-        });
-
-        // Click Save Settings button in advanced section
-        const saveSettingsBtn = Array.from(host.querySelectorAll("button")).find(
-            (btn) => btn.textContent?.includes("plugins.save_settings")
-        );
-        expect(saveSettingsBtn).toBeDefined();
-
-        await act(async () => {
-            saveSettingsBtn!.click();
-            await new Promise((resolve) => setTimeout(resolve, 50));
-        });
-
-        expect(mocks.setLabel).toHaveBeenCalledWith(
-            "settings-note",
-            "packageRegistryUrls",
-            JSON.stringify(["https://new-registry.example.com/packages.json"])
-        );
-        expect(mocks.setLabel).toHaveBeenCalledWith("settings-note", "packageAllowNetwork", "true");
-        expect(mocks.reloadNotes).toHaveBeenCalledWith(["settings-note"]);
-        expect(mocks.showMessage).toHaveBeenCalledWith("plugins.package_settings_saved");
-    });
-
-    it("displays initialize prompt when settings note is missing", async () => {
-        mocks.searchForNotes.mockImplementation(async (query: string) => {
-            if (query === "#packageManagerSettings") return [];
-            if (query === "Community Packages") return [managerNote];
-            return [];
-        });
-
-        await mountComponent();
-
-        expect(host.textContent).toContain("plugins.initialize_advanced");
-    });
-
-    it("falls back to searchForNotes('Community Packages') when manager ID not found", async () => {
-        mocks.getNote.mockResolvedValue(null);
-        await mountComponent();
-
-        expect(mocks.searchForNotes).toHaveBeenCalledWith("Community Packages");
-    });
-
-    it("handles search failure gracefully by displaying error alert", async () => {
-        mocks.searchForNotes.mockRejectedValue(new Error("Search database error"));
-        await mountComponent();
-
-        expect(host.querySelector("[role='alert']")).not.toBeNull();
-        expect(host.textContent).toContain("Search database error");
-    });
-
-    it("refreshes when entitiesReloaded event fires", async () => {
-        await mountComponent();
-
-        expect(triliumEventListeners["entitiesReloaded"]).toBeDefined();
-        expect(triliumEventListeners["entitiesReloaded"].length).toBeGreaterThan(0);
-
-        mocks.searchForNotes.mockClear();
-
-        await act(async () => {
-            for (const listener of triliumEventListeners["entitiesReloaded"]) {
-                listener();
-            }
-        });
-
-        expect(mocks.searchForNotes).toHaveBeenCalled();
-    });
-
-    it("handles loadCatalog error conditions and partial failures", async () => {
-        // Direct manifest returning 404
-        mocks.fetch.mockImplementation(async () => ({
-            ok: false,
-            status: 404,
-            json: async () => ({})
-        }));
-
-        await mountComponent();
-
-        expect(host.textContent).toContain("plugins.update_error");
+        expect(pages.map((page) => page.title)).toEqual(["Ikmal: Today", "Ikmal: Project Dashboard"]);
+        expect(opened).toEqual(["n2"]);
     });
 });

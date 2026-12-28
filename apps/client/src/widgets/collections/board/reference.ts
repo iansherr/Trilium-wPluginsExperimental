@@ -10,7 +10,9 @@
  * rewrites the value its cards carry.
  */
 
-import { boardColumnsKey, boardGroupByFromColumnsKey } from "@triliumnext/commons";
+import {
+    boardColumnsKey, boardGroupByFromColumnsKey
+} from "@triliumnext/commons/src/lib/board_columns.js";
 import type { RefObject } from "preact";
 import { useEffect, useRef } from "preact/hooks";
 
@@ -59,7 +61,7 @@ export interface BoardReferenceOptions {
     /** Draws a collapsed column open, without storing it as open. */
     selectColumn: (column: string) => void;
     /** The board's own element, which what is revealed is looked for in. */
-    containerRef: RefObject<HTMLElement>;
+    containerRef: RefObject<HTMLElement | null>;
 }
 
 /**

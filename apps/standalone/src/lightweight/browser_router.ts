@@ -3,12 +3,33 @@
  * Supports path parameters (e.g., /api/notes/:noteId) and query strings.
  */
 
-import { routes } from "@triliumnext/core";
+import { HttpError, NotFoundError, routes, ValidationError } from "@triliumnext/core";
 
 export interface UploadedFile {
     originalname: string;
     mimetype: string;
-    buffer: Uint8Array;
+    /** Unset for a {@link LocalUploadBody} file on a route that reads uploads in place. */
+    buffer?: Uint8Array;
+    /** The file the page posted, for a {@link LocalUploadBody}. */
+    blob?: Blob;
+}
+
+/**
+ * A multipart upload the page posts as its fields and the picked `File` itself. Structured cloning
+ * passes the `File` by reference, so no bytes are read until a route asks for them.
+ */
+export interface LocalUploadBody {
+    type: "upload";
+    fields: Record<string, string>;
+    file?: File;
+}
+
+export interface RouteOptions {
+    /**
+     * Whether the route reads an upload from `UploadedFile.blob` itself, as the import routes do.
+     * Every other route gets the upload's bytes in `buffer`.
+     */
+    readsUploadsInPlace?: boolean;
 }
 
 export interface BrowserRequest {
@@ -35,6 +56,7 @@ interface Route {
     pattern: RegExp;
     paramNames: string[];
     handler: RouteHandler;
+    options: RouteOptions;
 }
 
 /**
@@ -116,15 +138,12 @@ function textResponse(text: string, status = 200, extraHeaders: Record<string, s
 
 /**
  * Builds the response for a handler's return value, mirroring the server's `send`: a string
- * body goes out as-is (the office preview answers with an HTML fragment, which an envelope
- * would escape), anything else is JSON. An error keeps text/plain so the client reads the
- * message rather than a JSON-quoted copy of it.
+ * body goes out as plain text (the office preview answers with an HTML fragment, which JSON would
+ * escape, and which must not render as a page), and anything else is JSON.
  */
 function sendResult(response: unknown, status: number): BrowserResponse {
     if (typeof response === "string") {
-        return status >= 400
-            ? textResponse(response, status)
-            : textResponse(response, status, { "content-type": "text/html; charset=utf-8" });
+        return textResponse(response, status);
     }
     return jsonResponse(response, status);
 }
@@ -138,13 +157,14 @@ export class BrowserRouter {
     /**
      * Register a route handler.
      */
-    register(method: string, path: string, handler: RouteHandler): void {
+    register(method: string, path: string, handler: RouteHandler, options: RouteOptions = {}): void {
         const { pattern, paramNames } = pathToRegex(path);
         this.routes.push({
             method: method.toUpperCase(),
             pattern,
             paramNames,
-            handler
+            handler,
+            options
         });
     }
 
@@ -183,7 +203,16 @@ export class BrowserRouter {
         // Parse body based on content-type
         let parsedBody = body;
         let uploadedFile: UploadedFile | undefined;
-        if (body instanceof ArrayBuffer && headers) {
+        if (isLocalUploadBody(body)) {
+            parsedBody = body.fields;
+            if (body.file) {
+                uploadedFile = {
+                    originalname: body.file.name,
+                    mimetype: body.file.type || 'application/octet-stream',
+                    blob: body.file
+                };
+            }
+        } else if (body instanceof ArrayBuffer && headers) {
             const contentType = headers['content-type'] || headers['Content-Type'] || '';
             if (contentType.includes('application/json')) {
                 try {
@@ -231,6 +260,10 @@ export class BrowserRouter {
             const params: Record<string, string> = {};
             for (let i = 0; i < route.paramNames.length; i++) {
                 params[route.paramNames[i]] = decodeURIComponent(match[i + 1]);
+            }
+
+            if (uploadedFile?.blob && !uploadedFile.buffer && !route.options.readsUploadsInPlace) {
+                uploadedFile.buffer = new Uint8Array(await uploadedFile.blob.arrayBuffer());
             }
 
             const request: BrowserRequest = {
@@ -314,17 +347,9 @@ export class BrowserRouter {
     private formatError(error: unknown, context: string): BrowserResponse {
         console.error('[Router] Handler error:', context, error);
 
-        // Check for known error types
-        if (error && typeof error === 'object') {
-            const err = error as { constructor?: { name?: string }; message?: string };
-
-            if (err.constructor?.name === 'NotFoundError') {
-                return jsonResponse({ message: err.message || 'Not found' }, 404);
-            }
-
-            if (err.constructor?.name === 'ValidationError') {
-                return jsonResponse({ message: err.message || 'Validation error' }, 400);
-            }
+        if (error instanceof HttpError) {
+            const message = error.message || getDefaultMessage(error);
+            return jsonResponse({ message }, error.statusCode);
         }
 
         // Generic error
@@ -333,9 +358,21 @@ export class BrowserRouter {
     }
 }
 
+/** The message of an `HttpError` thrown without one. */
+function getDefaultMessage(error: HttpError) {
+    if (error instanceof NotFoundError) {
+        return "Not found";
+    }
+    return error instanceof ValidationError ? "Validation error" : "";
+}
+
 /**
  * Create a new router instance.
  */
 export function createRouter(): BrowserRouter {
     return new BrowserRouter();
+}
+
+function isLocalUploadBody(body: unknown): body is LocalUploadBody {
+    return typeof body === "object" && body !== null && (body as LocalUploadBody).type === "upload";
 }

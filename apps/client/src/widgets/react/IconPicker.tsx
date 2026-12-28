@@ -1,10 +1,9 @@
 import "./IconPicker.css";
 
 import { IconRegistry } from "@triliumnext/commons";
-import { Dropdown as BootstrapDropdown, Tooltip } from "bootstrap";
+import type { Tooltip } from "bootstrap";
 import clsx from "clsx";
-import { CSSProperties } from "preact";
-import { createPortal } from "preact/compat";
+import { createPortal, CSSProperties } from "preact";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type React from "react";
 import { CellComponentProps, Grid } from "react-window";
@@ -16,7 +15,8 @@ import ActionButton from "./ActionButton";
 import Dropdown from "./Dropdown";
 import { FormDropdownDivider, FormListItem } from "./FormList";
 import FormTextBox from "./FormTextBox";
-import { useStaticTooltip, useWindowSize } from "./hooks";
+import { useWindowSize } from "./hooks/dom";
+import { useStaticTooltip } from "./hooks/tooltip";
 import Modal from "./Modal";
 
 /** The room one icon takes in the grid, which also decides how many fit across a given width. */
@@ -40,7 +40,7 @@ const ICON_TOOLTIP_CONFIG: Partial<Tooltip.Options> = {
     title() { return this.getAttribute("title") || ""; },
 };
 
-interface IconPickerProps {
+export interface IconPickerProps {
     /** Receives the class of the icon picked, e.g. `bx bx-star`. */
     onSelect(iconClass: string): void;
     /**
@@ -91,10 +91,10 @@ export default function IconPicker({ onSelect, onReset, resetText, columnCount, 
                 class="icon-list"
                 ref={iconListRef}
                 style={{
-                    width: (columnCount * iconSize + 10),
+                    width: `calc(${columnCount * iconSize + 10}px + var(--icon-list-inset))`,
                     // The CSS sets the height of the regular grid; the compact grid shows
                     // `COMPACT_ROWS` rows.
-                    ...(compact && { height: COMPACT_ROWS * iconSize })
+                    ...(compact && { height: `${COMPACT_ROWS * iconSize}px` })
                 }}
                 onClick={(e) => {
                     // Make sure we are not clicking on something else than a button.
@@ -106,6 +106,7 @@ export default function IconPicker({ onSelect, onReset, resetText, columnCount, 
             >
                 {filteredIcons.length ? (
                     <Grid
+                        className="scroll-edge-fade"
                         columnCount={columnCount}
                         columnWidth={iconSize}
                         rowCount={Math.ceil(filteredIcons.length / columnCount)}
@@ -120,153 +121,6 @@ export default function IconPicker({ onSelect, onReset, resetText, columnCount, 
                     <div class="no-results">{t("note_icon.no_results")}</div>
                 )}
             </div>
-        </div>
-    );
-}
-
-interface IconPickerButtonProps extends Pick<IconPickerProps, "onSelect" | "onReset" | "resetText"> {
-    /** The class the button wears, which is the icon it stands for, e.g. `bx bx-star`. */
-    icon: string;
-    /** What pressing it is for, worn as its tooltip and as the heading of the modal on a phone. */
-    title: string;
-    /** The host's own class, for a host that dresses the button or the widget around it. */
-    className?: string;
-    disabled?: boolean;
-    /**
-     * Said as the picker opens and closes, for a host that has to hold something open while the
-     * reader is in it: the picker takes focus with it, and an editor that closes on losing focus
-     * would take the picker down with itself.
-     */
-    onOpened?: () => void;
-    onClosed?: () => void;
-    /** Dim the page behind the picker, for a host that would rather it were answered before
-     * anything else. Has no effect on a phone, where the picker is a dialog with a backdrop of its
-     * own. */
-    backdrop?: boolean;
-}
-
-/**
- * The button an icon is picked through: the picker hangs under it, and what is picked is reported
- * and the picker put away.
- *
- * Where it is put differs with the screen. A desktop gets the menu under the button, at the width
- * twelve icons and a search field ask for. A phone gets a modal of its own instead: that width is
- * wider than the screen, and a menu of it — hung off a button that may itself be in the corner of a
- * panel — leaves the grid mostly off-screen, which is no way to pick from a thousand icons.
- */
-export function IconPickerButton({ className, ...props }: IconPickerButtonProps) {
-    // A constant of the session rather than of the render, as everywhere else it is branched on.
-    return isMobile()
-        ? <IconPickerModalButton className={className} {...props} />
-        : <IconPickerDropdownButton className={className} {...props} />;
-}
-
-/** The picker under the button, as a desktop shows it. */
-function IconPickerDropdownButton({
-    icon, title, className, disabled, onSelect, onReset, resetText, onOpened, onClosed, backdrop
-}: IconPickerButtonProps) {
-    const dropdownRef = useRef<BootstrapDropdown>(null);
-    const [ pickerShown, setPickerShown ] = useState(false);
-
-    return (
-        <Dropdown
-            // The legacy class dresses the menu the picker sits in, which the themes and the
-            // picker's own stylesheet reach through it.
-            className={clsx("note-icon-widget", className)}
-            buttonClassName={`note-icon tn-focusable-button ${icon}`}
-            title={title}
-            disabled={disabled}
-            dropdownRef={dropdownRef}
-            dropdownContainerStyle={{ width: "620px" }}
-            dropdownOptions={{
-                autoClose: "outside",
-                // Popper guards only the main axis against overflow, so a menu this tall, hung off
-                // a button with room for it neither above nor below, was left hanging off the
-                // bottom of the screen. Guarding the other axis too slides it back into view; the
-                // side it opens on is still `flip`'s to choose.
-                popperConfig: (defaults) => ({
-                    ...defaults,
-                    modifiers: [
-                        ...(defaults.modifiers ?? []),
-                        { name: "preventOverflow", options: { altAxis: true, padding: 8 } }
-                    ]
-                })
-            }}
-            // The menu is wider than some of the places a button stands in, and the inline title
-            // establishes a backdrop root that would flatten its blur into a tint; hand the menu to
-            // the page rather than leaving it to be clipped or dulled.
-            portalToBody
-            backdrop={backdrop}
-            hideToggleArrow
-            onShown={() => {
-                setPickerShown(true);
-                onOpened?.();
-            }}
-            onHidden={() => {
-                setPickerShown(false);
-                onClosed?.();
-            }}
-        >
-            {/* Built only once opened: it holds every icon of every installed pack, which is far
-                more work than a button that merely happens to be on screen should be doing. */}
-            {pickerShown && (
-                <IconPicker
-                    columnCount={12}
-                    resetText={resetText}
-                    onSelect={(iconClass) => {
-                        onSelect(iconClass);
-                        dropdownRef.current?.hide();
-                    }}
-                    onReset={onReset && (() => {
-                        onReset();
-                        dropdownRef.current?.hide();
-                    })}
-                />
-            )}
-        </Dropdown>
-    );
-}
-
-/** The picker on a screen of its own, as a phone shows it. */
-function IconPickerModalButton({
-    icon, title, className, disabled, onSelect, onReset, resetText, onOpened, onClosed
-}: IconPickerButtonProps) {
-    const [ modalShown, setModalShown ] = useState(false);
-
-    return (
-        <div className={clsx("note-icon-widget", className)}>
-            <ActionButton
-                className="note-icon"
-                icon={icon}
-                text={title}
-                // The dropdown button a desktop shows is a `btn`, which the note icon's own rules
-                // size. `icon-action` instead is sized by the theme as a toolbar button, which is
-                // larger, so the same icon would be drawn differently on the two.
-                noIconActionClass
-                onClick={() => {
-                    setModalShown(true);
-                    onOpened?.();
-                }}
-                disabled={disabled}
-            />
-
-            <IconPickerModal
-                title={title}
-                show={modalShown}
-                resetText={resetText}
-                onHidden={() => {
-                    setModalShown(false);
-                    onClosed?.();
-                }}
-                onSelect={(iconClass) => {
-                    onSelect(iconClass);
-                    setModalShown(false);
-                }}
-                onReset={onReset && (() => {
-                    onReset();
-                    setModalShown(false);
-                })}
-            />
         </div>
     );
 }
@@ -317,6 +171,7 @@ interface IconToCountCache {
 }
 
 let iconToCountCache!: Promise<IconToCountCache> | null;
+let iconRegistryCache: Promise<IconRegistry> | undefined;
 
 function FilterRow({ filterByPrefix, search, setSearch, setFilterByPrefix, filteredIcons, onReset, resetText }: {
     filterByPrefix: string | null;
@@ -339,9 +194,9 @@ function FilterRow({ filterByPrefix, search, setSearch, setFilterByPrefix, filte
                 placeholder={ filterByPrefix
                     ? t("note_icon.search_placeholder_filtered", {
                         number: filteredIcons.length ?? 0,
-                        name: glob.iconRegistry.sources.find(s => s.prefix === filterByPrefix)?.name ?? ""
+                        name: glob.iconPacks.find(s => s.prefix === filterByPrefix)?.name ?? ""
                     })
-                    : t("note_icon.search_placeholder", { number: filteredIcons.length ?? 0, count: glob.iconRegistry.sources.length })}
+                    : t("note_icon.search_placeholder", { number: filteredIcons.length ?? 0, count: glob.iconPacks.length })}
                 currentValue={search} onChange={setSearch}
                 autoFocus
             />
@@ -362,7 +217,6 @@ function FilterRow({ filterByPrefix, search, setSearch, setFilterByPrefix, filte
                         buttonClassName="bx bx-filter-alt"
                         hideToggleArrow
                         noSelectButtonStyle
-                        noDropdownListStyle
                         iconAction
                         title={t("note_icon.filter")}
                     >
@@ -373,9 +227,8 @@ function FilterRow({ filterByPrefix, search, setSearch, setFilterByPrefix, filte
                         buttonClassName="bx bx-dots-vertical-rounded"
                         hideToggleArrow
                         noSelectButtonStyle
-                        noDropdownListStyle
                         iconAction
-                        dropdownContainerClassName="mobile-bottom-menu"
+                        mobileBottomSheet
                     >
                         {onReset && <>
                             <FormListItem
@@ -425,9 +278,9 @@ function IconFilterContent({ filterByPrefix, setFilterByPrefix }: {
                 checked={filterByPrefix === "bx"}
                 onClick={() => setFilterByPrefix("bx")}
             >{t("note_icon.filter-default")}</FormListItem>
-            {glob.iconRegistry.sources.length > 1 && <FormDropdownDivider />}
+            {glob.iconPacks.length > 1 && <FormDropdownDivider />}
 
-            {glob.iconRegistry.sources.map(({ prefix, name, icon }) => (
+            {glob.iconPacks.map(({ prefix, name, icon }) => (
                 prefix !== "bx" && <FormListItem
                     key={prefix}
                     onClick={() => setFilterByPrefix(prefix)}
@@ -443,9 +296,9 @@ function useAllIcons() {
     const [ allIcons, setAllIcons ] = useState<IconWithName[]>();
 
     useEffect(() => {
-        getIconToCountMap().then((iconsToCount) => {
+        Promise.all([ getIconRegistry(), getIconToCountMap() ]).then(([ iconRegistry, iconsToCount ]) => {
             const allIcons = [
-                ...glob.iconRegistry.sources.flatMap(s => s.icons.map((i) => ({
+                ...iconRegistry.sources.flatMap(s => s.icons.map((i) => ({
                     ...i,
                     iconPack: s.name,
                 })))
@@ -482,7 +335,9 @@ function useFilteredIcons(allIcons: IconWithName[] | undefined, search: string |
                 }
 
                 if (processedSearch) {
-                    if (!icon.terms?.some((t) => t.includes(processedSearch))) {
+                    // The query is lowercased, so the terms must be too: custom icon packs may
+                    // spell them with capitals ("Proxmox"), which would otherwise never match.
+                    if (!icon.terms?.some((t) => t.toLowerCase().includes(processedSearch))) {
                         return false;
                     }
                 }
@@ -493,6 +348,12 @@ function useFilteredIcons(allIcons: IconWithName[] | undefined, search: string |
         return icons;
     }, [ allIcons, search, filterByPrefix ]);
     return filteredIcons;
+}
+
+/** Every icon of each pack, fetched once per page: `/bootstrap` names only the packs. */
+function getIconRegistry() {
+    iconRegistryCache ??= server.get<IconRegistry>("other/icon-registry");
+    return iconRegistryCache;
 }
 
 async function getIconToCountMap() {

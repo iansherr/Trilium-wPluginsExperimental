@@ -28,7 +28,8 @@ import Dropdown from "../../react/Dropdown";
 import { FormListHeader, FormListItem, FormListToggleableItem } from "../../react/FormList";
 import FormTextBox from "../../react/FormTextBox";
 import FormToggle from "../../react/FormToggle";
-import { useTriliumEvent, useTriliumOption } from "../../react/hooks";
+import { useTriliumEvent } from "../../react/hooks/events";
+import { useTriliumOption } from "../../react/hooks/options";
 import NoItems from "../../react/NoItems";
 import SegmentedChoice from "../../react/SegmentedChoice";
 import type { TypeWidgetProps } from "../type_widget";
@@ -48,10 +49,7 @@ function ContentItemMenu({ note, categories }: { note: FNote, categories: Conten
         <Dropdown
             className="active-content-item-menu"
             buttonClassName="note-book-item-menu bx bx-dots-vertical-rounded"
-            hideToggleArrow noSelectButtonStyle noDropdownListStyle iconAction
-            // Out of the row and into the body: nested, the open menu would still count as hovering
-            // the row, leaving it highlighted while the cursor is over the menu.
-            portalToBody
+            hideToggleArrow noSelectButtonStyle iconAction
             // Asked for as a sheet rather than dressed as one: the prop brings the cover over the
             // rest of the screen with it, which the class alone does not.
             mobileBottomSheet
@@ -536,7 +534,7 @@ function SortOrderMenu({ currentValue, onChange }: { currentValue: string, onCha
     return (
         <Dropdown
             buttonClassName="bx bx-sort"
-            hideToggleArrow noSelectButtonStyle noDropdownListStyle iconAction
+            hideToggleArrow noSelectButtonStyle iconAction
             title={t("content_manager.sort_order")}
             mobileBottomSheet
         >

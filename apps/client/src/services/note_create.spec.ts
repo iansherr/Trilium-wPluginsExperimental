@@ -65,7 +65,7 @@ vi.mock("./i18n.js", () => ({
     t: (key: string, opts?: Record<string, unknown>) => `${key}:${JSON.stringify(opts ?? {})}`
 }));
 
-import noteCreateService from "./note_create.js";
+import noteCreateService, { type CreateNoteOpts } from "./note_create.js";
 
 // Build a real note + parent branch in froca so getNote/getBranch resolve.
 const parentNote = buildNote({
@@ -131,6 +131,17 @@ describe("createNote", () => {
         await noteCreateService.createNote("root", { focus: "content" });
         expect(triggerEvent).toHaveBeenCalledWith("focusOnDetail", { ntxId: "ntx-1" });
         expect(triggerEvent).not.toHaveBeenCalledWith("focusAndSelectTitle", expect.anything());
+    });
+
+    it("focuses an AI chat's input rather than its title, which the first reply names", async () => {
+        setActiveContext(true);
+        await noteCreateService.createNote("root", { type: "llmChat" });
+        expect(triggerEvent).toHaveBeenCalledWith("focusOnDetail", { ntxId: "ntx-1" });
+        expect(triggerEvent).not.toHaveBeenCalledWith("focusAndSelectTitle", expect.anything());
+
+        triggerEvent.mockClear();
+        await noteCreateService.createNote("root", { type: "llmChat", focus: "title" });
+        expect(triggerEvent).toHaveBeenCalledWith("focusAndSelectTitle", { isNewNote: true, ntxId: "ntx-1" });
     });
 
     it("activates without firing a focus event when focus is neither title nor content", async () => {
@@ -264,6 +275,23 @@ describe("createNote", () => {
         );
     });
 
+    it("gives a note the attributes of its template, before those of the caller", async () => {
+        setActiveContext(false);
+        const due = { type: "label", name: "due", value: "", isInheritable: true };
+        const color = { type: "label" as const, name: "color", value: "red" };
+
+        const cases: [ CreateNoteOpts, unknown[] ][] = [
+            [ { templateNoteId: "_template_tasks", attributes: [ color ] }, [ due, color ] ],
+            [ { templateNoteId: "_template_board", attributes: [ color ] }, [ color ] ],
+            [ { templateNoteId: "_template_tasks" }, [ due ] ]
+        ];
+        for (const [ options, attributes ] of cases) {
+            await noteCreateService.createNote("root", options);
+            expect(server.post).toHaveBeenLastCalledWith(
+                expect.anything(), expect.objectContaining({ attributes }), undefined);
+        }
+    });
+
     it("honors an explicit target and targetBranchId in the URL", async () => {
         setActiveContext(true);
         await noteCreateService.createNote("root", { target: "after", targetBranchId: "tb-9" });
@@ -300,6 +328,14 @@ describe("createTemplateNote", () => {
         });
         expect(result).toBe(childNote);
     });
+
+    it("returns undefined and opens nothing when the note does not reach froca", async () => {
+        const getNote = vi.spyOn(froca, "getNote").mockResolvedValueOnce(null);
+
+        expect(await noteCreateService.createTemplateNote("board1", "New card template")).toBeUndefined();
+        expect(triggerCommand).not.toHaveBeenCalled();
+        getNote.mockRestore();
+    });
 });
 
 describe("createNoteWithTypePrompt", () => {
@@ -314,12 +350,13 @@ describe("createNoteWithTypePrompt", () => {
         expect(triggerCommand).toHaveBeenCalledWith("chooseNoteType", expect.anything());
     });
 
-    it("creates a note with chosen type/template, preferring the chooser notePath", async () => {
+    it("creates a note with chosen type/MIME/template, preferring the chooser notePath", async () => {
         setActiveContext(true);
         triggerCommand.mockImplementation((_name: string, data: any) => {
             data.callback({
                 success: true,
                 noteType: "code",
+                mime: "text/x-python",
                 templateNoteId: "tpl-1",
                 notePath: "chosen-parent"
             });
@@ -329,7 +366,22 @@ describe("createNoteWithTypePrompt", () => {
 
         expect(server.post).toHaveBeenCalledWith(
             `notes/chosen-parent/children?target=into&targetBranchId=`,
-            expect.objectContaining({ type: "code", templateNoteId: "tpl-1" }),
+            expect.objectContaining({ type: "code", mime: "text/x-python", templateNoteId: "tpl-1" }),
+            undefined
+        );
+    });
+
+    it("creates a note from a chosen preset with the label it owns", async () => {
+        setActiveContext(true);
+        triggerCommand.mockImplementation((_name: string, data: any) => {
+            data.callback({ success: true, noteType: "code", mime: "text/css", notePreset: "appCss" });
+        });
+
+        await noteCreateService.createNoteWithTypePrompt("parent", {});
+
+        expect(server.post).toHaveBeenCalledWith(
+            `notes/parent/children?target=into&targetBranchId=`,
+            expect.objectContaining({ type: "code", mime: "text/css", attributes: [ { type: "label", name: "appCss", value: "" } ] }),
             undefined
         );
     });
@@ -431,6 +483,14 @@ describe("chooseNoteType", () => {
                 .resolves.not.toHaveProperty("notePath", expect.any(String));
         });
 
+        it("leaves the path unset when the template note cannot be loaded", async () => {
+            const getNote = vi.spyOn(froca, "getNote").mockResolvedValueOnce(null);
+
+            await expect(choose({ success: true, noteType: "text", templateNoteId: "missing-tpl" }))
+                .resolves.toEqual({ success: true, noteType: "text", templateNoteId: "missing-tpl" });
+            getNote.mockRestore();
+        });
+
         it("creates the note in the first default parent and clones it into the others through createNoteWithTypePrompt", async () => {
             setActiveContext(true);
             triggerCommand.mockImplementation((_name: string, data: any) => {
@@ -456,9 +516,18 @@ describe("duplicateSubtree", () => {
 
         await noteCreateService.duplicateSubtree(NOTE_ID, "root");
 
-        expect(server.post).toHaveBeenCalledWith(`notes/${NOTE_ID}/duplicate/root`);
+        expect(server.post).toHaveBeenCalledWith(`notes/${NOTE_ID}/duplicate/root`, { withChildren: true });
         expect(setNote).toHaveBeenCalledWith(`root/${NOTE_ID}`);
         expect(showMessage).toHaveBeenCalledWith(expect.stringContaining("note_create.duplicated"));
+    });
+
+    it("asks the server to leave the children out when told to", async () => {
+        setActiveContext(true);
+        server.post = vi.fn(async () => ({ note: { noteId: NOTE_ID } })) as typeof server.post;
+
+        await noteCreateService.duplicateSubtree(NOTE_ID, "root", { withChildren: false });
+
+        expect(server.post).toHaveBeenCalledWith(`notes/${NOTE_ID}/duplicate/root`, { withChildren: false });
     });
 
     it("does not throw when there is no active context", async () => {

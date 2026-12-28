@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { CommandNames } from "../../../components/app_context";
 import contextMenu, { ContextMenuEvent, MenuItem } from "../../../menus/context_menu";
+import attributes from "../../../services/attributes";
 import branches from "../../../services/branches";
 import * as clipboard from "../../../services/clipboard_ext";
 import dialog from "../../../services/dialog";
@@ -26,7 +27,10 @@ vi.mock("../../../menus/link_context_menu", () => ({
 // i18next is never initialised under test, so `t` echoes the key it is given. The promise is what
 // the command registry awaits as `PromotedAttributesCard` is pulled in for the attribute icons.
 vi.mock("../../../services/i18n", () => ({
-    t: (key: string) => key,
+    // Interpolates `column` unescaped, as i18next does in the client, so a spec sees what the menu
+    // receives.
+    t: (key: string, options?: { column?: string }) =>
+        (options?.column === undefined ? key : `${key}: ${options.column}`),
     translationsInitializedPromise: Promise.resolve()
 }));
 
@@ -185,14 +189,14 @@ describe("Board column context menu", () => {
             return found;
         };
 
-        // The check sits after the title, the entry keeping its own icon ahead of it.
+        // Checked, which the menu shows after the title, as the entry has an icon of its own.
         const unchecked = entryOf(false);
-        expect("trailingIcon" in unchecked && unchecked.trailingIcon).toBeUndefined();
+        expect("checked" in unchecked && unchecked.checked).toBe(false);
         unchecked.handler?.(unchecked, {} as never);
         expect(onKeepCollapsed).toHaveBeenLastCalledWith(true);
 
         const checked = entryOf(true);
-        expect("trailingIcon" in checked && checked.trailingIcon).toBe("bx bx-check");
+        expect("checked" in checked && checked.checked).toBe(true);
         checked.handler?.(checked, {} as never);
         expect(onKeepCollapsed).toHaveBeenLastCalledWith(false);
 
@@ -264,14 +268,14 @@ describe("Board column context menu", () => {
             return found;
         };
 
-        // The check sits after the title, the entry keeping its own icon ahead of it.
+        // Checked, which the menu shows after the title, as the entry has an icon of its own.
         const unchecked = entryOf(false);
-        expect("trailingIcon" in unchecked && unchecked.trailingIcon).toBeUndefined();
+        expect("checked" in unchecked && unchecked.checked).toBe(false);
         unchecked.handler?.(unchecked, {} as never);
         expect(api.setInboxNested).toHaveBeenLastCalledWith(true);
 
         const checked = entryOf(true);
-        expect("trailingIcon" in checked && checked.trailingIcon).toBe("bx bx-check");
+        expect("checked" in checked && checked.checked).toBe(true);
         checked.handler?.(checked, {} as never);
         expect(api.setInboxNested).toHaveBeenLastCalledWith(false);
     });
@@ -314,7 +318,7 @@ describe("Board column context menu", () => {
         if (!entry || !("handler" in entry)) throw new Error("expected a copy-reference entry");
 
         await entry.handler?.(entry, {} as never);
-        expect(copy).toHaveBeenCalledWith("#root/board1234?column=id-of-To Do");
+        expect(copy).toHaveBeenCalledWith("#root/board1234?column=id-of-To Do", { isPortable: true });
     });
 
     /** Every place offered has to actually move the column, or the menu promises nothing. */
@@ -350,28 +354,35 @@ describe("Board column context menu", () => {
         expect(places(2)).toEqual([ 0, 1 ]);
     });
 
-    it("boxes the column names it offers to move past, as the status list does", () => {
+    it("boxes and escapes the column names it offers to move past", () => {
         const api = {
+            getColumnTitle: (name: string) => name,
             getColumnIcon: () => DEFAULT_COLUMN_ICON,
             getColumnColorClass: () => "",
-            isColumnArchived: () => false
+            isColumnArchived: (name: string) => name.startsWith("<img")
         } as unknown as BoardApi;
 
-        const menu = openMenu(api, { columns: [ "To Do", "Doing", "Done" ], index: 2 });
+        const columns = [ "<img src=x onerror=alert(1)>", "Doing", "Done" ];
+        const menu = openMenu(api, { columns, index: 2 });
         const entry = menu.find(item =>
             item && "uiIcon" in item && item.uiIcon === "bx bx-horizontal-left");
         if (!entry || !("items" in entry)) throw new Error("expected a move-column entry");
 
         // The head of the board carries no name, so only the ones naming a column are boxed.
-        const after = (entry.items ?? []).slice(1);
-        expect(after).toHaveLength(1);
+        const titles = (entry.items ?? []).slice(1)
+            .map(item => (item && "title" in item ? item.title : ""));
+        expect(titles).toEqual([ '<span class="tn-menu-name">board_view.move-column-after: '
+            + "&lt;img src&#x3D;x onerror&#x3D;alert(1)&gt;</span>" ]);
 
-        // i18next is never initialised under test, so what it interpolates comes back undefined;
-        // the box around it is what this is about.
-        for (const item of after) {
-            expect(item && "title" in item ? item.title : "")
-                .toMatch(/^<span class="tn-menu-name">.*<\/span>$/);
-        }
+        const badges = (index: number) => {
+            const places = openMenu(api, { columns, index }).find(item =>
+                item && "uiIcon" in item && item.uiIcon === "bx bx-horizontal-left");
+            if (!places || !("items" in places)) throw new Error("expected a move-column entry");
+            return (places.items ?? []).map(item =>
+                (item && "badges" in item && item.badges?.map(({ title }) => title)) || null);
+        };
+        expect(badges(2)).toEqual([ null, [ "board_view.archived-badge" ] ]);
+        expect(badges(0)).toEqual([ null, null ]);
     });
 
     it("offers both sides to put a new column on", () => {
@@ -647,7 +658,7 @@ describe("Board item context menu", () => {
         if (!entry || !("handler" in entry)) throw new Error("expected a copy-reference entry");
 
         entry.handler?.(entry, {} as never);
-        expect(copy).toHaveBeenCalledWith(`#root/board1234?card=${note.noteId}`);
+        expect(copy).toHaveBeenCalledWith(`#root/board1234?card=${note.noteId}`, { isPortable: true });
     });
 
     /** A whole selection has no one card to make a link to, so the entry is left out. */
@@ -955,9 +966,9 @@ describe("Board item context menu", () => {
             '<span class="tn-menu-name">To Do</span>',
             '<span class="tn-menu-name">Done</span>'
         ]);
-        // The tick goes at the trailing edge, leaving each column's own icon where it stands.
-        expect(columns.map(item => item && "trailingIcon" in item ? item.trailingIcon : undefined))
-            .toEqual([ "bx bx-check", undefined ]);
+        // Ticked, which the menu shows after the title, as each column has an icon of its own.
+        expect(columns.map(item => item && "checked" in item ? item.checked : undefined))
+            .toEqual([ true, false ]);
         // And the one the card is under carries the class the stylesheet weights it by.
         expect(columns.map(item => item && "className" in item ? item.className : undefined))
             .toEqual([ "board-current-column", undefined ]);
@@ -1128,8 +1139,8 @@ describe("Board item context menu", () => {
             } as unknown as BoardApi;
 
             expect(marksOf(openSelectionMenu(together, notes)))
-                .toEqual([ undefined, "bx bx-check" ]);
-            expect(marksOf(openSelectionMenu(apart, notes))).toEqual([ undefined, undefined ]);
+                .toEqual([ false, true ]);
+            expect(marksOf(openSelectionMenu(apart, notes))).toEqual([ false, false ]);
         });
 
         it("files every card under the column picked", async () => {
@@ -1144,6 +1155,45 @@ describe("Board item context menu", () => {
 
             expect(changeColumn).toHaveBeenCalledWith(notes[0].noteId, "Done");
             expect(changeColumn).toHaveBeenCalledWith(notes[1].noteId, "Done");
+        });
+
+        it("colors every card at once, and starts from the color they share", async () => {
+            const setLabel = vi.spyOn(attributes, "setLabel").mockResolvedValue(undefined);
+            const removeLabel = vi.spyOn(attributes, "removeOwnedLabelByName")
+                .mockResolvedValue(true);
+            const notes = [
+                buildNote({ title: "One", "#color": "#4d99e6" }),
+                buildNote({ title: "Two", "#color": "#4d99e6" })
+            ];
+            const pickerOf = async (cards: FNote[]) => {
+                const entry = openSelectionMenu(columnApi, cards).findLast((item) =>
+                    item && "kind" in item && item.kind === "custom");
+                if (!entry || !("componentFn" in entry)) throw new Error("expected the picker");
+                const element = document.createElement("div");
+                const Picker = entry.componentFn as () => h.JSX.Element;
+                await act(async () => render(h(Picker, {}), element));
+                return element;
+            };
+            const picker = await pickerOf(notes);
+            const selected = (element: HTMLElement) =>
+                element.querySelector<HTMLElement>(".color-cell.selected:not(.color-cell-reset)");
+            expect(selected(picker)?.style.getPropertyValue("--color")).toBe("#4d99e6");
+
+            const preset = picker
+                .querySelector<HTMLElement>(".color-cell:not(.color-cell-reset, .selected)");
+            const color = preset?.style.getPropertyValue("--color");
+            await act(async () => preset?.click());
+            expect(setLabel.mock.calls)
+                .toEqual(notes.map(({ noteId }) => [ noteId, "color", color ]));
+            expect(selected(picker)?.style.getPropertyValue("--color")).toBe(color);
+
+            await act(async () =>
+                picker.querySelector<HTMLElement>(".color-cell-reset")?.click());
+            expect(removeLabel.mock.calls).toEqual(notes.map((note) => [ note, "color" ]));
+
+            const mixed = await pickerOf([ notes[0], buildNote({ title: "Plain" }) ]);
+            expect(selected(mixed)).toBeNull();
+            for (const element of [ picker, mixed ]) act(() => render(null, element));
         });
 
         it("deletes every branch the selection names in one call", () => {
@@ -1192,7 +1242,7 @@ describe("Board item context menu", () => {
 
         function marksOf(items: MenuItem<unknown>[]) {
             return columnEntries(items)
-                .map(item => item && "trailingIcon" in item ? item.trailingIcon : undefined);
+                .map(item => item && "checked" in item ? item.checked : undefined);
         }
 
         function titlesOf(items: MenuItem<unknown>[]) {

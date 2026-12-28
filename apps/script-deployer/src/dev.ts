@@ -12,9 +12,13 @@ import { extname,join, resolve } from "node:path";
 import { asNoteService,codeNoteId, deployScript, MIME_BY_EXT, parseScriptMeta, renderNoteId, SCRIPTS_NOTE_ID, transpile } from "./deploy";
 
 // ── Environment — must be set before any server module is imported ──────────
-const DATA_DIR = resolve(__dirname, "../data");
+const DATA_DIR = resolve(process.env.TRILIUM_DEV_DATA_DIR || resolve(__dirname, "../data"));
 const TOKEN_PATH = join(DATA_DIR, ".etapi-token");
-const PORT = 37842;
+const rawPort = process.env.TRILIUM_DEV_PORT ?? "37842";
+const PORT = Number(rawPort);
+if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
+    throw new Error(`TRILIUM_DEV_PORT must be an integer between 1 and 65535, got "${rawPort}"`);
+}
 
 mkdirSync(DATA_DIR, { recursive: true });
 
@@ -28,7 +32,7 @@ process.env.TRILIUM_ENV = "dev";
 process.env.TRILIUM_SECURITY_BACKEND_SCRIPTING_ENABLED = "true";
 
 // ── Constants ───────────────────────────────────────────────────────────────
-const SCRIPTS_DIR = resolve(__dirname, "../scripts");
+const SCRIPTS_DIR = resolve(process.env.TRILIUM_SCRIPT_SOURCE_DIR || resolve(__dirname, "../scripts"));
 const needsInit = !existsSync(join(DATA_DIR, "document.db"));
 
 async function ensureDatabase() {

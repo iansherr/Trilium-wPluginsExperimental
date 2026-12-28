@@ -6,6 +6,7 @@ enum Command {
     createNoteIntoInbox,
     showRecentChanges,
     showDeletedNotes,
+    showReminderList,
     showOptions,
     commandPalette,
     toggleZenMode
@@ -59,7 +60,9 @@ export interface HiddenSubtreeItem {
         | "toggleZenMode"
         | "mobileTabSwitcher"
         | "sidebarChat"
-        | "colorSchemeSwitcher";
+        | "colorSchemeSwitcher"
+        | "recordMeeting"
+        | "notifications";
     command?: keyof typeof Command;
     /**
      * If set to true, then branches will be enforced to be in the correct place.

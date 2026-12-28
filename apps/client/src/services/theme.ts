@@ -1,3 +1,5 @@
+import type { UserTheme } from "@triliumnext/commons";
+
 import { readCssVar } from "../utils/css-var.js";
 
 export function getThemeStyle(): "auto" | "light" | "dark" {
@@ -10,7 +12,7 @@ export function getThemeStyle(): "auto" | "light" | "dark" {
         return configuredTheme;
     }
 
-    if (configuredTheme === "next-light") {
+    if (configuredTheme === "next-light" || configuredTheme === "eink") {
         return "light";
     }
 
@@ -43,8 +45,13 @@ export interface StylesheetRef {
 
 type ThemeBase = "next" | "next-light" | "next-dark";
 
-/** Built-in themes whose stylesheets can be resolved purely on the client, without a server lookup. */
-const BUILTIN_THEMES = new Set([ "auto", "light", "dark", "next", "next-light", "next-dark" ]);
+/**
+ * Built-in themes whose stylesheets can be resolved purely on the client, without a server lookup.
+ * `eink` is not a choice of the theme option: the E-ink mode applies it over whatever is chosen.
+ */
+const BUILTIN_THEMES = new Set([
+    "auto", "light", "dark", "next", "next-light", "next-dark", "eink"
+]);
 
 /** Marks the always-present baseline `theme-light.css` link, used as the insertion anchor when swapping themes. */
 const THEME_BASE_ATTR = "data-theme-base";
@@ -76,6 +83,13 @@ export function getConfiguredThemeStylesheets(stylesheetsPath: string, theme: st
         return [{ href: `${stylesheetsPath}/theme-next-dark.css` }];
     }
 
+    if (theme === "eink") {
+        return [
+            { href: `${stylesheetsPath}/theme-next-light.css` },
+            { href: `${stylesheetsPath}/theme-eink.css` }
+        ];
+    }
+
     if (theme !== "light" && customThemeCssUrl) {
         return [{ href: customThemeCssUrl }];
     }
@@ -91,6 +105,36 @@ export function buildThemeStylesheetRefs(theme: string, customThemeCssUrl?: stri
         refs.push(...getConfiguredThemeStylesheets(stylesheetsPath, themeBase));
     }
     return refs;
+}
+
+/** The `localStorage` key that `index.html` reads the root background of the last start from. */
+const ROOT_BACKGROUND_KEY = "trilium-root-background";
+
+/**
+ * Stores the theme's root background once `stylesheets` have loaded and whenever it changes, for
+ * `index.html` to paint before the stylesheets of the next start apply, and hands the page
+ * background back to the stylesheets. `#background-color-tracker` transitions its color to
+ * `--root-background`, so its `transitionend` marks each change.
+ */
+export async function rememberRootBackground(stylesheets: HTMLLinkElement[]) {
+    const tracker = document.getElementById("background-color-tracker");
+    if (!tracker) return;
+
+    await Promise.all(stylesheets.map((stylesheet) => new Promise((resolve) => {
+        stylesheet.addEventListener("load", resolve, { once: true });
+        stylesheet.addEventListener("error", resolve, { once: true });
+    })));
+
+    const remember = () => {
+        try {
+            localStorage.setItem(ROOT_BACKGROUND_KEY, getComputedStyle(tracker).color);
+        } catch {
+            // Without storage the next start paints no background before its stylesheets.
+        }
+    };
+    remember();
+    document.documentElement.style.removeProperty("background-color");
+    tracker.addEventListener("transitionend", remember);
 }
 
 export function createStylesheetLink(ref: StylesheetRef, opts?: { base?: boolean; theme?: boolean }): HTMLLinkElement {
@@ -114,6 +158,24 @@ export function updateColorSchemeClasses() {
     const colorScheme = readCssVar(document.body, "theme-style").asString();
     document.body.classList.toggle("light-theme", colorScheme === "light");
     document.body.classList.toggle("dark-theme", colorScheme === "dark");
+    syncDarkReaderLock();
+}
+
+/**
+ * Adds `<meta name="darkreader-lock">` while the effective style is dark, so the Dark Reader extension leaves a
+ * dark theme alone and still darkens a light one. Dark Reader disables itself when the tag appears, but removing
+ * the tag does not re-enable it until the page reloads.
+ */
+function syncDarkReaderLock() {
+    const lock = document.head.querySelector("meta[name='darkreader-lock']");
+    const isDark = getEffectiveThemeStyle() === "dark";
+    if (isDark && !lock) {
+        const meta = document.createElement("meta");
+        meta.name = "darkreader-lock";
+        document.head.appendChild(meta);
+    } else if (!isDark && lock) {
+        lock.remove();
+    }
 }
 
 let backgroundEffectsSuspended = false;
@@ -144,7 +206,8 @@ export async function applyThemeFromOptions() {
     // Imported lazily because this module is loaded by the entry point before jQuery is initialized;
     // a static import would pull options -> server -> i18n into the boot graph and crash on `$`.
     const { default: options } = await import("./options.js");
-    const theme = options.get("theme");
+    const getActiveTheme = () => options.is("eInkMode") ? "eink" : options.get("theme");
+    const theme = getActiveTheme();
     if (BUILTIN_THEMES.has(theme)) {
         applyTheme(theme);
         return;
@@ -152,11 +215,11 @@ export async function applyThemeFromOptions() {
 
     // Custom theme — resolve its note to build the CSS URL and the optional `next` base.
     const { default: server } = await import("./server.js");
-    const userThemes = await server.get<CustomThemeInfo[]>("options/user-themes");
+    const userThemes = await server.get<UserTheme[]>("options/user-themes");
 
-    // The theme may have changed again while the request was in flight; applying the stale
-    // one now would override the latest choice (whose own invocation may already have run).
-    if (options.get("theme") !== theme) {
+    // The theme or the E-ink mode might have changed while the request was in flight; applying
+    // the stale theme now would override the latest choice, whose own call might already have run.
+    if (getActiveTheme() !== theme) {
         return;
     }
 
@@ -166,12 +229,6 @@ export async function applyThemeFromOptions() {
         match ? `api/notes/download/${match.noteId}` : undefined,
         match?.appThemeBase
     );
-}
-
-interface CustomThemeInfo {
-    val: string;
-    noteId: string;
-    appThemeBase?: ThemeBase;
 }
 
 /**
@@ -265,6 +322,7 @@ export function onEffectiveThemeStyleChange(listener: (themeStyle: "light" | "da
  */
 export function initThemeChangeNotifier() {
     lastKnownThemeStyle = getEffectiveThemeStyle();
+    syncDarkReaderLock();
 
     // A module-level reference, so a repeated init cannot stack duplicate listeners.
     document.addEventListener("visibilitychange", reconcileOnceVisible);
@@ -293,6 +351,7 @@ function reconcileEffectiveThemeStyle() {
 function notifyThemeChanged() {
     const themeStyle = getEffectiveThemeStyle();
     lastKnownThemeStyle = themeStyle;
+    syncDarkReaderLock();
     for (const listener of themeStyleListeners) {
         listener(themeStyle);
     }

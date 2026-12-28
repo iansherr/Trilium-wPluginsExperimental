@@ -1,4 +1,5 @@
 import { getLog, options as optionService, utils as coreUtils } from "@triliumnext/core";
+import { execFile } from "child_process";
 import electron from "electron";
 import fs from "fs";
 import os from "os";
@@ -26,7 +27,9 @@ export function applyLaunchOnStartup() {
         const enabled = optionService.getOptionBool("launchOnStartup");
         const hidden = enabled && optionService.getOptionBool("hideOnAutoStart");
 
-        if (process.platform === "linux") {
+        if (process.platform === "linux" && process.env.FLATPAK_ID) {
+            applyFlatpakAutostart(enabled, hidden);
+        } else if (process.platform === "linux") {
             applyLinuxAutostart(enabled, hidden);
         } else {
             // macOS + Windows: handled natively by Electron. `args` is the Windows
@@ -63,6 +66,26 @@ export function setupAutoLaunch() {
     electron.ipcMain.on("reapply-launch-on-startup", applyLaunchOnStartup);
 }
 
+/**
+ * A Flatpak cannot write the host's autostart directory, and its executable path only exists
+ * inside the sandbox, so the Background portal writes the entry, with a `flatpak run` command.
+ */
+function applyFlatpakAutostart(enabled: boolean, hidden: boolean) {
+    const commandline = hidden ? `['trilium', '${START_HIDDEN_FLAG}']` : "['trilium']";
+    const options = `{'autostart': <${enabled}>, 'commandline': <${commandline}>}`;
+    execFile("gdbus", [
+        "call", "--session",
+        "--dest", "org.freedesktop.portal.Desktop",
+        "--object-path", "/org/freedesktop/portal/desktop",
+        "--method", "org.freedesktop.portal.Background.RequestBackground",
+        "", options
+    ], (error) => {
+        if (error) {
+            getLog().error(`Failed to request autostart from the Background portal: ${error.message}`);
+        }
+    });
+}
+
 function applyLinuxAutostart(enabled: boolean, hidden: boolean) {
     const autostartDir = getLinuxAutostartDir();
     const desktopFile = path.join(autostartDir, "trilium.desktop");
@@ -82,10 +105,15 @@ function getLinuxAutostartDir() {
     return path.join(configHome, "autostart");
 }
 
-function buildLinuxDesktopEntry(hidden: boolean) {
+/** The command of a desktop entry that starts this copy of Trilium. */
+export function getLinuxLaunchCommand() {
     // TRILIUM_LAUNCH_EXEC is a pre-quoted command set by packages that run on a system Electron;
     // otherwise relaunch the AppImage bundle or the running executable.
-    const exec = process.env.TRILIUM_LAUNCH_EXEC || `"${process.env.APPIMAGE ?? process.execPath}"`;
+    return process.env.TRILIUM_LAUNCH_EXEC || `"${process.env.APPIMAGE ?? process.execPath}"`;
+}
+
+function buildLinuxDesktopEntry(hidden: boolean) {
+    const exec = getLinuxLaunchCommand();
     const execLine = hidden ? `Exec=${exec} ${START_HIDDEN_FLAG}` : `Exec=${exec}`;
     return [
         "[Desktop Entry]",

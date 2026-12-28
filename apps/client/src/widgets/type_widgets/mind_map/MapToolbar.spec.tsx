@@ -1,5 +1,5 @@
-import type { ComponentChild } from "preact";
-import type { MindElixirInstance } from "mind-elixir";
+import { type ComponentChild, render } from "preact";
+import type { default as MindElixirInstance } from "mind-elixir";
 import { act } from "preact/test-utils";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -258,6 +258,36 @@ describe("MapToolbar", () => {
 
         expect(mind.move).not.toHaveBeenCalled();
         expect(buttons(container)[FULLSCREEN].className).toContain("bx-fullscreen");
+    });
+
+    it("forgets the middle of the view when the browser refuses the screen", async () => {
+        vi.spyOn(console, "warn").mockImplementation(() => {});
+        const mind = buildMind();
+        mind.el.requestFullscreen = vi.fn(async () => { throw new Error("Refused"); });
+        const container = renderToolbar(mind);
+
+        await act(async () => buttons(container)[FULLSCREEN].click());
+        mind.container.getBoundingClientRect = () => ({ width: 1920, height: 1080 }) as DOMRect;
+        setFullscreenElement(mind.el);
+
+        expect(buttons(container)[FULLSCREEN].className).toContain("bx-exit-fullscreen");
+        expect(mind.move).not.toHaveBeenCalled();
+    });
+});
+
+describe("map listeners", () => {
+    it("stop listening to the map's bus after the map is destroyed", () => {
+        const mind = buildMind();
+        const { bus } = mind;
+        const removeListener = vi.spyOn(bus, "removeListener");
+        const container = renderBar(<><MapToolbar mind={mind} /><DirectionToolbar mind={mind} /></>);
+
+        // `MindElixirInstance.destroy()` clears `bus` before the overlay drawn over the map unmounts.
+        (mind as { bus?: unknown }).bus = undefined;
+        expect(() => act(() => render(null, container))).not.toThrow();
+
+        expect(removeListener).toHaveBeenCalledWith("scale", expect.any(Function));
+        expect(removeListener).toHaveBeenCalledWith("linkDiv", expect.any(Function));
     });
 });
 

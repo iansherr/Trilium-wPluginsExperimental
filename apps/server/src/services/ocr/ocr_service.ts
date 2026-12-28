@@ -1,5 +1,5 @@
 import { getTesseractCode } from '@triliumnext/commons';
-import { becca, blob as blobService, entity_changes as entityChangesService, getLog, options } from '@triliumnext/core';
+import { becca, blob as blobService, entity_changes as entityChangesService, getLog, options, ValidationError } from '@triliumnext/core';
 
 import { asBuffer } from '../binary.js';
 import sql from '../sql.js';
@@ -8,12 +8,21 @@ import { ImageProcessor } from './processors/image_processor.js';
 import { OfficeProcessor } from './processors/office_processor.js';
 import { PDFProcessor } from './processors/pdf_processor.js';
 
+/**
+ * One or more Tesseract language codes, such as `eng+chi_sim`. tesseract.js makes a file name in its
+ * cache and a download address of each code, so nothing else is accepted.
+ */
+const TESSERACT_LANGUAGES_REGEX = /^[a-z]{3}(_[a-z]+)*(\+[a-z]{3}(_[a-z]+)*)*$/i;
+const MAX_LANGUAGE_LENGTH = 100;
+
 export interface OCRResult {
     text: string;
     confidence: number;
     extractedAt: string;
     language?: string;
     pageCount?: number;
+    /** Pages whose OCR threw, for a document whose other pages still produced a result. */
+    failedPageCount?: number;
     processingType?: string;
 }
 
@@ -51,6 +60,9 @@ class OCRService {
     resolveOcrLanguage(noteId?: string, explicitLanguage?: string): string {
         // 1. Explicit language from caller
         if (explicitLanguage) {
+            if (typeof explicitLanguage !== 'string' || explicitLanguage.length > MAX_LANGUAGE_LENGTH || !TESSERACT_LANGUAGES_REGEX.test(explicitLanguage)) {
+                throw new ValidationError('The OCR language must be one or more Tesseract language codes joined by "+", such as "eng" or "eng+fra".');
+            }
             return explicitLanguage;
         }
 

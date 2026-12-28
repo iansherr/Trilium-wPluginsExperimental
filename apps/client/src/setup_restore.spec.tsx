@@ -125,13 +125,19 @@ describe("picking a backup", () => {
         expect(serverMock.post).not.toHaveBeenCalled();
         const input = container.querySelector<HTMLInputElement>("input[type=password]");
         expect(input).toBeTruthy();
+        // Enter in the empty field sends nothing.
+        const submit = () => container.querySelector("form")
+            ?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+        submit();
+        await flushEffects();
+        expect(serverMock.post).not.toHaveBeenCalled();
 
         if (input) {
             input.value = "hunter2";
             input.dispatchEvent(new Event("input", { bubbles: true }));
         }
         await flushEffects();
-        container.querySelector("form")?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+        submit();
         await flushEffects();
 
         expect(serverMock.post).toHaveBeenCalledWith("setup/restore/start", {
@@ -139,6 +145,37 @@ describe("picking a backup", () => {
             filePath: "/data/backup/backup-weekly.tnbackup",
             passphrase: "hunter2"
         });
+    });
+
+    it("returns to the picker with the reason when the restore cannot start", async () => {
+        serverMock.post.mockRejectedValue(new Error("setup is busy"));
+        renderRestore();
+        await flushEffects();
+        backupRow("backup-daily.db")?.click();
+        await flushEffects();
+
+        expect(container.querySelector(".restore-error-headline")?.textContent)
+            .toBe("setup.restore-error-could-not-start");
+        expect(container.querySelector(".restore-error-detail")?.textContent)
+            .toBe("setup is busy");
+        expect(container.querySelector(".restore-current-step")).toBeNull();
+        expect(backupRow("backup-daily.db")).toBeTruthy();
+
+        // The same from the step of the passphrase.
+        backupRow("backup-weekly.tnbackup")?.click();
+        await flushEffects();
+        const input = container.querySelector<HTMLInputElement>("input[type=password]");
+        if (input) input.value = "hunter2";
+        input?.dispatchEvent(new Event("input", { bubbles: true }));
+        await flushEffects();
+        serverMock.post.mockClear();
+        container.querySelector("form")
+            ?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+        await flushEffects();
+        expect(serverMock.post).toHaveBeenCalledOnce();
+        const shown = container.querySelector(".slide-page:not([class*='slide-out'])");
+        expect(shown?.querySelector("input[type=password]")).toBeNull();
+        expect(shown?.contains(backupRow("backup-daily.db") ?? null)).toBe(true);
     });
 
     it("still offers a file when the backups cannot be listed", async () => {
@@ -216,6 +253,22 @@ describe("restoring on standalone", () => {
         expect(onRestored).toHaveBeenCalled();
     });
 
+    it("opens the file dialog from its row, and stays put when it is dismissed", async () => {
+        renderRestore();
+        await flushEffects();
+        const input = container.querySelector<HTMLInputElement>(".restore-file-input");
+        const open = vi.spyOn(HTMLInputElement.prototype, "click")
+            .mockReturnValue(undefined);
+        container.querySelector<HTMLElement>(".restore-choose-file")?.click();
+        expect(open.mock.contexts).toEqual([ input ]);
+        open.mockRestore();
+
+        input?.dispatchEvent(new Event("change", { bubbles: true }));
+        await flushEffects();
+        expect(importBackup).not.toHaveBeenCalled();
+        expect(container.querySelector(".restore-choose-file")).toBeTruthy();
+    });
+
     it("asks for the passphrase when the worker says it needs one, and retries with the same file", async () => {
         importBackup.mockResolvedValueOnce({ status: "needs-passphrase" });
         renderRestore();
@@ -226,6 +279,12 @@ describe("restoring on standalone", () => {
 
         const input = container.querySelector<HTMLInputElement>("input[type=password]");
         expect(input).toBeTruthy();
+
+        // An empty passphrase is not tried.
+        container.querySelector("form")
+            ?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+        await flushEffects();
+        expect(importBackup).toHaveBeenCalledOnce();
 
         importBackup.mockResolvedValueOnce({ status: "restored" });
         if (input) {
@@ -458,7 +517,7 @@ describe("uploading a backup", () => {
             .toContain("setup.restore-upload-reconnecting");
         expect(container.querySelector(".restore-upload-speed")).toBeFalsy();
         // Still on the upload rather than thrown back to the picker: waiting is not failing.
-        expect(container.querySelector("progress")).toBeTruthy();
+        expect(container.querySelector("[role=progressbar]")).toBeTruthy();
 
         report({ sentBytes: 2048, totalBytes: 4096, fraction: 0.5, bytesPerSecond: 512, reconnecting: false });
         await flushEffects();
@@ -588,8 +647,8 @@ describe("following the restore", () => {
         restore = { stage: "staging", fraction: 0.42 };
         await nextPoll();
 
-        const bar = container.querySelector<HTMLProgressElement>(".restore-current-step progress");
-        expect(bar?.value).toBe(0.42);
+        const bar = container.querySelector(".restore-current-step [role=progressbar]");
+        expect(bar?.getAttribute("aria-valuenow")).toBe("0.42");
         expect(container.querySelector(".restore-stage-progress")?.textContent).toContain("42%");
     });
 
@@ -598,14 +657,14 @@ describe("following the restore", () => {
 
         restore = { stage: "staging", fraction: 0.9 };
         await nextPoll();
-        expect(container.querySelector(".restore-current-step progress")).toBeTruthy();
+        expect(container.querySelector(".restore-current-step [role=progressbar]")).toBeTruthy();
 
         // Checking a database reads it from end to end with nothing to report along the way; the
         // previous step's bar must not be left sitting under it.
         restore = { stage: "validating" };
         await nextPoll();
 
-        expect(container.querySelector(".restore-current-step progress")).toBeFalsy();
+        expect(container.querySelector(".restore-current-step [role=progressbar]")).toBeFalsy();
     });
 
     it("finishes setup once the restore is done", async () => {
@@ -674,6 +733,44 @@ describe("following the restore", () => {
         restore = { stage: "failed", reason: "database-too-old", error: "version 200" };
         await nextPoll();
         expect(headline()).toBe("setup.restore-error-too-old");
+    });
+
+    it("tells apart every reason that the user can act on", async () => {
+        const headlines: Record<string, string | undefined> = {};
+        const reasons = [
+            "database-not-initialized", "swap-failed-reload", "check-failed", "restore-failed",
+            "backup-incomplete", "migration-failed", "restore-refused", "already-initialized"
+        ];
+        for (const reason of reasons) {
+            await startRestore();
+            restore = { stage: "failed", reason };
+            await nextPoll();
+            headlines[reason] =
+                container.querySelector(".restore-error-headline")?.textContent ?? undefined;
+            render(null, container);
+            container.remove();
+        }
+        expect(headlines).toEqual({
+            "database-not-initialized": "setup.restore-error-unfinished",
+            "swap-failed-reload": "setup.restore-error-swap-failed-reload",
+            "check-failed": "setup.restore-error-check-failed",
+            "restore-failed": "setup.restore-error-failed",
+            "backup-incomplete": "setup.restore-error-incomplete",
+            "migration-failed": "setup.restore-error-would-not-open",
+            "restore-refused": "setup.restore-error-refused",
+            "already-initialized": "setup.restore-error-already-initialized"
+        });
+    });
+
+    it("keeps its step while the server has no restore to report", async () => {
+        await startRestore();
+        restore = { stage: "validating" };
+        await nextPoll();
+        restore = null;
+        await nextPoll();
+        expect(container.querySelector(".restore-step-name")?.textContent)
+            .toBe("setup.restore-stage-validating");
+        expect(onRestored).not.toHaveBeenCalled();
     });
 });
 

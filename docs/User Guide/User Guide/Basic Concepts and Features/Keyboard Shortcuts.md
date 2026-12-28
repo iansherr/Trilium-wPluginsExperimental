@@ -7,6 +7,14 @@ It is also possible to configure most keyboard shortcuts in <a class="reference
 
 On the <a class="reference-link" href="../Installation%20%26%20Setup/Desktop%20Installation.md">Desktop Installation</a>, it's also possible to make shortcuts global by pressing on the globe icon near the key combination, which makes the shortcut work even without Trilium being in focus.
 
+### Keyboard layouts
+
+Shortcuts follow the characters printed on the keys of the active keyboard layout. On a French AZERTY keyboard, for example, <kbd>Ctrl</kbd>+<kbd>Z</kbd> is the key labeled Z.
+
+On a layout that doesn't type Latin letters, such as Russian, Greek or Hebrew, a key that types a letter of that alphabet counts as the key at the same position on a US QWERTY keyboard. <kbd>Ctrl</kbd>+<kbd>J</kbd> is then the key that types `о` on a Russian keyboard, so shortcuts keep working without switching the layout first.
+
+Keys that type punctuation still follow their own character. On a Russian keyboard, the key that types `.` triggers <kbd>Ctrl</kbd>+<kbd>.</kbd>, not the shortcut of the US key at its position.
+
 ## Shortcut reference
 
 > [!NOTE]
@@ -38,6 +46,7 @@ Only in desktop (electron build):
 *   <kbd>Ctrl</kbd>+<kbd>W</kbd> – closes active tab
 *   <kbd>Ctrl</kbd>+<kbd>Tab</kbd> – activates next tab
 *   <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Tab</kbd> – activates previous tab
+*   <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Page Up</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Page Down</kbd> – moves active tab left / right
 
 ### Splits
 
@@ -49,6 +58,20 @@ Only in desktop (electron build):
 *   Focusing the split to the left/right.
 
 All these keyboard shortcuts do not have a default set, go to <a class="reference-link" href="UI%20Elements/Options.md">Options</a> → _Shortcuts_ and look for the _Split View_ category.
+
+### Context menus
+
+Every context menu can be operated from the keyboard, however it was opened, for example with the <kbd>Menu</kbd> key in a text note to reach the spelling suggestions. These keys are fixed and cannot be changed in the options.
+
+*   <kbd>↑</kbd>, <kbd>↓</kbd> – move to the previous / next item, skipping disabled ones and wrapping around at either end
+*   <kbd>Home</kbd>, <kbd>End</kbd> – move to the first / last item
+*   <kbd>→</kbd> – open the submenu of the current item, or move to the next column in a submenu laid out in columns
+*   <kbd>←</kbd> – move to the previous column, or close the submenu and go back to its item
+*   <kbd>Enter</kbd> or <kbd>Space</kbd> – run the current item, or open its submenu
+*   <kbd>Esc</kbd> – close the innermost submenu, then the menu itself
+*   typing the first letters of an item – jump to the next item whose title starts with them
+
+With a right-to-left language, <kbd>←</kbd> and <kbd>→</kbd> swap roles.
 
 ### Creating notes
 
@@ -77,7 +100,7 @@ These are hooked in Electron to be similar to native browser keyboard shortcuts.
 ### Other
 
 *   <kbd>Alt</kbd>+<kbd>O</kbd> – show SQL console (use only if you know what you're doing)
-*   <kbd>Alt</kbd>+<kbd>M</kbd> – distraction-free mode - display only note editor, everything else is hidden
+*   <kbd>F9</kbd> – [Zen mode](Zen%20mode.md) - display only note editor, everything else is hidden
 *   <kbd>F11 </kbd> – toggle full screen
 *   <kbd>Ctrl</kbd>+<kbd>S</kbd> – toggle [search](Navigation/Search.md) form in tree pane
 *   <kbd>Alt</kbd>+<kbd>A</kbd> – show note [attributes](../Advanced%20Usage/Attributes.md) dialog

@@ -1,35 +1,128 @@
 import type { Token, TokenizerAndRendererExtension } from "marked";
 
-/**
- * Escapes HTML special characters to prevent XSS attacks.
- * Used for both attribute values and text content.
- */
-function escapeHtml(str: string): string {
-    return str
-        .replace(/&/g, "&amp;")
-        .replace(/</g, "&lt;")
-        .replace(/>/g, "&gt;")
-        .replace(/"/g, "&quot;")
-        .replace(/'/g, "&#39;");
+import { BLOCK_ID_ATTRIBUTE, BLOCK_MARKER_SOURCE, decodeBlockMarkerId } from "./block_reference.js";
+import { escapeHtml } from "./utils.js";
+
+/** The attribute with which the block index finds the element of each block token. */
+export const SOURCE_BLOCK_ATTRIBUTE = "data-trilium-source-block";
+
+/** A token of a block marker, inline or alone on its line. */
+export interface BlockMarkerToken {
+    type: "blockMarker" | "blockMarkerLine";
+    raw: string;
+    /** The decoded value of the marker. */
+    value: string;
+    /** The block id, `null` when the value is not a valid one. */
+    id: string | null;
 }
+
+/** The fields that the block id pass sets on a block token. */
+export interface BlockIdFields {
+    blockId?: string;
+    /** The marker that gave the token its id. */
+    blockMarker?: BlockMarkerToken;
+    /** The position of the token in the block index, which only the index sets. */
+    blockIndex?: number;
+}
+
+/**
+ * Creates the extensions for block markers: an inline marker, which marks the block that holds it,
+ * and a marker alone on its line, which marks the block after it. Both render nothing.
+ */
+export function createBlockMarkerExtensions(): TokenizerAndRendererExtension[] {
+    return [
+        {
+            name: "blockMarkerLine",
+            level: "block",
+
+            start(src: string) {
+                // Marked passes the source without its first character, so a line starts after a
+                // newline.
+                const match = MARKER_LINE_START.exec(src);
+                return match ? match.index + 1 : undefined;
+            },
+
+            tokenizer(src) {
+                const match = MARKER_LINE.exec(src);
+                return match ? createMarkerToken("blockMarkerLine", match) : undefined;
+            },
+
+            renderer: () => ""
+        },
+        {
+            name: "blockMarker",
+            level: "inline",
+
+            start(src: string) {
+                const index = src.search(MARKER_ANYWHERE);
+                return index < 0 ? undefined : index;
+            },
+
+            tokenizer(src) {
+                const match = MARKER_AT_START.exec(src);
+                return match ? createMarkerToken("blockMarker", match) : undefined;
+            },
+
+            renderer: () => ""
+        }
+    ];
+}
+
+/** The attributes of the element of a block token: its block id and its place in the index. */
+export function getBlockAttributes(token: object) {
+    const { blockId, blockIndex } = token as BlockIdFields;
+    let attributes = "";
+    if (blockId !== undefined) {
+        attributes += ` ${BLOCK_ID_ATTRIBUTE}="${escapeHtml(blockId)}"`;
+    }
+    if (blockIndex !== undefined) {
+        attributes += ` ${SOURCE_BLOCK_ATTRIBUTE}="${blockIndex}"`;
+    }
+    return attributes;
+}
+
+/** Whether the element of a block token carries a block id, or is indexed. */
+export function isReferencedBlock(token: object) {
+    const { blockId, blockIndex } = token as BlockIdFields;
+    return blockId !== undefined || blockIndex !== undefined;
+}
+
+function createMarkerToken(
+    type: BlockMarkerToken["type"],
+    match: RegExpExecArray
+): BlockMarkerToken {
+    const value = match[1] ?? match[2];
+    return { type, raw: match[0], value, id: decodeBlockMarkerId(value) };
+}
+
+const MARKER_AT_START = new RegExp(`^${BLOCK_MARKER_SOURCE}`, "i");
+const MARKER_ANYWHERE = new RegExp(BLOCK_MARKER_SOURCE, "i");
+const MARKER_LINE = new RegExp(String.raw`^ {0,3}${BLOCK_MARKER_SOURCE}[ \t]*(?:\n|$)`, "i");
+const MARKER_LINE_START =
+    new RegExp(String.raw`\n {0,3}${BLOCK_MARKER_SOURCE}[ \t]*(?=\n|$)`, "i");
 
 export interface WikiLinkOptions {
-    /** Format the href for the link. Defaults to `/${noteId}` */
-    formatHref?: (noteId: string) => string;
+    /**
+     * Formats the href of the link from its target: a note ID or a note path without its leading
+     * `root/`, followed by the query of the link, if any. Without it, the href is `/` and the target
+     * as written, which an import resolves as a file path (`[[journal/monday]]`).
+     */
+    formatHref?: (target: string) => string;
 }
 
 /**
- * Creates a wiki-link extension for internal note links: [[noteId]]
+ * Creates a wiki-link extension for internal note links: `[[noteId]]`, or `[[root/parent/noteId]]`
+ * with the path of the note, each optionally followed by a query (`[[noteId?block=a1]]`).
  *
  * @example
  * // Server-side (for import)
- * createWikiLinkExtension() // uses default /${noteId}
+ * createWikiLinkExtension() // uses /${target}
  *
  * // Client-side (for navigation)
  * createWikiLinkExtension({ formatHref: (id) => `#root/${id}` })
  */
 export function createWikiLinkExtension(options: WikiLinkOptions = {}): TokenizerAndRendererExtension {
-    const formatHref = options.formatHref ?? ((id) => `/${id}`);
+    const { formatHref } = options;
 
     return {
         name: "wikiLink",
@@ -52,10 +145,29 @@ export function createWikiLinkExtension(options: WikiLinkOptions = {}): Tokenize
         },
 
         renderer(token) {
-            const noteId = token.href as string;
-            return `<a class="reference-link" href="${escapeHtml(formatHref(noteId))}">${escapeHtml(token.text as string)}</a>`;
+            const target = token.href as string;
+            const href = formatHref ? formatNotePathHref(target, formatHref) : `/${target}`;
+            return `<a class="reference-link" href="${escapeHtml(href)}">${escapeHtml(token.text as string)}</a>`;
         }
     };
+}
+
+/** Passes the target of a wiki-link to `formatHref` without the leading `root/` of its note path. */
+function formatNotePathHref(target: string, formatHref: (target: string) => string) {
+    const { notePath, query } = parseWikilinkTarget(target);
+    return formatHref(`${notePath}${query}`);
+}
+
+/**
+ * The parts of the target of a wiki-link (`root/parent/noteId?block=a1`): the note path without its
+ * leading `root/`, and the query with its `?`, or an empty string.
+ */
+function parseWikilinkTarget(target: string) {
+    const queryStart = target.indexOf("?");
+    const path = queryStart < 0 ? target : target.slice(0, queryStart);
+    const query = queryStart < 0 ? "" : target.slice(queryStart);
+    const notePath = path.startsWith("root/") ? path.slice("root/".length) : path;
+    return { notePath, query };
 }
 
 export interface TransclusionOptions {
@@ -101,7 +213,7 @@ export function createTransclusionExtension(options: TransclusionOptions = {}): 
 }
 
 /**
- * Background colour for highlights: CKEditor's stock palette yellow (`==…==` carries no colour
+ * Background colour for highlights: the text editor's palette Yellow (`==…==` carries no colour
  * of its own). Matches the `<span style="background-color:…">` markup CKEditor's Font
  * Background Color feature emits, so a highlight rendered into a text note round-trips as an
  * editable highlight. Deliberately not `<mark>`, which General HTML Support does keep but
@@ -112,7 +224,11 @@ export function createTransclusionExtension(options: TransclusionOptions = {}): 
  * `==…==` and which have to keep their colour as inline HTML, so the two directions must agree
  * on the exact value.
  */
-export const HIGHLIGHT_BACKGROUND = "hsl(60, 75%, 60%)";
+export const HIGHLIGHT_BACKGROUND = "#e5e64d";
+
+/** The style of a highlight as the text editor saves it, with the theme-adaptive variable. */
+export const HIGHLIGHT_STYLE =
+    `background-color:${HIGHLIGHT_BACKGROUND};--tn-background:${HIGHLIGHT_BACKGROUND};`;
 
 /**
  * Creates an extension for highlights: `==text==` → a background-coloured `<span>`.
@@ -146,7 +262,8 @@ export function createHighlightExtension(): TokenizerAndRendererExtension {
         },
 
         renderer(token) {
-            return `<span style="background-color:${HIGHLIGHT_BACKGROUND};">${this.parser.parseInline(token.tokens as Token[])}</span>`;
+            const content = this.parser.parseInline(token.tokens as Token[]);
+            return `<span style="${HIGHLIGHT_STYLE}">${content}</span>`;
         }
     };
 }
@@ -223,6 +340,69 @@ export function createLiteralTildeExtension(): TokenizerAndRendererExtension {
         }
     };
 }
+
+/**
+ * Creates the extensions for the content tabs of `pymdownx.tabbed` (Material for MkDocs), which
+ * render consecutive tabs as one `<div class="trilium-tabs">` in the text editor's markup.
+ */
+export function createTabsExtensions(): TokenizerAndRendererExtension[] {
+    return [
+        {
+            name: "tabs",
+            level: "block",
+
+            start(src: string) {
+                return /^===!? +"/m.exec(src)?.index;
+            },
+
+            tokenizer(src) {
+                const tabs: Token[] = [];
+                let raw = "";
+                let rest = src;
+                for (;;) {
+                    const match = TAB.exec(rest);
+                    if (!match || (match[1] && tabs.length)) {
+                        break;
+                    }
+                    const content = match[3].replace(/^(?: {4}|\t)/gm, "");
+                    tabs.push({
+                        type: "tab",
+                        raw: match[0],
+                        titleTokens: this.lexer.inlineTokens(match[2]),
+                        tokens: this.lexer.blockTokens(content, [])
+                    });
+                    raw += match[0];
+                    rest = rest.slice(match[0].length);
+                }
+
+                if (tabs.length) {
+                    return { type: "tabs", raw, tokens: tabs };
+                }
+            },
+
+            renderer(token) {
+                const panels = this.parser.parse(token.tokens as Token[]);
+                return `<div class="trilium-tabs"${getBlockAttributes(token)}>${panels}</div>`;
+            }
+        },
+        {
+            name: "tab",
+            renderer(token) {
+                const title = this.parser.parseInline(token.titleTokens as Token[]) || "&nbsp;";
+                const panel = this.parser.parse(token.tokens as Token[]).trim() || "<p>&nbsp;</p>";
+                return `<section class="trilium-tab"${getBlockAttributes(token)}>`
+                    + `<p class="trilium-tab-title">${title}</p>`
+                    + `<div class="trilium-tab-panel">${panel}</div></section>`;
+            }
+        }
+    ];
+}
+
+/**
+ * One tab: the `=== "Title"` line (`===! "Title"` starts a new block; the title runs to the last
+ * quote), then its panel, the following lines that are blank or indented by four spaces or a tab.
+ */
+const TAB = /^===(!)? +"(.*)" *(?:\n|$)((?:[ \t]*\n|(?: {4}|\t).*(?:\n|$))*)/;
 
 /** Pre-configured wiki-link extension for server-side (uses /noteId format) */
 export const wikiLinkExtension = createWikiLinkExtension();

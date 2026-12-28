@@ -2,20 +2,27 @@ import "./GhostPopover.css";
 
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 
+import type FNote from "../../../entities/fnote";
 import { t } from "../../../services/i18n";
+import { type NoteTypeOption } from "../../../services/note_types";
 import { isMobile } from "../../../services/utils";
 import ActionButton from "../../react/ActionButton";
 import Button from "../../react/Button";
+import { isWithinFloatingLayer } from "../../react/floating_layers";
 import FormTextBox from "../../react/FormTextBox";
 import Modal from "../../react/Modal";
 import Popover from "../../react/Popover";
-import { AnchorPoint, EventDraft, narrowAnchorRect } from "./selection";
+import TemplateDropdown, { type TemplateChoice } from "../../react/TemplateDropdown";
+import type { ReminderDraft } from "../reminder_model";
+import { EventDatesFields } from "./EventDatesEditor";
+import { EventRow } from "./EventField";
+import { NewEventReminderEditor } from "./ReminderEditor";
+import { AnchorPoint, EventDraft, normalizeEventDates, pieceAnchorRect } from "./selection";
 
 /**
- * The ghost: the form an event is decided in before its note exists. It asks for the one thing the
- * drag did not say — the name — and writes out the one thing it did; everything else an event can
- * hold waits for the note, a click on its chip away. Dismissed — Escape, the close button, a press
- * anywhere else — the draft simply evaporates: nothing was created.
+ * The form for a new event before its note exists: a title field, the date and time fields
+ * (`EventDatesFields`), the reminder row and the template field. Dismissing it (Escape, the close
+ * button, a click outside) creates nothing.
  *
  * A desktop stands it beside the range that called for it, a draft being born of a place: the form
  * appears where the eye already is, and the grid does not reflow under the very range just dragged.
@@ -27,16 +34,26 @@ import { AnchorPoint, EventDraft, narrowAnchorRect } from "./selection";
  * calendar's own `#titleTemplate` where one is set (see getNewNoteTitle in trilium-core), which
  * the old title prompt used to override with whatever stood in its box.
  */
-export default function GhostPopover({ draft, anchor, container, onCommit, onCancel, onDismiss }: {
+export default function GhostPopover({
+    draft: initialDraft, anchor, container, parentNote, templates, onCommit, onCancel, onDismiss
+}: {
     draft: EventDraft;
     /** Where the drag ended, in viewport coordinates — which of the shading's pieces to stand by,
      *  and the anchor of last resort when the shading cannot be found at all. */
     anchor: AnchorPoint | null;
     /** The calendar the range's shading is read out of (see {@link ghostAnchorRect}). */
     container: HTMLElement | null;
+    /** The calendar's note, whose labels can give the new event a reminder. */
+    parentNote: FNote;
+    /** What the event is made from, picked in the row below the dates. */
+    templates: TemplateChoice;
     /** Answers when the note has been made, or rejects having failed to make one — the ghost stays
-     *  up for a second try either way it is told (see {@link commit}). */
-    onCommit(title: string): Promise<void> | void;
+     *  up for a second try either way it is told (see {@link commit}). `reminder` is `null` when
+     *  the reminder row was not changed. */
+    onCommit(
+        title: string, draft: EventDraft, template: NoteTypeOption | undefined,
+        reminder: ReminderDraft | null
+    ): Promise<void> | void;
     /** The draft given up on: Escape, or the close button. */
     onCancel(): void;
     /**
@@ -47,18 +64,20 @@ export default function GhostPopover({ draft, anchor, container, onCommit, onCan
     onDismiss(): void;
 }) {
     const [ title, setTitle ] = useState("");
+    // The range as dragged, until the user changes whether it is all-day or edits its hours.
+    const [ draft, setDraft ] = useState(() => normalizeEventDates(initialDraft));
+    useEffect(() => setDraft(normalizeEventDates(initialDraft)), [ initialDraft ]);
+    const [ reminder, setReminder ] = useState<ReminderDraft | null>(null);
     // Committing is asked for once, however many times Enter falls before the note arrives and
     // the form goes: each ask would make its own note.
     const [ committing, setCommitting ] = useState(false);
     const titleRef = useRef<HTMLInputElement>(null);
 
     /**
-     * The field asks for the caret on mount, which a dialog is in no position to grant: it is still
-     * rising, and Bootstrap lays its own focus trap on the dialog as it lands — taking back
-     * whatever the field had claimed. Asked for again once the dialog is up, which is after that.
+     * Focuses the field once its container shows: `Popover` keeps the card hidden until it is
+     * placed, and Bootstrap's focus trap takes the focus back while the `Modal` opens.
      *
-     * Held still between renders, or the dialog would unbind and rebind what it listens for on
-     * every letter typed into the very field this focuses.
+     * Stable across renders, so `Modal` does not rebind its listeners on every keystroke.
      */
     const focusTitle = useCallback(() => titleRef.current?.focus(), []);
 
@@ -77,7 +96,7 @@ export default function GhostPopover({ draft, anchor, container, onCommit, onCan
         if (committing) return;
         setCommitting(true);
         try {
-            await onCommit(title);
+            await onCommit(title, draft, templates.current, reminder);
         } catch {
             setCommitting(false);
         }
@@ -88,7 +107,8 @@ export default function GhostPopover({ draft, anchor, container, onCommit, onCan
         if (isMobile()) return;
 
         const onKeyDown = (e: KeyboardEvent) => {
-            if (e.key === "Escape") onCancel();
+            // An Escape in a dialog or menu opened over the popover closes only that.
+            if (e.key === "Escape" && !isWithinFloatingLayer(e.target)) onCancel();
         };
         window.addEventListener("keydown", onKeyDown);
         return () => window.removeEventListener("keydown", onKeyDown);
@@ -98,7 +118,6 @@ export default function GhostPopover({ draft, anchor, container, onCommit, onCan
         <div className="calendar-ghost-body">
             <FormTextBox
                 inputRef={titleRef}
-                autoFocus
                 currentValue={title}
                 placeholder={t("calendar_view.draft_title_placeholder")}
                 onChange={setTitle}
@@ -108,8 +127,21 @@ export default function GhostPopover({ draft, anchor, container, onCommit, onCan
             />
 
             <div className="calendar-ghost-when">
-                <span className="bx bx-calendar" />
-                {describeDraft(draft)}
+                <EventDatesFields value={draft} onChange={setDraft} />
+                <NewEventReminderEditor
+                    parentNote={parentNote}
+                    templateNoteId={templates.current?.options.templateNoteId}
+                    dates={draft}
+                    draft={reminder}
+                    onChange={setReminder}
+                />
+                <EventRow icon="bx-detail" title={t("calendar_view.template")}>
+                    <TemplateDropdown
+                        {...templates}
+                        title={t("calendar_view.event_template")}
+                        moreText={t("calendar_view.more_templates")}
+                    />
+                </EventRow>
             </div>
 
             <div className="calendar-ghost-actions">
@@ -124,13 +156,14 @@ export default function GhostPopover({ draft, anchor, container, onCommit, onCan
     );
 
     // A sheet rather than a card beside the range: a phone has no beside. Left at the height a
-    // dialog rises to rather than given the whole page — the form is three lines, and a page of it
+    // dialog rises to rather than given the whole page — the form is short, and a page of it
     // would hide the calendar for no gain. Backdrop and Escape are the dialog's own way out, which
     // is a giving-up rather than a pressing-away: there is no grid under a backdrop to press on.
     if (isMobile()) {
         return (
             <Modal
                 className="calendar-ghost-sheet"
+                portal
                 size="md"
                 title={t("calendar_view.new_event")}
                 show
@@ -148,6 +181,7 @@ export default function GhostPopover({ draft, anchor, container, onCommit, onCan
             placement={glob.isRtl ? "left-start" : "right-start"}
             getAnchorRect={() => ghostAnchorRect(container, anchor)}
             onDismiss={onDismiss}
+            onPlaced={focusTitle}
         >
             <div className="calendar-ghost-header">
                 <span className="calendar-ghost-heading">{t("calendar_view.new_event")}</span>
@@ -171,50 +205,12 @@ export default function GhostPopover({ draft, anchor, container, onCommit, onCan
  * Popover), so the ghost follows the shading through scrolls and redraws.
  *
  * A piece too wide to be stood beside — a range dragged across a whole week — is narrowed to the
- * end of the drag within it (see {@link narrowAnchorRect}).
+ * end of the drag within it (see {@link pieceAnchorRect}).
  *
  * The pieces answer to the name the calendar gives them through `highlightClass`, FullCalendar
  * having no class of its own left to go by (see the calendar view).
  */
 function ghostAnchorRect(container: HTMLElement | null, point: AnchorPoint | null): DOMRect {
-    const highlights = container?.querySelectorAll<HTMLElement>(".calendar-highlight");
-
-    if (highlights?.length) {
-        let pick: HTMLElement | undefined;
-        if (point) {
-            for (const el of highlights) {
-                const r = el.getBoundingClientRect();
-                if (r.left <= point.x && point.x <= r.right && r.top <= point.y && point.y <= r.bottom) {
-                    pick = el;
-                    break;
-                }
-            }
-        }
-        return narrowAnchorRect((pick ?? highlights[highlights.length - 1]).getBoundingClientRect(), point);
-    }
-
-    return new DOMRect(point?.x ?? 0, point?.y ?? 0, 0, 0);
-}
-
-/**
- * When the draft happens, written out for the form: the one thing the drag already decided.
- * Decorative and short-lived — the note's real date fields take over the moment the draft is
- * committed — so the browser's own formatter is enough.
- */
-function describeDraft({ startDate, endDate, startTime, endTime }: EventDraft) {
-    // Taken apart by hand: `new Date("2026-08-05")` reads as UTC midnight, which is the evening
-    // before in half the world's timezones.
-    const date = (iso: string) => {
-        const [ year, month, day ] = iso.split("-").map(Number);
-        return new Date(year, month - 1, day)
-            .toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short", year: "numeric" });
-    };
-
-    if (startTime) {
-        return endDate && endDate !== startDate
-            ? `${date(startDate)}, ${startTime} – ${date(endDate)}, ${endTime ?? ""}`
-            : `${date(startDate)}, ${startTime}${endTime ? ` – ${endTime}` : ""}`;
-    }
-
-    return endDate && endDate !== startDate ? `${date(startDate)} – ${date(endDate)}` : date(startDate);
+    return pieceAnchorRect(
+        container?.querySelectorAll<HTMLElement>(".calendar-highlight"), "last", point);
 }

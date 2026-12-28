@@ -4,13 +4,17 @@ const mocks = vi.hoisted(() => ({
     startLocalServerWorker: vi.fn(),
     attachServiceWorkerBridge: vi.fn(),
     registerNativeHttpHandler: vi.fn(),
+    setWorkerEnv: vi.fn(),
     restoreBackup: vi.fn(),
     downloadDatabase: vi.fn(),
+    saveDatabase: vi.fn(),
     announceLeadership: vi.fn(),
     localFetch: vi.fn(),
+    localUpload: vi.fn(),
     capacitorHttpHandler: vi.fn(),
     saveUrlToDevice: vi.fn(),
-    requestSecurityChange: vi.fn()
+    requestSecurityChange: vi.fn(),
+    installNativeRequestBridge: vi.fn()
 }));
 
 // Whether this tab wins the database lock. Only the leader may start a worker;
@@ -21,10 +25,13 @@ vi.mock("./local-bridge.js", () => ({
     startLocalServerWorker: mocks.startLocalServerWorker,
     attachServiceWorkerBridge: mocks.attachServiceWorkerBridge,
     registerNativeHttpHandler: mocks.registerNativeHttpHandler,
+    setWorkerEnv: mocks.setWorkerEnv,
     restoreBackup: mocks.restoreBackup,
     downloadDatabase: mocks.downloadDatabase,
+    saveDatabase: mocks.saveDatabase,
     announceLeadership: mocks.announceLeadership,
     localFetch: mocks.localFetch,
+    localUpload: mocks.localUpload,
     requestSecurityChange: mocks.requestSecurityChange
 }));
 vi.mock("./leader_election.js", () => ({
@@ -36,6 +43,7 @@ vi.mock("./leader_election.js", () => ({
 }));
 vi.mock("./services/capacitor_http_handler.js", () => ({ capacitorHttpHandler: mocks.capacitorHttpHandler }));
 vi.mock("./services/capacitor_download.js", () => ({ saveUrlToDevice: mocks.saveUrlToDevice }));
+vi.mock("./native-request-bridge.js", () => ({ installNativeRequestBridge: mocks.installNativeRequestBridge }));
 // Avoid pulling the entire client bundle when loadScripts() runs.
 vi.mock("../../client/src/index.js", () => ({}));
 
@@ -43,6 +51,7 @@ interface ServiceWorkerLike {
     controller: unknown;
     register: ReturnType<typeof vi.fn>;
     ready: Promise<unknown>;
+    getRegistrations?: ReturnType<typeof vi.fn>;
 }
 
 interface WindowWithCapacitor {
@@ -102,6 +111,7 @@ describe("bootstrap", () => {
         await vi.waitFor(() => expect(mocks.announceLeadership).toHaveBeenCalled());
         // The leader also answers the client's API calls directly, skipping that route.
         expect(window.standaloneApi?.localFetch).toBe(mocks.localFetch);
+        expect(window.standaloneApi?.localUpload).toBe(mocks.localUpload);
         // And its worker is the one holding the settings file, so it is the tab that can change
         // what this instance is allowed to run.
         expect(window.standaloneApi?.security).toBeDefined();
@@ -121,6 +131,7 @@ describe("bootstrap", () => {
         // A follower must keep calling through the service worker: with no worker of its own,
         // a localFetch here would answer from nothing.
         expect(window.standaloneApi?.localFetch).toBeUndefined();
+        expect(window.standaloneApi?.localUpload).toBeUndefined();
 
         // Nor can it change a security setting: the file that holds them is locked by the
         // leader's worker, which this tab has no way to reach.
@@ -182,6 +193,112 @@ describe("bootstrap", () => {
         await vi.waitFor(() => expect(win.standaloneApi?.save?.saveUrl).toBe(mocks.saveUrlToDevice));
     });
 
+    it("tells the worker it runs on an e-ink device when the shell registered the Boox plugin", async () => {
+        setServiceWorker({ controller: {}, register: vi.fn(), ready: Promise.resolve() });
+        const win = window as unknown as WindowWithCapacitor;
+        win.Capacitor = { isPluginAvailable: () => false };
+        await runBootstrap();
+        await vi.waitFor(() => expect(mocks.startLocalServerWorker).toHaveBeenCalled());
+        expect(mocks.setWorkerEnv).not.toHaveBeenCalled();
+
+        mocks.startLocalServerWorker.mockReset();
+        win.Capacitor = { isPluginAvailable: (name: string) => name === "BooxInk" };
+        await runBootstrap();
+        await vi.waitFor(() => expect(mocks.startLocalServerWorker).toHaveBeenCalled());
+        expect(mocks.setWorkerEnv).toHaveBeenCalledWith("TRILIUM_EINK_DEVICE", "true");
+        expect(mocks.setWorkerEnv.mock.invocationCallOrder[0])
+            .toBeLessThan(mocks.startLocalServerWorker.mock.invocationCallOrder[0]);
+    });
+
+    it("answers through the native request bridge without a SW when the shell provides one", async () => {
+        const sw: ServiceWorkerLike = { controller: null, register: vi.fn(), ready: Promise.resolve() };
+        setServiceWorker(sw);
+        const win = window as unknown as WindowWithCapacitor;
+        win.Capacitor = {};
+        mocks.installNativeRequestBridge.mockReturnValue(true);
+
+        await runBootstrap();
+        await vi.waitFor(() => expect(mocks.installNativeRequestBridge).toHaveBeenCalled());
+        expect(mocks.startLocalServerWorker).toHaveBeenCalled();
+        expect(mocks.attachServiceWorkerBridge).not.toHaveBeenCalled();
+        expect(sw.register).not.toHaveBeenCalled();
+        expect(document.body.innerHTML).toBe("");
+    });
+
+    it("removes a service worker an older shell build registered, reloading if it controls the page", async () => {
+        const win = window as unknown as WindowWithCapacitor;
+        win.Capacitor = {};
+        mocks.installNativeRequestBridge.mockReturnValue(true);
+
+        // An update installed over a build that answered through the SW: it still controls the
+        // page, and its fetches never reach the native bridge.
+        const controlling = { unregister: vi.fn().mockResolvedValue(true) };
+        setServiceWorker({
+            controller: {}, register: vi.fn(), ready: Promise.resolve(),
+            getRegistrations: vi.fn().mockResolvedValue([ controlling ])
+        });
+        await runBootstrap();
+        await vi.waitFor(() => expect(reloadSpy).toHaveBeenCalledTimes(1));
+        expect(controlling.unregister).toHaveBeenCalled();
+        expect(document.body.innerHTML).toBe("");
+
+        // A registration that controls nothing yet goes too, without a reload.
+        reloadSpy.mockClear();
+        const idle = { unregister: vi.fn().mockResolvedValue(true) };
+        setServiceWorker({
+            controller: null, register: vi.fn(), ready: Promise.resolve(),
+            getRegistrations: vi.fn().mockResolvedValue([ idle ])
+        });
+        await runBootstrap();
+        await vi.waitFor(() => expect(idle.unregister).toHaveBeenCalled());
+        expect(reloadSpy).not.toHaveBeenCalled();
+
+        // A failed unregister must not reload, or the page would reload forever.
+        const stuck = { unregister: vi.fn().mockResolvedValue(false) };
+        setServiceWorker({
+            controller: {}, register: vi.fn(), ready: Promise.resolve(),
+            getRegistrations: vi.fn().mockResolvedValue([ stuck ])
+        });
+        await runBootstrap();
+        await vi.waitFor(() => expect(stuck.unregister).toHaveBeenCalled());
+        expect(reloadSpy).not.toHaveBeenCalled();
+
+        // Where the WebView has no service worker support at all, there is nothing to remove.
+        setServiceWorker(undefined);
+        mocks.installNativeRequestBridge.mockClear();
+        await runBootstrap();
+        await vi.waitFor(() => expect(mocks.installNativeRequestBridge).toHaveBeenCalled());
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        expect(console.warn).not.toHaveBeenCalled();
+        expect(reloadSpy).not.toHaveBeenCalled();
+        expect(document.body.innerHTML).toBe("");
+
+        // Where the registrations cannot be listed (WebKit on capacitor://), startup carries on.
+        setServiceWorker({
+            controller: null, register: vi.fn(), ready: Promise.resolve(),
+            getRegistrations: vi.fn().mockRejectedValue(new Error("SecurityError"))
+        });
+        await runBootstrap();
+        await vi.waitFor(() => expect(console.warn).toHaveBeenCalledWith(
+            "[Bootstrap] Could not remove a stale service worker:", expect.any(Error)));
+        expect(reloadSpy).not.toHaveBeenCalled();
+        expect(document.body.innerHTML).toBe("");
+    });
+
+    it("falls back to the SW when the shell has no native request bridge, and never asks on the web", async () => {
+        setServiceWorker({ controller: {}, register: vi.fn(), ready: Promise.resolve() });
+        await runBootstrap();
+        await vi.waitFor(() => expect(mocks.attachServiceWorkerBridge).toHaveBeenCalled());
+        expect(mocks.installNativeRequestBridge).not.toHaveBeenCalled();
+
+        mocks.attachServiceWorkerBridge.mockClear();
+        (window as unknown as WindowWithCapacitor).Capacitor = {};
+        mocks.installNativeRequestBridge.mockReturnValue(false);
+        await runBootstrap();
+        await vi.waitFor(() => expect(mocks.attachServiceWorkerBridge).toHaveBeenCalled());
+        expect(mocks.installNativeRequestBridge).toHaveBeenCalled();
+    });
+
     it("registers and waits for the SW, then loads scripts once it controls", async () => {
         const sw: ServiceWorkerLike = { controller: null, register: vi.fn(), ready: Promise.resolve() };
         // The SW takes control once registration completes (after the first check).
@@ -208,27 +325,9 @@ describe("bootstrap", () => {
         await vi.waitFor(() => expect(sw.register).toHaveBeenCalled());
         expect(document.getElementById("splash-status")?.textContent)
             .toBe("Setting up offline support…");
-        // Nine weighted phases, the first of which covers 1/20 of the bar.
+        // Seven weighted phases, the first of which covers 1/17 of the bar.
         const fill = document.querySelector<HTMLElement>(".splash-bar-fill");
-        expect(fill?.style.width).toBe("5%");
-    });
-
-    it("lets the worker's phases through after the client reports its own", async () => {
-        document.body.innerHTML = `
-            <div id="splash">
-                <div class="splash-bar"><div class="splash-bar-fill"></div></div>
-                <div id="splash-status"></div>
-            </div>`;
-        setServiceWorker({ controller: {}, register: vi.fn(), ready: Promise.resolve() });
-        await runBootstrap();
-        const { reportSplashPhase } = await import("../../client/src/services/splash.js");
-
-        // On a warm start the client reaches its own "bootstrap" phase while the worker is still
-        // opening the database. That phase is not in the standalone sequence, so the worker's
-        // later steps are still shown rather than being swallowed by the monotonic guard.
-        reportSplashPhase("bootstrap");
-        reportSplashPhase("core");
-        expect(document.getElementById("splash-status")?.textContent).toBe("Loading Trilium…");
+        expect(fill?.style.width).toBe("6%");
     });
 
     it("reloads the page when the SW installs but does not take control", async () => {

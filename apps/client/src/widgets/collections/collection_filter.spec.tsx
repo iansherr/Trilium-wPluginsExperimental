@@ -1,5 +1,5 @@
 import { EditorView } from "@codemirror/view";
-import { deferred } from "@triliumnext/commons";
+import { deferred } from "@triliumnext/commons/src/lib/utils.js";
 import { render } from "preact";
 import { act } from "preact/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -67,6 +67,15 @@ function branchEntitiesReloaded(parentNoteId: string, childNoteId: string) {
     return loadResults;
 }
 
+function noteEntitiesReloaded(noteId: string, { contentChanged }: { contentChanged: boolean }) {
+    const loadResults = new LoadResults([]);
+    loadResults.addNote(noteId, "comp-1");
+    if (contentChanged) {
+        loadResults.addNoteContent(noteId, "comp-1");
+    }
+    return loadResults;
+}
+
 async function flushMicrotasks() {
     await Promise.resolve();
     await Promise.resolve();
@@ -130,7 +139,7 @@ describe("useCollectionFilter", () => {
         });
         await settle();
 
-        expect(searchInSubtree).toHaveBeenCalledWith("#done", note.noteId);
+        expect(searchInSubtree).toHaveBeenCalledWith("#done", note.noteId, false);
         expect([ ...(currentFilter?.shownNoteIds ?? []) ]).toEqual([ "n1", "n2" ]);
         expect(currentFilter?.highlightedTokens).toEqual([ { token: "match", type: "plain" } ]);
 
@@ -161,8 +170,18 @@ describe("useCollectionFilter", () => {
         searchInSubtree.mockResolvedValue(matchResponse([ "n1" ]));
         const note = await mount({ persistedQuery: "#done" });
 
-        expect(searchInSubtree).toHaveBeenCalledWith("#done", note.noteId);
+        expect(searchInSubtree).toHaveBeenCalledWith("#done", note.noteId, false);
         expect(currentFilter?.shownNoteIds?.has("n1")).toBe(true);
+    });
+
+    it("searches archived notes only in a collection that shows them", async () => {
+        searchInSubtree.mockResolvedValue(matchResponse([ "n1" ]));
+        const note = await mount({
+            note: buildNote({ "title": "Board", "#includeArchived": "" }),
+            persistedQuery: "#done"
+        });
+
+        expect(searchInSubtree).toHaveBeenCalledWith("#done", note.noteId, true);
     });
 
     it("holds while a stored query resolves, and not for one submitted afterwards", async () => {
@@ -330,6 +349,29 @@ describe("useCollectionFilter", () => {
         expect([ ...(currentFilter?.shownNoteIds ?? []) ]).toEqual([ "newer" ]);
     });
 
+    it("ignores the failure of a run that a newer one replaced", async () => {
+        const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+        const first = deferred<ReturnType<typeof matchResponse>>();
+        searchInSubtree.mockReturnValueOnce(first)
+            .mockResolvedValueOnce(matchResponse([ "newer" ]))
+            .mockRejectedValueOnce(new Error("offline"));
+        await mount({});
+
+        await act(async () => { currentFilter?.setQuery("#first"); });
+        await act(async () => { currentFilter?.setQuery("#second"); });
+        await act(async () => {
+            first.reject(new Error("offline"));
+            await flushMicrotasks();
+        });
+        expect(consoleError).toHaveBeenCalledTimes(1);
+        expect(currentFilter?.error).toBeNull();
+
+        await act(async () => { currentFilter?.setQuery("#third"); });
+        await settle();
+        expect(currentFilter?.error).toBe("collection_filter.fetch-error");
+        consoleError.mockRestore();
+    });
+
     it("re-runs an active filter, debounced, when a change touches the collection", async () => {
         vi.useFakeTimers();
         searchInSubtree.mockResolvedValue(matchResponse([ "n1" ]));
@@ -357,6 +399,34 @@ describe("useCollectionFilter", () => {
         await act(async () => {
             await parent.handleEvent("entitiesReloaded", {
                 loadResults: branchEntitiesReloaded("unrelated", "elsewhere")
+            });
+            await vi.advanceTimersByTimeAsync(400);
+        });
+        expect(searchInSubtree).toHaveBeenCalledTimes(2);
+    });
+
+    it("re-runs for a note's own change but not for a save of its content", async () => {
+        vi.useFakeTimers();
+        searchInSubtree.mockResolvedValue(matchResponse([ "n1" ]));
+        await mount({ collectionNoteIds: [ "n1", "n2" ] });
+
+        await act(async () => {
+            currentFilter?.setQuery("#done");
+            await vi.advanceTimersByTimeAsync(0);
+        });
+        expect(searchInSubtree).toHaveBeenCalledTimes(1);
+
+        await act(async () => {
+            await parent.handleEvent("entitiesReloaded", {
+                loadResults: noteEntitiesReloaded("n1", { contentChanged: true })
+            });
+            await vi.advanceTimersByTimeAsync(400);
+        });
+        expect(searchInSubtree).toHaveBeenCalledTimes(1);
+
+        await act(async () => {
+            await parent.handleEvent("entitiesReloaded", {
+                loadResults: noteEntitiesReloaded("n2", { contentChanged: false })
             });
             await vi.advanceTimersByTimeAsync(400);
         });
@@ -534,5 +604,14 @@ describe("CollectionFilterInput", () => {
 
         expect(view.state.doc.toString()).toBe("#kept");
         expect(filter.setQuery).not.toHaveBeenCalled();
+
+        // With nothing left to give up, the key goes on to the view.
+        const passedOn = vi.fn();
+        container.addEventListener("keydown", (e) => passedOn(e.defaultPrevented));
+        await act(async () => press(view, "Escape"));
+        expect(passedOn).toHaveBeenLastCalledWith(false);
+        await act(async () => type(view, "#typed"));
+        await act(async () => press(view, "Escape"));
+        expect(passedOn).not.toHaveBeenLastCalledWith(false);
     });
 });

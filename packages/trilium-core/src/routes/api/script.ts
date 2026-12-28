@@ -4,8 +4,9 @@ import type { Request } from "../../http_interface";
 
 import becca from "../../becca/becca.js";
 import attributeService from "../../services/attributes.js";
+import { getLog } from "../../services/log.js";
 import { getPlatform } from "../../services/platform.js";
-import scriptService, { type Bundle } from "../../services/script.js";
+import scriptService, { type Bundle, describeScriptFailure } from "../../services/script.js";
 import syncService from "../../services/sync.js";
 import { assertScriptingEnabled } from "../../services/scripting_guard.js";
 import { getSql } from "../../services/sql/index.js";
@@ -48,12 +49,23 @@ async function exec(req: Request) {
 }
 
 function run(req: Request<{ noteId: string }>) {
-    assertScriptingEnabled();
     const note = becca.getNoteOrThrow(req.params.noteId);
 
-    const result = scriptService.executeNote(note, { originEntity: note });
+    try {
+        assertScriptingEnabled();
+        // A nested `transactional()` is a savepoint, so a script that throws leaves nothing it
+        // wrote behind even though the route returns rather than throws.
+        const executionResult = getSql().transactional(
+            () => scriptService.executeNote(note, { originEntity: note }));
+        return { executionResult };
+    } catch (e) {
+        const [ message, stack ] = safeExtractMessageAndStackFromError(e);
+        getLog().error(`Script note ${note.noteId} failed: '${message}', stack: ${stack}`);
 
-    return { executionResult: result };
+        // The client reads the failing note from the body, as the cause chain is not serialized.
+        const failure = describeScriptFailure(e);
+        return [ 500, { ...failure, noteId: failure.noteId ?? note.noteId } ];
+    }
 }
 
 function getBundlesWithLabel(label: string, value?: string) {
@@ -64,6 +76,7 @@ function getBundlesWithLabel(label: string, value?: string) {
     for (const note of notes) {
         const bundle = scriptService.getScriptBundleForFrontend(note);
 
+        /* v8 ignore next -- a root frontend script note always yields a bundle */
         if (bundle) {
             bundles.push(bundle);
         }
@@ -111,6 +124,7 @@ function getRelationBundles(req: Request<{ noteId: string, relationName: string 
 
         const bundle = scriptService.getScriptBundleForFrontend(note);
 
+        /* v8 ignore next -- a root frontend script note always yields a bundle */
         if (bundle) {
             bundles.push(bundle);
         }

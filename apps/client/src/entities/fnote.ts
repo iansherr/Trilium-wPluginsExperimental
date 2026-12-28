@@ -1,11 +1,11 @@
-import { getNoteIcon, HighlightedTokenInfo } from "@triliumnext/commons";
+import type { HighlightedTokenInfo, NoteType } from "@triliumnext/commons";
+import { getNoteIcon, isHandwritingNote, isMarkdownMime } from "@triliumnext/commons/src/lib/notes.js";
 
-import bundleService from "../services/bundle.js";
 import cssClassManager from "../services/css_class_manager.js";
 import type { Froca } from "../services/froca-interface.js";
 import noteAttributeCache from "../services/note_attribute_cache.js";
+import { getPluginNoteTypeIcon } from "../plugins/plugins.js";
 import protectedSessionHolder from "../services/protected_session_holder.js";
-import search from "../services/search.js";
 import server from "../services/server.js";
 import utils from "../services/utils.js";
 import type FAttachment from "./fattachment.js";
@@ -14,12 +14,8 @@ import type { AttributeType, default as FAttribute } from "./fattribute.js";
 const LABEL = "label";
 const RELATION = "relation";
 
-/**
- * There are many different Note types, some of which are entirely opaque to the
- * end user. Those types should be used only for checking against, they are
- * not for direct use.
- */
-export type NoteType = "file" | "image" | "search" | "noteMap" | "launcher" | "doc" | "contentWidget" | "text" | "relationMap" | "render" | "canvas" | "mermaid" | "book" | "webView" | "code" | "mindMap" | "spreadsheet" | "llmChat";
+/** How many notes `getAllNotePaths()` visits at most. */
+const MAX_PATH_STEPS = 20_000;
 
 export interface NotePathRecord {
     isArchived: boolean;
@@ -36,6 +32,8 @@ export interface FNoteRow {
     type: NoteType;
     mime: string;
     blobId: string;
+    /** Sent only as `false`, for a virtual note whose provider cannot save content. */
+    isContentWritable?: boolean;
 }
 
 export interface NoteMetaData {
@@ -55,12 +53,11 @@ export default class FNote {
     title!: string;
     isProtected!: boolean;
     type!: NoteType;
-    /**
-     * content-type, e.g. "application/json"
-     */
     mime!: string;
     // the main use case to keep this is to detect content change which should trigger refresh
     blobId!: string;
+    /** `false` for a note that no editing mode can unlock, such as a page of the in-app help. */
+    isContentWritable!: boolean;
 
     attributes: string[];
     targetRelations: string[];
@@ -70,6 +67,8 @@ export default class FNote {
     parentToBranch: Record<string, string>;
     childToBranch: Record<string, string>;
     attachments: FAttachment[] | null;
+    /** The request for {@link attachments} while it is under way. */
+    #attachmentsLoad: Promise<FAttachment[]> | undefined;
 
     // Managed by Froca.
     searchResultsLoaded?: boolean;
@@ -95,17 +94,18 @@ export default class FNote {
 
     update(row: FNoteRow) {
         this.noteId = row.noteId;
-        this.title = row.title;
         this.isProtected = !!row.isProtected;
         this.type = row.type;
 
-        // The server can send a row without a mime: becca materialises "skeleton" notes for
-        // entities that arrive out of order during sync, and their undefined mime/title are dropped
-        // outright by JSON serialisation. Defaulting keeps the mime predicates (isTriliumScript(),
-        // isJavaScript(), ...) from throwing until the real row syncs in.
+        // The server can send a row without a mime or title: becca materialises "skeleton" notes
+        // for entities that arrive out of order during sync, and JSON serialisation drops their
+        // undefined mime/title. Defaulting keeps the mime predicates (isTriliumScript(), ...) and
+        // title consumers (escapeHtml() in the tree) from throwing until the real row syncs in.
+        this.title = row.title ?? "";
         this.mime = row.mime ?? "";
 
         this.blobId = row.blobId;
+        this.isContentWritable = row.isContentWritable ?? true;
     }
 
     addParent(parentNoteId: string, branchId: string, sort = true) {
@@ -180,9 +180,6 @@ export default class FNote {
         return Object.values(this.parentToBranch);
     }
 
-    /**
-     * @deprecated use getParentBranchIds() instead
-     */
     getBranchIds() {
         return this.getParentBranchIds();
     }
@@ -193,9 +190,6 @@ export default class FNote {
         return this.froca.getBranches(branchIds);
     }
 
-    /**
-     * @deprecated use getParentBranches() instead
-     */
     getBranches() {
         return this.getParentBranches();
     }
@@ -217,6 +211,15 @@ export default class FNote {
 
     getParentNotes() {
         return this.froca.getNotesFromCache(this.parents);
+    }
+
+    /**
+     * The parent notes that make this note a clone: the share root, the bookmarks and saved
+     * searches also hold the note as a child, but the tree does not count them.
+     */
+    getRealParentNotes() {
+        return this.getParentNotes().filter((parent) =>
+            parent.noteId !== "_share" && parent.noteId !== "_lbBookmarks" && parent.type !== "search");
     }
 
     // will sort the parents so that non-search & non-archived are first and archived at the end
@@ -243,10 +246,6 @@ export default class FNote {
         return this.hasAttribute("label", "archived");
     }
 
-    /**
-     * Returns true if the note's metadata (title, icon) should not be editable.
-     * This applies to system notes like options, help, and launch bar configuration.
-     */
     get isMetadataReadOnly() {
         return utils.isLaunchBarConfig(this.noteId)
             || this.noteId.startsWith("_help_")
@@ -261,7 +260,8 @@ export default class FNote {
         const isHiddenNote = this.noteId.startsWith("_");
         const isSearchNote = this.type === "search";
         if (!includeArchived && !isHiddenNote && !isSearchNote) {
-            const unorderedIds = new Set(await search.searchForNoteIds(`note.parents.noteId="${this.noteId}" #!archived`));
+            const query = `note.parents.noteId="${this.noteId}" #!archived`;
+            const unorderedIds = new Set(await this.froca.searchNoteIds(query, this.noteId));
             const results: string[] = [];
             for (const id of this.children) {
                 if (unorderedIds.has(id)) {
@@ -273,15 +273,25 @@ export default class FNote {
         return this.children;
     }
 
-    async getSubtreeNoteIds(includeArchived = false) {
-        const noteIds: (string | string[])[] = [];
-        for (const child of await this.getChildNotes()) {
-            if (child.isArchived && !includeArchived) continue;
+    /**
+     * Lists the descendants depth-first, each once. A saved search is listed without its results,
+     * as in `BNote.getSubtree()`: the results lie outside the subtree and can contain this note.
+     */
+    async getSubtreeNoteIds(includeArchived = false, maxDepth = -1) {
+        const noteIds = new Set<string>();
+        await this.#collectSubtreeNoteIds(noteIds, includeArchived, maxDepth);
+        return [ ...noteIds ];
+    }
 
-            noteIds.push(child.noteId);
-            noteIds.push(await child.getSubtreeNoteIds(includeArchived));
+    async #collectSubtreeNoteIds(noteIds: Set<string>, includeArchived: boolean, maxDepth: number) {
+        for (const child of await this.getChildNotes()) {
+            if ((child.isArchived && !includeArchived) || noteIds.has(child.noteId)) continue;
+
+            noteIds.add(child.noteId);
+            if (maxDepth !== 0 && child.type !== "search") {
+                await child.#collectSubtreeNoteIds(noteIds, includeArchived, maxDepth - 1);
+            }
         }
-        return noteIds.flat();
     }
 
     async getSubtreeNotes() {
@@ -294,11 +304,14 @@ export default class FNote {
     }
 
     async getAttachments() {
-        if (!this.attachments) {
-            this.attachments = await this.froca.getAttachmentsForNote(this.noteId);
-        }
+        if (this.attachments) return this.attachments;
 
-        return this.attachments;
+        this.#attachmentsLoad ??= this.froca.getAttachmentsForNote(this.noteId)
+            .then((attachments) => (this.attachments = attachments))
+            .finally(() => {
+                this.#attachmentsLoad = undefined;
+            });
+        return await this.#attachmentsLoad;
     }
 
     async getAttachmentsByRole(role: string) {
@@ -334,22 +347,12 @@ export default class FNote {
         return true;
     }
 
-    /**
-     * @param [type] - attribute type to filter
-     * @param [name] - attribute name to filter
-     * @returns all note's attributes, including inherited ones
-     */
     getOwnedAttributes(type?: AttributeType, name?: string) {
         const attrs = this.attributes.map((attributeId) => this.froca.attributes[attributeId]).filter(Boolean); // filter out nulls;
 
         return this.__filterAttrs(attrs, type, name);
     }
 
-    /**
-     * @param [type] - attribute type to filter
-     * @param [name] - attribute name to filter
-     * @returns all note's attributes, including inherited ones
-     */
     getAttributes(type?: AttributeType, name?: string) {
         return this.__filterAttrs(this.__getCachedAttributes([]), type, name);
     }
@@ -387,7 +390,7 @@ export default class FNote {
                         templateNote
                             .__getCachedAttributes(newPath)
                             // template attr is used as a marker for templates, but it's not meant to be inherited
-                            .filter((attr) => !(attr.type === "label" && (attr.name === "template" || attr.name === "workspacetemplate")))
+                            .filter((attr) => !(attr.type === "label" && (attr.name === "template" || attr.name === "workspaceTemplate")))
                     );
                 }
             }
@@ -411,38 +414,48 @@ export default class FNote {
         return this.noteId === "root";
     }
 
-    /**
-     * Gives all possible note paths leading to this note. Paths containing search note are ignored (could form cycles)
-     *
-     * @returns array of notePaths (each represented by array of noteIds constituting the particular note path)
-     */
+    /** Every path from the root to the note, up to what `MAX_PATH_STEPS` allows to walk. */
     getAllNotePaths(): string[][] {
-        if (this.noteId === "root") {
-            return [["root"]];
-        }
+        const notePaths: string[][] = [];
+        const pathToHere: string[] = [];
+        let steps = 0;
 
-        const parentNotes = this.getParentNotes().filter((note) => note.type !== "search");
+        const walk = (note: FNote) => {
+            // Clones multiply the paths: n levels of two notes, each below both notes of the level
+            // above, have 2^n.
+            if (++steps > MAX_PATH_STEPS || pathToHere.includes(note.noteId)) {
+                return;
+            }
 
-        const notePaths =
-            parentNotes.length === 1
-                ? parentNotes[0].getAllNotePaths() // optimization for the most common case
-                : parentNotes.flatMap((parentNote) => parentNote.getAllNotePaths());
-
-        for (const notePath of notePaths) {
-            notePath.push(this.noteId);
-        }
+            pathToHere.push(note.noteId);
+            if (note.noteId === "root") {
+                notePaths.push(pathToHere.slice().reverse());
+            } else {
+                for (const parentNote of note.getParentNotes()) {
+                    if (parentNote.type !== "search") {
+                        walk(parentNote);
+                    }
+                }
+            }
+            pathToHere.pop();
+        };
+        walk(this);
 
         return notePaths;
     }
 
     getSortedNotePathRecords(hoistedNoteId = "root", activeNotePath: string | null = null): NotePathRecord[] {
         const isHoistedRoot = hoistedNoteId === "root";
+        // Every ancestor in a path comes out of `froca.notes`, but the last segment is this note,
+        // which a view can still hold after `froca_updater` drops it from the cache.
+        const getPathNote = (noteId: string) =>
+            noteId === this.noteId ? this : this.froca.notes[noteId];
 
         const notePaths: NotePathRecord[] = this.getAllNotePaths().map((path) => ({
             notePath: path,
             isInHoistedSubTree: isHoistedRoot || path.includes(hoistedNoteId),
-            isArchived: path.some((noteId) => this.froca.notes[noteId].isArchived),
-            isSearch: path.some((noteId) => this.froca.notes[noteId].type === "search"),
+            isArchived: path.some((noteId) => getPathNote(noteId).isArchived),
+            isSearch: path.some((noteId) => getPathNote(noteId).type === "search"),
             isHidden: path.includes("_hidden")
         }));
 
@@ -483,32 +496,16 @@ export default class FNote {
         return notePaths;
     }
 
-    /**
-     * Returns the note path considered to be the "best"
-     *
-     * @param {string} [hoistedNoteId='root']
-     * @param {string|null} [activeNotePath=null]
-     * @return {string[]} array of noteIds constituting the particular note path
-     */
     getBestNotePath(hoistedNoteId = "root", activeNotePath: string | null = null) {
         return this.getSortedNotePathRecords(hoistedNoteId, activeNotePath)[0]?.notePath;
     }
 
-    /**
-     * Returns the note path considered to be the "best"
-     *
-     * @param {string} [hoistedNoteId='root']
-     * @return {string} serialized note path (e.g. 'root/a1h315/js725h')
-     */
     getBestNotePathString(hoistedNoteId = "root") {
         const notePath = this.getBestNotePath(hoistedNoteId);
 
         return notePath?.join("/");
     }
 
-    /**
-     * @return boolean - true if there's no non-hidden path, note is not cloned to the visible tree
-     */
     isHiddenCompletely() {
         if (this.noteId === "_hidden") {
             return true;
@@ -568,18 +565,10 @@ export default class FNote {
         }
     }
 
-    /**
-     * @param name - label name to filter
-     * @returns all note's labels (attributes with type label), including inherited ones
-     */
     getOwnedLabels(name?: string) {
         return this.getOwnedAttributes(LABEL, name);
     }
 
-    /**
-     * @param [name] - label name to filter
-     * @returns all note's labels (attributes with type label), including inherited ones
-     */
     getLabels(name: string) {
         return this.getAttributes(LABEL, name);
     }
@@ -595,7 +584,8 @@ export default class FNote {
             iconClass: iconClassLabels.length > 0 ? iconClassLabels[0].value : undefined,
             workspaceIconClass,
             isFolder: this.isFolder.bind(this),
-            getLabelValue: this.getLabelValue.bind(this)
+            getLabelValue: this.getLabelValue.bind(this),
+            pluginIcon: this.type === "plugin" ? getPluginNoteTypeIcon(this.mime) : undefined
         });
         return `tn-icon ${icon}`;
     }
@@ -627,115 +617,60 @@ export default class FNote {
         return childBranches;
     }
 
-    /**
-     * @param [name] - relation name to filter
-     * @returns all note's relations (attributes with type relation), including inherited ones
-     */
     getOwnedRelations(name: string) {
         return this.getOwnedAttributes(RELATION, name);
     }
 
-    /**
-     * @param [name] - relation name to filter
-     * @returns all note's relations (attributes with type relation), including inherited ones
-     */
     getRelations(name?: string) {
         return this.getAttributes(RELATION, name);
     }
 
-    /**
-     * @param type - attribute type (label, relation, etc.)
-     * @param name - attribute name
-     * @returns true if note has an attribute with given type and name (including inherited)
-     */
     hasAttribute(type: AttributeType, name: string) {
         const attributes = this.getAttributes();
 
         return attributes.some((attr) => attr.name === name && attr.type === type);
     }
 
-    /**
-     * @param type - attribute type (label, relation, etc.)
-     * @param name - attribute name
-     * @returns true if note has an attribute with given type and name (including inherited)
-     */
     hasOwnedAttribute(type: AttributeType, name: string) {
         return !!this.getOwnedAttribute(type, name);
     }
 
-    /**
-     * @param type - attribute type (label, relation, etc.)
-     * @param name - attribute name
-     * @returns attribute of the given type and name. If there are more such attributes, first is returned. Returns null if there's no such attribute belonging to this note.
-     */
     getOwnedAttribute(type: AttributeType, name: string) {
         const attributes = this.getOwnedAttributes();
 
         return attributes.find((attr) => attr.name === name && attr.type === type);
     }
 
-    /**
-     * @param type - attribute type (label, relation, etc.)
-     * @param name - attribute name
-     * @returns attribute of the given type and name. If there are more such attributes, first is returned. Returns null if there's no such attribute belonging to this note.
-     */
     getAttribute(type: AttributeType, name: string) {
         const attributes = this.getAttributes();
 
         return attributes.find((attr) => attr.name === name && attr.type === type);
     }
 
-    /**
-     * @param type - attribute type (label, relation, etc.)
-     * @param name - attribute name
-     * @returns attribute value of the given type and name or null if no such attribute exists.
-     */
     getOwnedAttributeValue(type: AttributeType, name: string) {
         const attr = this.getOwnedAttribute(type, name);
 
         return attr ? attr.value : null;
     }
 
-    /**
-     * @param type - attribute type (label, relation, etc.)
-     * @param name - attribute name
-     * @returns attribute value of the given type and name or null if no such attribute exists.
-     */
     getAttributeValue(type: AttributeType, name: string) {
         const attr = this.getAttribute(type, name);
 
         return attr ? attr.value : null;
     }
 
-    /**
-     * @param name - label name
-     * @returns true if label exists (excluding inherited)
-     */
     hasOwnedLabel(name: string) {
         return this.hasOwnedAttribute(LABEL, name);
     }
 
-    /**
-     * @param name - label name
-     * @returns true if label exists (including inherited)
-     */
     hasLabel(name: string) {
         return this.hasAttribute(LABEL, name);
     }
 
-    /**
-     * Returns `true` if the note has a label with the given name (same as {@link hasOwnedLabel}), or it has a label with the `disabled:` prefix (for example due to a safe import).
-     * @param name the name of the label to look for.
-     * @returns `true` if the label exists, or its version with the `disabled:` prefix.
-     */
     hasLabelOrDisabled(name: string) {
         return this.hasLabel(name) || this.hasLabel(`disabled:${name}`);
     }
 
-    /**
-     * @param name - label name
-     * @returns true if label exists (including inherited) and does not have "false" value.
-     */
     isLabelTruthy(name: string) {
         const label = this.getLabel(name);
 
@@ -746,66 +681,34 @@ export default class FNote {
         return label && label.value !== "false";
     }
 
-    /**
-     * @param name - relation name
-     * @returns true if relation exists (excluding inherited)
-     */
     hasOwnedRelation(name: string) {
         return this.hasOwnedAttribute(RELATION, name);
     }
 
-    /**
-     * @param name - relation name
-     * @returns true if relation exists (including inherited)
-     */
     hasRelation(name: string) {
         return this.hasAttribute(RELATION, name);
     }
 
-    /**
-     * @param name - label name
-     * @returns label if it exists, null otherwise
-     */
     getOwnedLabel(name: string) {
         return this.getOwnedAttribute(LABEL, name);
     }
 
-    /**
-     * @param name - label name
-     * @returns label if it exists, null otherwise
-     */
     getLabel(name: string) {
         return this.getAttribute(LABEL, name);
     }
 
-    /**
-     * @param name - relation name
-     * @returns relation if it exists, null otherwise
-     */
     getOwnedRelation(name: string) {
         return this.getOwnedAttribute(RELATION, name);
     }
 
-    /**
-     * @param name - relation name
-     * @returns relation if it exists, null otherwise
-     */
     getRelation(name: string) {
         return this.getAttribute(RELATION, name);
     }
 
-    /**
-     * @param name - label name
-     * @returns label value if label exists, null otherwise
-     */
     getOwnedLabelValue(name: string) {
         return this.getOwnedAttributeValue(LABEL, name);
     }
 
-    /**
-     * @param name - label name
-     * @returns label value if label exists, null otherwise
-     */
     getLabelValue(name: string) {
         return this.getAttributeValue(LABEL, name);
     }
@@ -820,35 +723,20 @@ export default class FNote {
 
     }
 
-    /**
-     * @param name - relation name
-     * @returns relation value if relation exists, null otherwise
-     */
     getOwnedRelationValue(name: string) {
         return this.getOwnedAttributeValue(RELATION, name);
     }
 
-    /**
-     * @param name - relation name
-     * @returns relation value if relation exists, null otherwise
-     */
     getRelationValue(name: string) {
         return this.getAttributeValue(RELATION, name);
     }
 
-    /**
-     * @param name
-     * @returns target note of the relation or null (if target is empty or note was not found)
-     */
     async getRelationTarget(name: string) {
         const targets = await this.getRelationTargets(name);
 
         return targets.length > 0 ? targets[0] : null;
     }
 
-    /**
-     * @param [name] - relation name to filter
-     */
     async getRelationTargets(name: string) {
         const relations = this.getRelations(name);
         const targets: (FNote | null)[] = [];
@@ -964,15 +852,6 @@ export default class FNote {
         return promotedAttrs;
     }
 
-    /**
-     * The attribute definitions that apply to this note, at most one per defined name.
-     *
-     * A definition can reach a note from several places at once — its own, an ancestor's, a
-     * template's — and the nearest one wins: a note redefining `label:status` describes it for
-     * itself rather than gaining a second field beside the one it inherited. `getAttributes()`
-     * already lists owned attributes before inherited ones and inherited before templated ones, at
-     * every level, so keeping the first of each name is keeping the nearest.
-     */
     getAttributeDefinitions() {
         const definitions: FAttribute[] = [];
         const seenNames = new Set<string>();
@@ -1024,30 +903,18 @@ export default class FNote {
         return this.noteId === "_hidden" || this.hasAncestor("_hidden");
     }
 
-    /**
-     * @deprecated NOOP
-     */
     invalidateAttributeCache() {}
 
-    /**
-     * Get relations which target this note
-     */
     getTargetRelations() {
         return this.targetRelations.map((attributeId) => this.froca.attributes[attributeId]);
     }
 
-    /**
-     * Get relations which target this note
-     */
     async getTargetRelationSourceNotes() {
         const targetRelations = this.getTargetRelations();
 
         return await this.froca.getNotes(targetRelations.map((tr) => tr.noteId));
     }
 
-    /**
-     * @deprecated use getBlob() instead
-     */
     async getNoteComplement() {
         return this.getBlob();
     }
@@ -1082,7 +949,6 @@ export default class FNote {
         return labels.length > 0 ? labels[0].value : "";
     }
 
-    /** @returns true if this note is JavaScript (code or file) */
     isJavaScript() {
         return (
             (this.type === "code" || this.type === "file" || this.type === "launcher") &&
@@ -1094,12 +960,10 @@ export default class FNote {
         return (this.type === "code" && this.mime === "text/jsx");
     }
 
-    /** @returns true if this note is HTML */
     isHtml() {
         return (this.type === "code" || this.type === "file" || this.type === "render") && this.mime === "text/html";
     }
 
-    /** @returns JS script environment - either "frontend" or "backend" */
     getScriptEnv() {
         if (this.isHtml() || (this.isJavaScript() && this.mime.endsWith("env=frontend")) || this.isJsx()) {
             return "frontend";
@@ -1116,12 +980,6 @@ export default class FNote {
         return null;
     }
 
-    /**
-     * Executes this {@link FNote} as a front-end or back-end script.
-     *
-     * @throws an {@link Error} if the note has an incorrect note type or MIME for execution.
-     * @returns a promise that resolves when the script has been run. Additionally, for front-end notes, the promise will contain the value that is returned by the script.
-     */
     async executeScript() {
         if (!(this.isJavaScript() || this.isJsx())) {
             throw new Error(`Note ${this.noteId} is of type ${this.type} and mime ${this.mime} and thus cannot be executed`);
@@ -1130,9 +988,11 @@ export default class FNote {
         const env = this.getScriptEnv();
 
         if (env === "frontend") {
+            const { default: bundleService } = await import("../services/bundle.js");
             return await bundleService.getAndExecuteBundle(this.noteId);
         } else if (env === "backend") {
-            await server.post(`script/run/${this.noteId}`);
+            const { runBackendScript } = await import("../services/backend_scripting.js");
+            await runBackendScript(this.noteId);
         } else {
             throw new Error(`Unrecognized env type ${env} for note ${this.noteId}`);
         }
@@ -1175,7 +1035,12 @@ export default class FNote {
     }
 
     isMarkdown() {
-        return this.type === "code" && (this.mime === "text/markdown" || this.mime === "text/x-markdown" || this.mime === "text/x-gfm");
+        return this.type === "code" && isMarkdownMime(this.mime);
+    }
+
+    /** Whether the note is a handwriting note, which is a `code` note of a media type of its own. */
+    isHandwriting() {
+        return isHandwritingNote(this.type, this.mime);
     }
 
     isIconPack() {
@@ -1193,9 +1058,6 @@ export default class FNote {
         return this.mime === "image/svg+xml";
     }
 
-    /**
-     * Provides note's date metadata.
-     */
     async getMetadata() {
         return await server.get<NoteMetaData>(`notes/${this.noteId}/metadata`);
     }

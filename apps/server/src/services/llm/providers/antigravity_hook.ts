@@ -17,7 +17,7 @@
 import { existsSync, mkdirSync, realpathSync, writeFileSync } from "fs";
 import path from "path";
 
-import { findOnPath } from "./binary_lookup.js";
+import { stringsIn } from "./acp_hook.js";
 
 export interface AntigravityHookDecision {
     decision: "allow" | "ask" | "deny";
@@ -37,14 +37,16 @@ const DENY_REASON = "Trilium does not allow access to this location. Use Trilium
 
 /** How long the server waits for the hook, in seconds; `curl` gives up first. */
 const HOOK_TIMEOUT_S = 10;
-const CURL_MAX_TIME_S = 8;
 
 /**
- * The answer to one `PreToolUse` call. `deny` when any path in the call's
- * arguments reaches `<home>/antigravity-acp` other than its `brain/` folder,
- * or a folder that contains it. Otherwise `allow` for the read tools and
- * `ask` for the rest: `ask` leaves a tool to the server's permission flow, so
- * the shell and file edits still reach {@link decideAntigravityPermission}.
+ * Answers one `PreToolUse` call. A read tool is decided by location: `allow`
+ * when every path in its arguments lies inside the agent cwd or the `brain/`
+ * folder of `<home>/antigravity-acp`, and `deny` otherwise, also for a value
+ * that the server could resolve to another location than this hook does. Any
+ * other tool is `deny` when a path reaches
+ * `<home>/antigravity-acp` other than `brain/`, or a folder that contains it,
+ * and `ask` otherwise: `ask` leaves it to the server's permission flow, so the
+ * shell and file edits still reach {@link decideAntigravityPermission}.
  * `allow` cannot widen the server's own confinement.
  *
  * `brain/` stays readable because the agent reads the note tools'
@@ -60,14 +62,35 @@ export function decideAntigravityToolCall(
 
     const privateDir = realpath(path.join(dirs.home, "antigravity-acp"));
     const brainDir = path.join(privateDir, "brain");
-    const reached = stringsIn(toolCall?.args)
+    const workspace = realpath(dirs.workspace);
+    const values = stringsIn(toolCall?.args);
+    const reached = values
         .filter(looksLikePath)
         .map(candidate => realpath(path.resolve(dirs.workspace, candidate)));
     const isInside = (child: string, parent: string) => isInsideOn(platform, child, parent);
+
+    if (name && READ_TOOLS.has(name)) {
+        const isPlaced = !values.some(isUnplaceable)
+            && reached.every(candidate =>
+                isInside(candidate, workspace) || isInside(candidate, brainDir));
+        return isPlaced ? { decision: "allow" } : { decision: "deny", reason: DENY_REASON };
+    }
+
     if (reached.some(candidate => (isInside(candidate, privateDir) && !isInside(candidate, brainDir)) || isInside(privateDir, candidate))) {
         return { decision: "deny", reason: DENY_REASON };
     }
-    return { decision: name && READ_TOOLS.has(name) ? "allow" : "ask" };
+    return { decision: "ask" };
+}
+
+/**
+ * Whether the server could resolve a value to another location than the hook does: a home (`~/`), a
+ * variable (`$HOME`, `${HOME}`, `%USERPROFILE%`) or a scheme (`file:`).
+ */
+function isUnplaceable(value: string): boolean {
+    return value.startsWith("~")
+        || /\$\{?[A-Za-z_]/.test(value)
+        || /%[^%\s]+%/.test(value)
+        || /^(file:|[A-Za-z][A-Za-z\d+.-]+:\/)/i.test(value);
 }
 
 /** Write the hook to `<home>/config/hooks.json`, replacing what an earlier run wrote. */
@@ -80,61 +103,6 @@ export function writeAntigravityHooks(home: string, command: string): void {
         }
     };
     writeFileSync(path.join(configDir, "hooks.json"), JSON.stringify(hooks, null, 2));
-}
-
-/**
- * The hook command: `curl` posts the call (the hook's stdin) to Trilium and
- * prints the decision. `--fail` turns an error response into a failed hook,
- * which the server treats as a denial. `--noproxy` keeps an `HTTP_PROXY`
- * from routing the loopback request away from Trilium. The server runs it
- * with `sh -c`, or `cmd /c` on Windows; the URL holds no character either
- * shell reads.
- */
-export function buildHookCommand(curl: string, hookUrl: string): string {
-    if (curl.includes("\"")) {
-        throw new Error(`Cannot quote the path of curl for the Antigravity hook: ${curl}`);
-    }
-    return `"${curl}" --silent --show-error --fail --noproxy 127.0.0.1 --max-time ${CURL_MAX_TIME_S} --data-binary @- ${hookUrl}`;
-}
-
-/** The in-flight or successful lookup; a failed one is forgotten so a later install is found. */
-let cachedCurl: Promise<string> | undefined;
-
-/** The absolute path of `curl`, which the hook runs. The path makes it independent of the server's PATH. */
-export function resolveCurlPath(): Promise<string> {
-    if (!cachedCurl) {
-        cachedCurl = findCurl().catch((err: unknown) => {
-            cachedCurl = undefined;
-            throw err;
-        });
-    }
-    return cachedCurl;
-}
-
-/** For tests: forget the found `curl`. */
-export function resetCurlCache(): void {
-    cachedCurl = undefined;
-}
-
-async function findCurl(): Promise<string> {
-    const curl = await findOnPath("curl");
-    if (!curl) {
-        throw new Error("Google Antigravity needs curl, which Trilium uses to control the agent's file access, and curl was not found. Install curl (it ships with Windows 10 and later and with macOS) and make sure it is on PATH.");
-    }
-    return curl;
-}
-
-function stringsIn(value: unknown): string[] {
-    if (typeof value === "string") {
-        return [ value ];
-    }
-    if (Array.isArray(value)) {
-        return value.flatMap(stringsIn);
-    }
-    if (value && typeof value === "object") {
-        return Object.values(value).flatMap(stringsIn);
-    }
-    return [];
 }
 
 function looksLikePath(value: string): boolean {

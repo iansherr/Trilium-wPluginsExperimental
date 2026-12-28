@@ -4,9 +4,11 @@ import SAttribute from "../share/shaca/entities/sattribute.js";
 import SBranch from "../share/shaca/entities/sbranch.js";
 import SNote from "../share/shaca/entities/snote.js";
 import shaca from "../share/shaca/shaca.js";
+import { getShareProvider, initShare, type ShareSql } from "../share/share_provider.js";
 
 type AttributeDefinitions = { [key in `#${string}`]: string; };
 type RelationDefinitions = { [key in `~${string}`]: string; };
+type ShareSqlStub = { [key in keyof ShareSql]?: (query: string, params: string[]) => unknown; };
 
 interface AttachementDefinition {
     id?: string;
@@ -20,7 +22,7 @@ interface NoteDefinition extends AttributeDefinitions, RelationDefinitions {
     title?: string;
     type?: string;
     mime?: string;
-    content?: string | Buffer<ArrayBufferLike>;
+    content?: string | Uint8Array;
     children?: NoteDefinition[];
     attachments?: AttachementDefinition[];
     isProtected?: boolean;
@@ -67,10 +69,7 @@ export function buildShareNote(noteDef: NoteDefinition) {
     // Handle content: an explicitly empty content is still a content, as note types that keep
     // everything in their attributes (web view) have nothing else to return.
     if (noteDef.content !== undefined) {
-        note.getContent = () => {
-            if (noteDef.isProtected) return undefined;
-            return noteDef.content;
-        };
+        Object.assign(note, { readBlob: () => noteDef.content });
     }
 
     // Handle attachments.
@@ -136,12 +135,22 @@ export function buildShareNote(noteDef: NoteDefinition) {
             ]);
         }
 
-        if (!attribute) {
-            continue;
+        if (attribute) {
+            position++;
         }
-
-        shaca.attributes[attributeId] = attribute;
-        position++;
     }
     return note;
+}
+
+/**
+ * Registers a share provider whose `sql` answers with the given accessors and keeps the rest of the
+ * registered provider.
+ *
+ * @returns a function that registers the previous provider again.
+ */
+export function stubShareSql(sql: ShareSqlStub) {
+    const original = getShareProvider();
+    initShare({ ...original, sql: { ...original.sql, ...sql } as ShareSql });
+
+    return () => initShare(original);
 }

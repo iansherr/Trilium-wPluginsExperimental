@@ -1,4 +1,13 @@
-import type { BranchRow, EtapiTokenRow, NoteRow, OptionRow } from "@triliumnext/commons";
+import type {
+    BranchRow,
+    EtapiTokenRow,
+    NoteRow,
+    NotificationChannelRecordRow,
+    NotificationMarkRow,
+    NotificationPrivateTextRow,
+    NotificationRow,
+    OptionRow
+} from "@triliumnext/commons";
 import eventService from "../services/events";
 
 import entityConstructor from "../becca/entity_constructor.js";
@@ -11,9 +20,20 @@ import BAttribute from "./entities/battribute.js";
 import BBranch from "./entities/bbranch.js";
 import BEtapiToken from "./entities/betapi_token.js";
 import BNote from "./entities/bnote.js";
+import BNotification from "./entities/bnotification.js";
+import BNotificationChannelRecord from "./entities/bnotification_channel_record.js";
+import BNotificationMark from "./entities/bnotification_mark.js";
+import BNotificationPrivateText from "./entities/bnotification_private_text.js";
 import BOption from "./entities/boption.js";
 import { getSql } from "../services/sql";
-import { getContext } from "../services/context.js";
+import {
+    getAndClearEntityChangeIds,
+    getContext,
+    setEntityChangeIds
+} from "../services/context.js";
+import entityChangesService from "../services/entity_changes.js";
+import dateUtils from "../services/utils/date.js";
+import { getVirtualNoteProviders, type VirtualNoteProvider, type VirtualSubtreeItem } from "../services/virtual_notes.js";
 
 export const beccaLoaded = new Promise<void>(async (res, rej) => {
     // We have to import async since options init requires keyboard actions which require translations.
@@ -67,7 +87,14 @@ function load() {
             new BEtapiToken(row);
         }
 
+        // The JS migrations before version 248 load becca before these tables exist.
+        if (sql.getValue(/*sql*/`SELECT 1 FROM sqlite_master
+                WHERE type = 'table' AND name = 'notifications'`)) {
+            loadNotifications();
+        }
     });
+
+    injectVirtualSubtrees();
 
     for (const noteId in becca.notes) {
         becca.notes[noteId].sortParents();
@@ -76,6 +103,27 @@ function load() {
     becca.loaded = true;
 
     getLog().info(`Becca (note cache) load took ${Date.now() - start}ms`);
+}
+
+function loadNotifications() {
+    const sql = getSql();
+    for (const row of sql.getRows<NotificationRow>(/*sql*/`SELECT * FROM notifications`)) {
+        new BNotification(row);
+    }
+
+    for (const row of sql.getRows<NotificationMarkRow>(/*sql*/`SELECT * FROM notification_marks`)) {
+        new BNotificationMark(row);
+    }
+
+    for (const row of sql.getRows<NotificationPrivateTextRow>(
+        /*sql*/`SELECT * FROM notification_private_texts`)) {
+        new BNotificationPrivateText(row);
+    }
+
+    for (const row of sql.getRows<NotificationChannelRecordRow>(
+        /*sql*/`SELECT * FROM notification_channel_records`)) {
+        new BNotificationChannelRecord(row);
+    }
 }
 
 // The order each entity's update() destructures its row in. None of these columns holds a
@@ -91,18 +139,217 @@ const ATTRIBUTE_COLUMNS = [
     "attributeId", "noteId", "type", "name", "value", "isInheritable", "position", "utcDateModified"
 ];
 
+/**
+ * Builds the becca entities of every registered virtual note provider (see
+ * `services/virtual_notes.ts`). Runs on every load, after the persisted entities: virtual
+ * entities live only in becca, so a full reload (e.g. `becca_loader.reload()`) both refreshes
+ * them and is the way to pick up provider-side changes.
+ */
+function injectVirtualSubtrees() {
+    const log = getLog();
+    let injectedAny = false;
+
+    for (const provider of getVirtualNoteProviders()) {
+        if (!(provider.parentNoteId in becca.notes)) {
+            // E.g. the first load during initial database creation, which happens before the
+            // hidden subtree exists; the post-dbReady load will inject.
+            log.info(`Virtual note provider '${provider.namespace}': anchor note '${provider.parentNoteId}' not present, skipping injection.`);
+            continue;
+        }
+
+        try {
+            const subtree = provider.getSubtree();
+            validateVirtualSubtree(provider, subtree);
+
+            // Sort the injected roots after the anchor's persisted children so their
+            // notePositions don't collide.
+            const basePosition = becca.notes[provider.parentNoteId]
+                .getChildBranches()
+                .reduce((max, childBranch) => Math.max(max, childBranch?.notePosition ?? 0), 0);
+
+            // Set before injecting: should injection throw mid-subtree, the already-injected
+            // notes still need the target-relation backfill below.
+            injectedAny = true;
+
+            for (const [index, item] of subtree.entries()) {
+                injectVirtualItem(provider, provider.parentNoteId, item, basePosition + (index + 1) * 10);
+            }
+        } catch (e) {
+            // A broken provider must never take down the becca load.
+            log.error(`Virtual note provider '${provider.namespace}' failed, skipping: ${e instanceof Error ? (e.stack ?? e.message) : String(e)}`);
+        }
+    }
+
+    if (injectedAny) {
+        backfillVirtualTargetRelations();
+    }
+}
+
+function validateVirtualSubtree(provider: VirtualNoteProvider, items: VirtualSubtreeItem[]) {
+    // Repeated IDs are deliberately allowed: an ID appearing in several places is a clone
+    // (multiple placements of one note), which e.g. the User Guide meta makes use of.
+    for (const item of items) {
+        if (!item.id.startsWith(provider.namespace)) {
+            throw new Error(`Item '${item.id}' is outside the provider's namespace '${provider.namespace}'.`);
+        }
+
+        validateVirtualSubtree(provider, item.children ?? []);
+    }
+}
+
+function injectVirtualItem(provider: VirtualNoteProvider, parentNoteId: string, item: VirtualSubtreeItem, defaultPosition: number) {
+    let note = becca.notes[item.id];
+
+    if (note && !note.isVirtual && note.type !== undefined) {
+        // A persisted note still occupies this ID (e.g. rows predating the migration that
+        // removed the persisted variant of this subtree). Persisted data wins to avoid
+        // corrupting it; the conflict is surfaced instead of silently overridden.
+        getLog().error(`Virtual note provider '${provider.namespace}': a persisted note '${item.id}' already exists, skipping injection of this item and its children.`);
+        return;
+    }
+
+    // An already-virtual note means this is a repeated placement (a clone within the virtual
+    // subtree): the first occurrence defined the note and its attributes, this one only
+    // contributes an additional branch.
+    const isCloneOccurrence = !!note?.isVirtual;
+
+    if (!isCloneOccurrence) {
+        const noteRow: Partial<NoteRow> = {
+            noteId: item.id,
+            title: item.title,
+            type: item.type,
+            mime: item.mime ?? (item.type === "text" ? "text/html" : ""),
+            isProtected: false,
+            dateCreated: dateUtils.localNowDateTime(),
+            dateModified: dateUtils.localNowDateTime(),
+            utcDateCreated: dateUtils.utcNowDateTime(),
+            utcDateModified: dateUtils.utcNowDateTime()
+        };
+
+        if (note) {
+            // Skeleton created by a forward reference (e.g. a persisted branch or relation
+            // loaded before this virtual note existed) — fill it in place so those links
+            // survive.
+            note.updateFromRow(noteRow);
+        } else {
+            note = new BNote(noteRow);
+        }
+
+        note.isVirtual = true;
+    }
+
+    const branchId = `${parentNoteId}_${item.id}`;
+
+    if (!becca.branches[branchId]) {
+        const branch = new BBranch({
+            branchId,
+            noteId: item.id,
+            parentNoteId,
+            prefix: null,
+            notePosition: item.notePosition ?? defaultPosition,
+            isExpanded: !!item.isExpanded
+        });
+        branch.isVirtual = true;
+    }
+
+    const attributeDefs = isCloneOccurrence ? [] : [...(item.attributes ?? [])];
+
+    if (!isCloneOccurrence && item.icon) {
+        attributeDefs.push({ type: "label", name: "iconClass", value: `bx ${item.icon}` });
+    }
+
+    for (const [index, def] of attributeDefs.entries()) {
+        // Deterministic ID, unique thanks to the note-ID prefix; the counter suffix
+        // disambiguates multiple same-named attributes on one note, probing until free so
+        // pathological names (e.g. "x" colliding with an explicit "x_1") cannot overwrite.
+        const baseAttributeId = `v_${item.id}_${def.type.charAt(0)}${def.name}`;
+        let attributeId = baseAttributeId;
+        for (let suffix = 1; becca.attributes[attributeId]; suffix++) {
+            attributeId = `${baseAttributeId}_${suffix}`;
+        }
+
+        const attribute = new BAttribute({
+            attributeId,
+            noteId: item.id,
+            type: def.type,
+            name: def.name,
+            value: def.value ?? "",
+            isInheritable: !!def.isInheritable,
+            position: (index + 1) * 10
+        });
+        attribute.isVirtual = true;
+    }
+
+    for (const [index, child] of (item.children ?? []).entries()) {
+        injectVirtualItem(provider, item.id, child, (index + 1) * 10);
+    }
+}
+
+/**
+ * Relations pointing into a virtual namespace load before the virtual notes exist, so their
+ * target-relation backlinks could not be established in `BAttribute.init()` — including
+ * relations between virtual notes when the target comes later in the subtree. One pass after
+ * injection fixes both.
+ */
+function backfillVirtualTargetRelations() {
+    for (const attributeId in becca.attributes) {
+        const attribute = becca.attributes[attributeId];
+
+        if (attribute.type !== "relation" || !attribute.value) {
+            continue;
+        }
+
+        const targetNote = becca.notes[attribute.value];
+
+        if (targetNote?.isVirtual && !targetNote.targetRelations.includes(attribute)) {
+            targetNote.targetRelations.push(attribute);
+        }
+    }
+}
+
 function reload(reason: string) {
     load();
+    eventService.emit(eventService.BECCA_RELOADED);
 
-    ws.reloadFrontend(reason || "becca reloaded");
+    ws.reloadFroca(reason || "becca reloaded");
 }
+
+/**
+ * Mends what a rolled-back transaction or savepoint left in memory. Of the entity changes that the
+ * context keeps for the clients, only those whose rows are still in the database stay, in their
+ * order. Becca loads again when the context had an entity change or when `isReloadForced` is set,
+ * since a write changes Becca before it records its change. Then the highest entity change ID is
+ * read again.
+ */
+function recoverFromRollback({ isReloadForced = false }: { isReloadForced?: boolean } = {}) {
+    const entityChangeIds: number[] = getAndClearEntityChangeIds();
+    if (entityChangeIds.length > 0) {
+        const stored = new Set(getSql()
+            .getManyRows<{ id: number }>("SELECT id FROM entity_changes WHERE id IN (???)",
+                entityChangeIds)
+            .map(({ id }) => id));
+        setEntityChangeIds(entityChangeIds.filter((id) => stored.has(id)));
+    }
+
+    if (entityChangeIds.length > 0 || isReloadForced) {
+        getLog().info("Transaction rollback dirtied the becca, forcing reload.");
+        load();
+    }
+    entityChangesService.recalculateMaxEntityChangeId();
+}
+
+/** The entities that becca caches, which a synced row updates at once. */
+const BECCA_SYNCED_ENTITIES = new Set([
+    "notes", "branches", "attributes", "etapi_tokens", "options", "notifications",
+    "notification_marks", "notification_private_texts", "notification_channel_records"
+]);
 
 eventService.subscribeBeccaLoader([eventService.ENTITY_CHANGE_SYNCED], ({ entityName, entityRow }) => {
     if (!becca.loaded) {
         return;
     }
 
-    if (["notes", "branches", "attributes", "etapi_tokens", "options"].includes(entityName)) {
+    if (BECCA_SYNCED_ENTITIES.has(entityName)) {
         const EntityClass = entityConstructor.getEntityFromEntityName(entityName);
         const primaryKeyName = EntityClass.primaryKeyName;
 
@@ -160,6 +407,8 @@ eventService.subscribeBeccaLoader([eventService.ENTITY_DELETED, eventService.ENT
         attributeDeleted(entityId);
     } else if (entityName === "etapi_tokens") {
         etapiTokenDeleted(entityId);
+    } else if (entityName === "notifications") {
+        becca.removeNotification(entityId);
     }
 });
 
@@ -195,9 +444,7 @@ function branchDeleted(branchId: string) {
     }
 
     delete becca.childParentToBranch[`${branch.noteId}-${branch.parentNoteId}`];
-    if (branch.branchId) {
-        delete becca.branches[branch.branchId];
-    }
+    delete becca.branches[branchId];
 
     dropOrphanedSkeleton(childNote);
     dropOrphanedSkeleton(parentNote);
@@ -276,9 +523,7 @@ function attributeDeleted(attributeId: string) {
 
     const key = `${attribute.type}-${attribute.name.toLowerCase()}`;
 
-    if (key in becca.attributeIndex) {
-        becca.attributeIndex[key] = becca.attributeIndex[key].filter((attr) => attr.attributeId !== attribute.attributeId);
-    }
+    becca.attributeIndex[key]?.delete(attribute);
 
     dropOrphanedSkeleton(note);
 }
@@ -325,10 +570,14 @@ eventService.subscribeBeccaLoader(eventService.ENTER_PROTECTED_SESSION, () => {
 
 eventService.subscribeBeccaLoader(eventService.LEAVE_PROTECTED_SESSION, load);
 
-export { load, reload };
+eventService.subscribeBeccaLoader(eventService.WRITE_ROLLED_BACK, () =>
+    recoverFromRollback({ isReloadForced: true }));
+
+export { load, recoverFromRollback, reload };
 
 export default {
     load,
     reload,
+    recoverFromRollback,
     beccaLoaded
 };

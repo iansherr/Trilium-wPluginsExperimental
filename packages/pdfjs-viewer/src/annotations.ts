@@ -69,14 +69,6 @@ function resolveTypeName(ann: Record<string, any>): string {
 
 export async function setupPdfAnnotations() {
     await extractAndSendAnnotations();
-
-    window.addEventListener("message", (event) => {
-        if (event.origin !== window.location.origin) return;
-
-        if (event.data?.type === "trilium-scroll-to-annotation") {
-            scrollToAnnotation(event.data.annotationId, event.data.pageNumber);
-        }
-    });
 }
 
 /**
@@ -217,50 +209,9 @@ function sendAnnotations(annotations: PdfAnnotationInfo[]) {
         type: "pdfjs-viewer-annotations",
         annotations,
         ntxId: window.TRILIUM_NTX_ID,
-        noteId: window.TRILIUM_NOTE_ID
+        noteId: window.TRILIUM_NOTE_ID,
+        loadToken: window.TRILIUM_LOAD_TOKEN
     } satisfies PdfViewerAnnotationsMessage, window.location.origin);
-}
-
-function scrollToAnnotation(annotationId: string, pageNumber: number) {
-    const app = window.PDFViewerApplication;
-    const container = app.pdfViewer.container as HTMLElement;
-
-    function scrollToEl(el: Element) {
-        const containerRect = container.getBoundingClientRect();
-        const elRect = el.getBoundingClientRect();
-        const offsetTop = elRect.top - containerRect.top + container.scrollTop;
-        container.scrollTo({
-            top: offsetTop - container.clientHeight / 2 + elRect.height / 2,
-            behavior: "smooth"
-        });
-    }
-
-    // An annotation the document holds renders with its id in an attribute; one that so far
-    // exists only in the editor renders as an element carrying the editor id directly.
-    function findRendered() {
-        return document.querySelector(`[data-annotation-id="${CSS.escape(annotationId)}"]`)
-            ?? document.getElementById(annotationId);
-    }
-
-    // Try to find the element directly (nearby pages are pre-rendered)
-    const el = findRendered();
-    if (el) {
-        scrollToEl(el);
-        return;
-    }
-
-    // Element not in DOM yet — jump to the page and wait for it to render
-    app.pdfViewer.currentPageNumber = pageNumber;
-    const observer = new MutationObserver(() => {
-        const el = findRendered();
-        if (el) {
-            observer.disconnect();
-            scrollToEl(el);
-        }
-    });
-    observer.observe(document.getElementById("viewer")!, { childList: true, subtree: true });
-    // Clean up if annotation never appears
-    setTimeout(() => observer.disconnect(), 3000);
 }
 
 export function rgbToHex(rgb: Uint8ClampedArray | Record<number, number> | number[]): string {

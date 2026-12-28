@@ -1,171 +1,47 @@
 import "./global_menu.css";
 
-import { KeyboardActionNames } from "@triliumnext/commons";
-import { ComponentChildren, RefObject } from "preact";
-import { useContext, useEffect, useRef, useState } from "preact/hooks";
+import type { Tooltip } from "bootstrap";
+import { RefObject } from "preact";
+import { useRef } from "preact/hooks";
 
-import { CommandNames } from "../../components/app_context";
-import Component from "../../components/component";
-import { ExperimentalFeature, ExperimentalFeatureId, getAvailableExperimentalFeatures, isExperimentalFeatureEnabled, toggleExperimentalFeature } from "../../services/experimental_features";
 import { t } from "../../services/i18n";
-import utils, { isElectron, isMobile, isStandalone, reloadFrontendApp } from "../../services/utils";
 import Dropdown from "../react/Dropdown";
-import { FormDropdownDivider, FormDropdownSubmenu, FormListHeader, FormListItem } from "../react/FormList";
-import { useStaticTooltip, useStaticTooltipWithKeyboardShortcut, useTriliumOption, useTriliumOptionBool } from "../react/hooks";
-import KeyboardShortcut from "../react/KeyboardShortcut";
-import { ParentComponent } from "../react/react_utils";
-
-interface MenuItemProps<T> {
-    icon: string,
-    text: ComponentChildren,
-    title?: string,
-    command: T,
-    disabled?: boolean
-    active?: boolean;
-    outsideChildren?: ComponentChildren;
-}
+import { useStaticTooltip } from "../react/hooks/tooltip";
+import { preloadLazyModule, useLazyModule } from "../react/LazyComponent";
 
 export default function GlobalMenu({ isHorizontalLayout }: { isHorizontalLayout: boolean }) {
-    const isVerticalLayout = !isHorizontalLayout;
-    const parentComponent = useContext(ParentComponent);
-    const { isUpdateAvailable, latestVersion } = useTriliumUpdateStatus();
     const logoRef = useRef<SVGSVGElement>(null);
-    useStaticTooltip(logoRef);
+    useStaticTooltip(logoRef, LOGO_TOOLTIP);
 
     return (
         <Dropdown
             className="global-menu"
             buttonClassName={`global-menu-button ${isHorizontalLayout ? "bx bx-menu" : ""}`} noSelectButtonStyle iconAction hideToggleArrow
-            text={<>
-                {isVerticalLayout && <VerticalLayoutIcon logoRef={logoRef} />}
-                {isUpdateAvailable && <div class="global-menu-button-update-available">
-                    <span className="bx bxs-down-arrow-alt global-menu-button-update-available-button" title={t("update_available.update_available")} />
-                </div>}
-            </>}
-            noDropdownListStyle
+            text={isHorizontalLayout ? undefined : <VerticalLayoutIcon logoRef={logoRef} />}
             mobileBackdrop
+            buttonProps={PRELOAD_ITEMS_PROPS}
         >
-            {isMobile() && <>
-                <MenuItem command="searchNotes" icon="bx bx-search" text={t("global_menu.search_notes")} />
-                <MenuItem command="showRecentChanges" icon="bx bx-history" text={t("recent_changes.title")} />
-                <FormDropdownDivider />
-            </>}
-
-            <MenuItem command="openNewWindow" icon="bx bx-window-open" text={t("global_menu.open_new_window")} />
-            <MenuItem command="showShareSubtree" icon="bx bx-share-alt" text={t("global_menu.show_shared_notes_subtree")} />
-            <MenuItem command="showDeletedNotes" icon="bx bx-trash-alt" text={t("global_menu.show_deleted_notes")} />
-            <KeyboardActionMenuItem command="showSpaceUsage" icon="bx bx-pie-chart-alt-2" text={t("global_menu.show_space_usage")} />
-            <FormDropdownDivider />
-
-            <ZoomControls parentComponent={parentComponent} />
-            <ToggleWindowOnTop />
-            <KeyboardActionMenuItem command="toggleZenMode" icon="bx bxs-yin-yang" text={t("global_menu.toggle-zen-mode")} />
-            <FormDropdownDivider />
-
-            <SwitchToOptions />
-            <MenuItem command="showLaunchBarSubtree" icon={`bx ${isMobile() ? "bx-mobile" : "bx-sidebar"}`} text={t("global_menu.configure_launchbar")} />
-            <AdvancedMenu dropStart={!isVerticalLayout} />
-            <MenuItem command="showOptions" icon="bx bx-cog" text={t("global_menu.options")} />
-            <FormDropdownDivider />
-
-            <KeyboardActionMenuItem command="showHelp" icon="bx bx-help-circle" text={t("global_menu.show_help")} />
-            <KeyboardActionMenuItem command="showCheatsheet" icon="bx bxs-keyboard" text={t("global_menu.show-cheatsheet")} />
-            <MenuItem command="openAboutDialog" icon="bx bx-info-circle" text={t("global_menu.about")} />
-
-            {isUpdateAvailable &&  <>
-                <FormListHeader text={t("global_menu.new-version-available")} />
-                <MenuItem command={() => window.open("https://github.com/TriliumNext/Trilium/releases/latest")}
-                    icon="bx bx-download"
-                    text={t("global_menu.download-update", {latestVersion})} />
-            </>}
-
-            {!isElectron() && !isStandalone && <BrowserOnlyOptions />}
-            {glob.isDev && <DevelopmentOptions dropStart={!isVerticalLayout} />}
+            <LazyGlobalMenuItems />
         </Dropdown>
     );
 }
 
-function AdvancedMenu({ dropStart }: { dropStart: boolean }) {
-    return (
-        <FormDropdownSubmenu icon="bx bx-chip" title={t("global_menu.advanced")} dropStart={dropStart}>
-            <MenuItem command="showHiddenSubtree" icon="bx bx-hide" text={t("global_menu.show_hidden_subtree")} />
-            <MenuItem command="showSearchHistory" icon="bx bx-search-alt" text={t("global_menu.open_search_history")} />
-            <FormDropdownDivider />
+// The logo shows only in a vertical launch bar, so its tooltip opens beside the bar.
+const LOGO_TOOLTIP: Partial<Tooltip.Options> = { placement: "right", fallbackPlacements: [ "right" ] };
 
-            <KeyboardActionMenuItem command="showBackendLog" icon="bx bx-detail" text={t("global_menu.show_backend_log")} />
-            <KeyboardActionMenuItem command="showSQLConsole" icon="bx bx-data" text={t("global_menu.open_sql_console")} />
-            <MenuItem command="showSQLConsoleHistory" icon="bx bx-data" text={t("global_menu.open_sql_console_history")} />
-            <FormDropdownDivider />
+// The rows load once the menu is about to open.
+const loadGlobalMenuItems = () => import("./GlobalMenuItems");
+const PRELOAD_ITEMS_PROPS = {
+    onPointerEnter: () => preloadLazyModule(loadGlobalMenuItems),
+    onFocus: () => preloadLazyModule(loadGlobalMenuItems)
+};
 
-            {isElectron() && <MenuItem command="openDevTools" icon="bx bx-bug-alt" text={t("global_menu.open_dev_tools")} />}
-            <KeyboardActionMenuItem command="reloadFrontendApp" icon="bx bx-refresh" text={t("global_menu.reload_frontend")} title={t("global_menu.reload_hint")} />
-        </FormDropdownSubmenu>
-    );
+function LazyGlobalMenuItems() {
+    const globalMenuItems = useLazyModule(loadGlobalMenuItems);
+    return globalMenuItems && <globalMenuItems.default />;
 }
 
-function BrowserOnlyOptions() {
-    return <>
-        <FormDropdownDivider />
-        <MenuItem command="logout" icon="bx bx-log-out" text={t("global_menu.logout")} />
-    </>;
-}
-
-function DevelopmentOptions({ dropStart }: { dropStart: boolean }) {
-    return <>
-        <FormListHeader text="Development Options" />
-        <FormDropdownSubmenu icon="bx bx-test-tube" title="Experimental features" dropStart={dropStart}>
-            {getAvailableExperimentalFeatures().map((feature) => (
-                <ExperimentalFeatureToggle key={feature.id} experimentalFeature={feature as ExperimentalFeature} />
-            ))}
-        </FormDropdownSubmenu>
-    </>;
-}
-
-function ExperimentalFeatureToggle({ experimentalFeature }: { experimentalFeature: ExperimentalFeature }) {
-    const featureEnabled = isExperimentalFeatureEnabled(experimentalFeature.id as ExperimentalFeatureId);
-
-    return (
-        <FormListItem
-            checked={featureEnabled}
-            title={experimentalFeature.description}
-            onClick={async () => {
-                await toggleExperimentalFeature(experimentalFeature.id as ExperimentalFeatureId, !featureEnabled);
-                reloadFrontendApp();
-            }}
-        >{experimentalFeature.name}</FormListItem>
-    );
-}
-
-function SwitchToOptions() {
-    if (isElectron()) {
-        return;
-    } else if (!isMobile()) {
-        return <MenuItem command="switchToMobileVersion" icon="bx bx-mobile" text={t("global_menu.switch_to_mobile_version")} />;
-    }
-    return <MenuItem command="switchToDesktopVersion" icon="bx bx-desktop" text={t("global_menu.switch_to_desktop_version")} />;
-
-}
-
-function MenuItem({ icon, text, title, command, disabled, active }: MenuItemProps<KeyboardActionNames | CommandNames | (() => void)>) {
-    return <FormListItem
-        icon={icon}
-        title={title}
-        triggerCommand={typeof command === "string" ? command : undefined}
-        onClick={typeof command === "function" ? command : undefined}
-        disabled={disabled}
-        active={active}
-    >{text}</FormListItem>;
-}
-
-function KeyboardActionMenuItem({ text, command, ...props }: MenuItemProps<KeyboardActionNames>) {
-    return <MenuItem
-        {...props}
-        command={command}
-        text={<>{text} <KeyboardShortcut actionName={command as KeyboardActionNames} /></>}
-    />;
-}
-
-export function VerticalLayoutIcon({ logoRef }: { logoRef?: RefObject<SVGSVGElement> }) {
+function VerticalLayoutIcon({ logoRef }: { logoRef?: RefObject<SVGSVGElement | null> }) {
     return (
         <svg ref={logoRef} viewBox="0 0 256 256" title={t("global_menu.menu")}>
             <g>
@@ -185,129 +61,3 @@ export function VerticalLayoutIcon({ logoRef }: { logoRef?: RefObject<SVGSVGElem
     );
 }
 
-function ZoomControls({ parentComponent }: { parentComponent?: Component | null }) {
-    const [ zoomLevel ] = useTriliumOption("zoomFactor");
-
-    function ZoomControlButton({ command, title, icon, children, dismiss }: { command: KeyboardActionNames, title: string, icon?: string, children?: ComponentChildren, dismiss?: boolean }) {
-        const linkRef = useRef<HTMLAnchorElement>(null);
-        useStaticTooltipWithKeyboardShortcut(linkRef, title, command, {
-            placement: "bottom",
-            fallbackPlacements: [ "bottom" ]
-        });
-        return (
-            <a
-                ref={linkRef}
-                tabIndex={0}
-                onClick={(e) => {
-                    parentComponent?.triggerCommand(command);
-                    if (!dismiss) {
-                        e.stopPropagation();
-                    }
-                }}
-                className={`dropdown-item-button ${icon}`}
-            >{children}</a>
-        );
-    }
-
-    return isElectron() ? (
-        <FormListItem
-            icon="bx bx-empty"
-            container
-            className="zoom-container"
-            onClick={(e) => e.stopPropagation()}
-        >
-            {t("global_menu.zoom")}
-            <>
-                <div className="zoom-buttons">
-                    <ZoomControlButton command="toggleFullscreen" title={t("global_menu.toggle_fullscreen")} icon="bx bx-expand-alt" dismiss />
-                    &nbsp;
-                    <ZoomControlButton command="zoomOut" title={t("global_menu.zoom_out")} icon="bx bx-minus" />
-                    <ZoomControlButton command="zoomReset" title={t("global_menu.reset_zoom_level")}>{(parseFloat(zoomLevel) * 100).toFixed(0)}{t("units.percentage")}</ZoomControlButton>
-                    <ZoomControlButton command="zoomIn" title={t("global_menu.zoom_in")} icon="bx bx-plus" />
-                </div>
-            </>
-        </FormListItem>
-    ) : (
-        <MenuItem icon="bx bx-expand-alt" command="toggleFullscreen" text={t("global_menu.toggle_fullscreen")} />
-    );
-}
-
-function ToggleWindowOnTop() {
-    const api = window.electronApi?.window;
-    const [ isOnTop, setIsOnTop ] = useState(() => api?.isAlwaysOnTop() ?? false);
-
-    return (api &&
-        <MenuItem
-            icon="bx bx-pin"
-            text={t("title_bar_buttons.window-on-top")}
-            active={isOnTop}
-            command={() => {
-                const newState = !isOnTop;
-                api.setAlwaysOnTop(newState);
-                setIsOnTop(newState);
-            }}
-        />
-    );
-}
-
-/** GitHub's "latest release" endpoint, which already excludes drafts and pre-releases. */
-export const RELEASES_API_URL = "https://api.github.com/repos/TriliumNext/Trilium/releases/latest";
-
-/** How often to re-check for a newer release, in milliseconds. */
-export const UPDATE_CHECK_INTERVAL = 8 * 60 * 60 * 1000;
-
-/**
- * Watches GitHub for a release newer than the version this client is running, so the menu can show
- * the update badge and a download link.
- *
- * Standalone is left out: it is served from the web and picks up new versions on reload, so there is
- * no release for the user to go and download. Every other client — desktop and server alike — is
- * updated by hand and wants the hint.
- */
-export function useTriliumUpdateStatus() {
-    const [ latestVersion, setLatestVersion ] = useState<string>();
-    const [ checkForUpdates ] = useTriliumOptionBool("checkForUpdates");
-    const isUpdateAvailable = utils.isUpdateAvailable(latestVersion, window.glob.triliumVersion);
-
-    useEffect(() => {
-        if (!checkForUpdates || isStandalone) {
-            setLatestVersion(undefined);
-            return;
-        }
-
-        // A request still in flight when the option is switched off (or the menu unmounts) must not
-        // resurrect the version afterwards, so ignore whatever it resolves to.
-        let cancelled = false;
-
-        async function updateVersionStatus() {
-            let latestVersion: string | undefined;
-            try {
-                const resp = await fetch(RELEASES_API_URL);
-                const data = await resp.json();
-                latestVersion = parseLatestVersion(data);
-            } catch (e) {
-                console.warn("Unable to fetch latest version info from GitHub releases API", e);
-            }
-
-            if (!cancelled) {
-                setLatestVersion(latestVersion);
-            }
-        }
-
-        void updateVersionStatus();
-
-        const interval = setInterval(() => void updateVersionStatus(), UPDATE_CHECK_INTERVAL);
-        return () => {
-            cancelled = true;
-            clearInterval(interval);
-        };
-    }, [ checkForUpdates ]);
-
-    return { isUpdateAvailable, latestVersion };
-}
-
-/** Reads the version off a GitHub release payload, stripping the tag prefix (`v0.104.1` → `0.104.1`). */
-export function parseLatestVersion(payload: unknown): string | undefined {
-    const tagName = (payload as { tag_name?: unknown } | null | undefined)?.tag_name;
-    return typeof tagName === "string" ? tagName.replace(/^v/, "") : undefined;
-}

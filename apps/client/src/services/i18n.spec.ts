@@ -1,29 +1,29 @@
 import { MESSAGE_KEY_PREFIX, MESSAGE_OVERRIDES, slugify } from "@triliumnext/ckeditor5";
-import { dayjs, findDuplicateJsonKeys, findMalformedPluralGroups, findPluralKeyConflicts, LOCALES } from "@triliumnext/commons";
+import { LOCALES } from "@triliumnext/commons/src/lib/i18n.js";
+import {
+    findDuplicateJsonKeys, findMalformedPluralGroups, findPluralKeyConflicts
+} from "@triliumnext/commons/src/lib/test-utils.js";
 import { readdirSync, readFileSync } from "fs";
 import i18next from "i18next";
 import { join } from "path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-// Mock the http backend so i18next.init() never hits the network. The real
-// backend would try to fetch translation JSON over HTTP and the awaited init()
-// would hang until the connection fails. Our fake backend resolves read()
-// synchronously with an empty resource bundle.
-vi.mock("i18next-http-backend", () => {
-    class FakeBackend {
-        static type = "backend" as const;
-        type = "backend" as const;
-        init() {
-            // No configuration needed.
-        }
-        read(_language: string, _namespace: string, callback: (err: unknown, data: unknown) => void) {
-            callback(null, {});
-        }
+// The catalogues are read through `takeCatalogue()`, which here answers with an empty catalogue
+// instead of fetching one.
+const backendReads = vi.hoisted(() => [] as string[]);
+vi.mock("./catalogue_requests", async (importOriginal) => ({
+    ...await importOriginal<typeof import("./catalogue_requests")>(),
+    takeCatalogue: async (lng: string, ns: string) => {
+        backendReads.push(`${lng}/${ns}`);
+        if (lng === "xx") throw new Error("No catalogue");
+        return {};
     }
-    return { default: FakeBackend };
-});
+}));
 
-const { getAvailableLocales, getCurrentLanguage, getLocaleById, initLocale, translationsInitializedPromise } = await import("./i18n");
+const {
+    getAvailableLocales, getCurrentLanguage, getEnglishAnnotation, getLocaleById, initLocale,
+    translationsInitializedPromise
+} = await import("./i18n");
 
 /** Resolve a dotted i18next key against a parsed catalog. */
 function resolveKey(translations: unknown, key: string): unknown {
@@ -98,17 +98,18 @@ describe("i18n", () => {
 
     // i18next HTML-escapes interpolated values by default, so a value carrying a slash, an
     // apostrophe or a quote reaches the user as `blobs&#x2F;9`. Almost everything we interpolate is
-    // rendered as text (a Preact child, a title attribute), where that escaping only produces
-    // gibberish, which is what the unescaped `{{- value}}` form is for. There is no way to tell
-    // from a catalog entry alone which one it should use, so this only covers the messages whose
-    // values are known to carry such characters.
-    it("interpolates values carrying special characters unescaped", async () => {
-        const catalog = JSON.parse(readFileSync(join(__dirname, "..", "translations", "en", "translation.json"), { encoding: "utf-8" }));
-        const i18n = i18next.createInstance();
-        await i18n.init({ lng: "en", resources: { en: { translation: catalog } } });
+    // rendered as text — a Preact child, a toast message, a `title` attribute — where that escaping
+    // only produces gibberish, so `initLocale()` turns it off for every key and locale at once, and
+    // the sinks that render a translated string as markup guard themselves instead.
+    it("interpolates values without HTML-escaping them", async () => {
+        (window as any).glob = { ...(window as any).glob, assetPath: "/assets" };
+        await initLocale("en");
+        i18next.addResourceBundle("en", "translation", {
+            escaping: { probe: "{{value}}" }
+        }, true, true);
 
-        // Diverged sync sectors are formatted `entityName/sector`.
-        expect(i18n.t("ws.sync-hash-check-failed", { sectors: "blobs/9" })).toContain("blobs/9");
+        expect(i18next.t("escaping.probe", { value: `blobs/9 "New note" it's <b>` }))
+            .toBe(`blobs/9 "New note" it's <b>`);
     });
 
     // The text editor localizes by passing the English text itself to the editor's translation
@@ -353,6 +354,18 @@ describe("i18n", () => {
 
             expect(LOCALES.map((l) => l.name)).toEqual(before);
         });
+
+        it("gives the English name apart from the native one, in a development build only", () => {
+            const annotationOf = (id: string) => {
+                const locale = getLocaleById(id);
+                return locale ? getEnglishAnnotation(locale) : undefined;
+            };
+            expect(annotationOf("de")).toBeNull();
+
+            setDevBuild(true);
+            expect(annotationOf("de")).toBe("German");
+            expect(annotationOf("en")).toBeNull();
+        });
     });
 
     describe("getLocaleById", () => {
@@ -374,18 +387,35 @@ describe("i18n", () => {
     });
 
     describe("initLocale", () => {
-        it("initializes i18next with an explicit locale, sets dayjs and resolves the deferred", async () => {
+        it("initializes i18next with an explicit locale and resolves the deferred", async () => {
             (window as any).glob = { ...(window as any).glob, assetPath: "/assets" };
 
             await initLocale("de");
 
             expect(getCurrentLanguage()).toBe("de");
-            // The second responsibility of initLocale is `await setDayjsLocale(locale)`, which
-            // switches the global dayjs locale. Assert the observable side effect so removing or
-            // mis-passing the locale to setDayjsLocale would be caught.
-            expect(dayjs.locale()).toBe("de");
             // The deferred resolves once translations are ready.
             await expect(translationsInitializedPromise).resolves.toBeUndefined();
+        });
+
+        it("loads only the catalogues of the locale, which the build completes from English", async () => {
+            backendReads.length = 0;
+            await initLocale("pt_br");
+            expect(backendReads.sort()).toEqual([ "pt_br/entry", "pt_br/translation" ]);
+        });
+
+        it("reads the catalogue of a language picked once it is running, as the setup wizard does", async () => {
+            await initLocale("en", "entry");
+            backendReads.length = 0;
+
+            await i18next.changeLanguage("de");
+
+            expect(backendReads).toEqual([ "de/entry" ]);
+        });
+
+        it("still initializes when a catalogue cannot be read", async () => {
+            await initLocale("xx" as never);
+            expect(getCurrentLanguage()).toBe("xx");
+            expect(i18next.hasResourceBundle("xx", "translation")).toBe(false);
         });
 
         it("uses the default 'en' locale when called without arguments", async () => {

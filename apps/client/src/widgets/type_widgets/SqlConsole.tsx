@@ -2,14 +2,18 @@ import "./SqlConsole.css";
 
 import { SchemaResponse, SqlExecuteResponse } from "@triliumnext/commons";
 import { useEffect, useState } from "preact/hooks";
-import { ClipboardModule, EditModule, ExportModule, FilterModule, FormatModule, FrozenColumnsModule, KeybindingsModule, PageModule, ResizeColumnsModule, SelectRangeModule, SelectRowModule, SortModule } from "tabulator-tables";
+import {
+    ClipboardModule, EditModule, ExportModule, FilterModule, FormatModule, FrozenColumnsModule,
+    KeybindingsModule, PageModule, ResizeColumnsModule, SelectRangeModule, SelectRowModule,
+    SortModule
+} from "tabulator-tables";
 
 import { t } from "../../services/i18n";
 import server from "../../services/server";
 import Tabulator from "../collections/table/tabulator";
 import Button from "../react/Button";
-import Dropdown from "../react/Dropdown";
-import { useTriliumEvent } from "../react/hooks";
+import { DropdownPanel } from "../react/Dropdown";
+import { useTriliumEvent } from "../react/hooks/events";
 import NoItems from "../react/NoItems";
 import SplitEditor from "./helpers/SplitEditor";
 import { TypeWidgetProps } from "./type_widget";
@@ -22,6 +26,7 @@ export default function SqlConsole(props: TypeWidgetProps) {
             editorBefore={<SqlTableSchemas {...props} />}
             previewContent={<SqlResults key={props.note.noteId} {...props} />}
             forceOrientation="vertical"
+            withoutNoteActions
             splitOptions={{
                 sizes: [ 70, 30 ]
             }}
@@ -124,7 +129,10 @@ function SqlResultTable({ rows }: { rows: object[] }) {
                     formatter: "rownum",
                     width: 60,
                     hozAlign: "right",
-                    frozen: true
+                    headerHozAlign: "right",
+                    headerSort: false,
+                    frozen: true,
+                    cssClass: "table-row-number"
                 },
                 ...Object.keys(rows[0]).map(key => ({
                     title: key,
@@ -157,7 +165,7 @@ export function SqlTableSchemas({ note }: TypeWidgetProps) {
 
                     <span class="sql-table-schemas">
                         {schemas.map(({ name, columns }) => (
-                            <Dropdown key={name} text={name} noSelectButtonStyle hideToggleArrow>
+                            <DropdownPanel key={name} text={name} noSelectButtonStyle hideToggleArrow>
                                 <table className="table-schema">
                                     {columns.map(column => (
                                         <tr key={column.name}>
@@ -166,7 +174,7 @@ export function SqlTableSchemas({ note }: TypeWidgetProps) {
                                         </tr>
                                     ))}
                                 </table>
-                            </Dropdown>
+                            </DropdownPanel>
                         ))}
                     </span>
                 </>

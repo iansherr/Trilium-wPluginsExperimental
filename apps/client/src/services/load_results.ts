@@ -78,8 +78,12 @@ export default class LoadResults {
     private revisionRows: RevisionRow[];
     private noteReorderings: string[];
     private contentNoteIdToComponentId: ContentNoteIdToComponentIdRow[];
+    /** The notes whose title, type, MIME type or protection changed, beyond their content. */
+    private noteIdsWithChangedProperties = new Set<string>();
     private optionNames: OptionNames[];
-    private attachmentRows: AttachmentRow[];
+    /** The options of plugins that changed, kept out of `optionNames` and the options service. */
+    private pluginOptionNames: string[];
+    private attachmentRows: { attachment: AttachmentRow; componentId?: string | null }[];
     public hasEtapiTokenChanges: boolean = false;
 
     constructor(entityChanges: EntityChange[]) {
@@ -107,6 +111,7 @@ export default class LoadResults {
         this.contentNoteIdToComponentId = [];
 
         this.optionNames = [];
+        this.pluginOptionNames = [];
 
         this.attachmentRows = [];
     }
@@ -194,6 +199,14 @@ export default class LoadResults {
         return componentIds && componentIds.find((sId) => sId !== componentId) !== undefined;
     }
 
+    addNotePropertiesChange(noteId: string) {
+        this.noteIdsWithChangedProperties.add(noteId);
+    }
+
+    hasNotePropertiesChanged(noteId: string) {
+        return this.noteIdsWithChangedProperties.has(noteId);
+    }
+
     addNoteContent(noteId: string, componentId: string) {
         this.contentNoteIdToComponentId.push({ noteId, componentId });
     }
@@ -218,12 +231,23 @@ export default class LoadResults {
         return this.optionNames;
     }
 
-    addAttachmentRow(attachment: AttachmentRow) {
-        this.attachmentRows.push(attachment);
+    addPluginOption(name: string) {
+        this.pluginOptionNames.push(name);
     }
 
-    getAttachmentRows() {
-        return this.attachmentRows;
+    getPluginOptionNames() {
+        return this.pluginOptionNames;
+    }
+
+    addAttachmentRow(attachment: AttachmentRow, componentId?: string | null) {
+        this.attachmentRows.push({ attachment, componentId });
+    }
+
+    /** The changed attachments, without the ones that the component `componentId` changed. */
+    getAttachmentRows(componentId?: string) {
+        return this.attachmentRows
+            .filter((row) => !componentId || row.componentId !== componentId)
+            .map((row) => row.attachment);
     }
 
     /**
@@ -243,6 +267,7 @@ export default class LoadResults {
             this.revisionRows.length === 0 &&
             this.contentNoteIdToComponentId.length === 0 &&
             this.optionNames.length === 0 &&
+            this.pluginOptionNames.length === 0 &&
             this.attachmentRows.length === 0 &&
             !this.hasEtapiTokenChanges
         );

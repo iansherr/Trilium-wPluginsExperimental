@@ -1,4 +1,4 @@
-import { type ImageCompressionOptions, isAcceptedImageMime, isImageAttachmentRole, isSvgMime, NOTE_TYPE_IMAGE_ATTACHMENTS } from "@triliumnext/commons";
+import { type ImageCompressionOptions, isAcceptedImageMime, isHandwritingNote, isImageAttachmentRole, NOTE_TYPE_IMAGE_ATTACHMENTS } from "@triliumnext/commons";
 import type { Request, Response } from "../../http_interface";
 
 import becca from "../../becca/becca.js";
@@ -9,7 +9,7 @@ import imageService from "../../services/image.js";
 import imageCompressionService from "../../services/image_compression.js";
 import imageInfoService from "../../services/image_info.js";
 import imageInventoryService from "../../services/image_inventory.js";
-import { sendSanitizedSvg } from "../helpers.js";
+import { sendInlineContent, sendSanitizedSvg } from "../helpers.js";
 
 function returnImageFromNote(req: Request<{ noteId: string }>, res: Response) {
     const image = becca.getNote(req.params.noteId);
@@ -28,8 +28,13 @@ function returnImageInt(image: BNote | BRevision | null, res: Response) {
         res.set("Content-Type", "image/png");
         // return res.send(fs.readFileSync(`${RESOURCE_DIR}/db/image-deleted.png`));
         return res.sendStatus(404);
-    } else if (!["image", "canvas", "mermaid", "mindMap", "spreadsheet"].includes(image.type)) {
+    }
+    const isHandwriting = isHandwritingNote(image.type, image.mime);
+    if (!isHandwriting && !["image", "canvas", "mermaid", "mindMap", "spreadsheet", "plugin"].includes(image.type)) {
         return res.sendStatus(400);
+    }
+    if (image.type === "plugin" && !image.getAttachmentByTitle(NOTE_TYPE_IMAGE_ATTACHMENTS.plugin)) {
+        return res.sendStatus(404);
     }
 
     if (image.type === "canvas") {
@@ -38,17 +43,16 @@ function returnImageInt(image: BNote | BRevision | null, res: Response) {
         renderSvgAttachment(image, res, NOTE_TYPE_IMAGE_ATTACHMENTS.mermaid);
     } else if (image.type === "mindMap") {
         renderSvgAttachment(image, res, NOTE_TYPE_IMAGE_ATTACHMENTS.mindMap);
+    } else if (image.type === "plugin") {
+        renderSvgAttachment(image, res, NOTE_TYPE_IMAGE_ATTACHMENTS.plugin);
+    } else if (isHandwriting) {
+        renderSvgAttachment(image, res, NOTE_TYPE_IMAGE_ATTACHMENTS.handwriting);
     } else if (image.type === "spreadsheet") {
         renderPngAttachment(image, res, NOTE_TYPE_IMAGE_ATTACHMENTS.spreadsheet);
     } else {
         res.set("Content-Type", image.mime);
         res.set("Cache-Control", "no-cache, no-store, must-revalidate");
-
-        if (isSvgMime(image.mime)) {
-            sendSanitizedSvg(res, image.getContent());
-        } else {
-            res.send(image.getContent());
-        }
+        sendInlineContent(res, image.mime, image.getContent());
     }
 }
 
@@ -100,12 +104,7 @@ function returnAttachedImage(req: Request<{ attachmentId: string }>, res: Respon
 
     res.set("Content-Type", attachment.mime);
     res.set("Cache-Control", "no-cache, no-store, must-revalidate");
-
-    if (isSvgMime(attachment.mime)) {
-        sendSanitizedSvg(res, attachment.getContent());
-    } else {
-        res.send(attachment.getContent());
-    }
+    sendInlineContent(res, attachment.mime, attachment.getContent());
 }
 
 async function updateImage(req: Request<{ noteId: string }>) {

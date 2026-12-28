@@ -1,7 +1,7 @@
 import type { ComponentChildren } from "preact";
 import { useEffect } from "preact/hooks";
 import { act } from "preact/test-utils";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 const { EMPTY_RESULT } = vi.hoisted(() => ({
     /** What a run reports when it found nothing; tests that care override it. */
@@ -40,6 +40,8 @@ const mocks = vi.hoisted(() => ({
     storedOption: "{}",
     /** URLs the summary asked for, in order, so a re-reading can be told from a first reading. */
     read: [] as string[],
+    /** What a reading waits for before it answers. */
+    reading: undefined as Promise<void> | undefined,
     inventory: {} as Record<string, unknown>,
     info: {} as Record<string, unknown>,
     save: vi.fn(async () => {}),
@@ -66,6 +68,7 @@ vi.mock("../../../services/server", () => ({
             }
 
             mocks.read.push(url);
+            await mocks.reading;
 
             return url.includes("image-info") ? mocks.info : mocks.inventory;
         },
@@ -112,6 +115,10 @@ vi.mock("../../react/Modal", () => ({
     }
 }));
 
+import type { WebSocketMessage } from "@triliumnext/commons";
+
+import * as ws from "../../../services/ws";
+import { preloadDropdownPopups } from "../../react/Dropdown";
 import { showImageCompressionDialog } from "./image_compression_dialog";
 import { IMAGE_COMPRESSION_TOAST_ID, type ImageCompressionTarget } from "./image_compression_operation";
 import {
@@ -119,6 +126,8 @@ import {
     DEFAULT_MAX_WIDTH_HEIGHT,
     DEFAULT_QUALITY
 } from "./image_compression_options";
+
+beforeAll(() => preloadDropdownPopups());
 
 /** A note holding whatever it holds; the collection case, where every setting is in play. */
 const NOTE_TARGET: ImageCompressionTarget = { type: "note", noteId: "n1" };
@@ -153,25 +162,37 @@ const qualityReading = () => document.body.querySelector(".image-compression-sec
 const toggles = () => Array.from(document.body.querySelectorAll<HTMLInputElement>(".switch-toggle"));
 const hasHelp = (row: HTMLElement) => !!row.querySelector(".tn-card-option-title .contextual-help-icon");
 
-/** The buttons of one format's choice, the groups being in the order the card lists them. */
-const choiceButtons = (group: number) =>
-    Array.from(document.body.querySelectorAll<HTMLElement>(".image-compression-section-choice"))
-        .map((element) => Array.from(element.querySelectorAll<HTMLButtonElement>("button")))[group] ?? [];
+/** The menu toggle of each format's choice, in the order the card lists them. */
+const choiceToggles = () =>
+    Array.from(document.body.querySelectorAll<HTMLButtonElement>(".dropdown.image-compression-section-choice > button"));
 
 /** How many choice groups precede the PNG one, which is last and so counts from the end. */
-const pngGroup = () => document.body.querySelectorAll(".image-compression-section-choice").length - 1;
+const pngGroup = () => choiceToggles().length - 1;
 
-const chosenOf = (group: number) =>
-    choiceButtons(group).find((button) => button.classList.contains("active"))?.textContent?.trim();
+const chosenOf = (group: number) => choiceToggles()[group]?.textContent?.trim();
 const chosenJpeg = () => chosenOf(0);
 const chosenPng = () => chosenOf(pngGroup());
 
+/** The rows of the open choice menu. */
+const choiceEntries = () =>
+    Array.from(document.body.querySelectorAll<HTMLElement>(".image-compression-choice-menu li.dropdown-item"));
+
+/** Opens one format's menu and runs its entry at `index`. */
+async function chooseIn(group: number, index: number) {
+    await click(choiceToggles()[group]);
+    const entry = choiceEntries()[index];
+    expect(entry).toBeDefined();
+    await act(async () => {
+        entry?.click();
+    });
+}
+
 async function chooseJpeg(handling: "keep" | "compress") {
-    await click(choiceButtons(0)[[ "keep", "compress" ].indexOf(handling)]);
+    await chooseIn(0, [ "keep", "compress" ].indexOf(handling));
 }
 
 async function choosePng(handling: "keep" | "optimize" | "jpeg") {
-    await click(choiceButtons(pngGroup())[[ "keep", "optimize", "jpeg" ].indexOf(handling)]);
+    await chooseIn(pngGroup(), [ "keep", "optimize", "jpeg" ].indexOf(handling));
 }
 const buttons = () => Array.from(document.body.querySelectorAll<HTMLButtonElement>(".footer-stub button"));
 const cancelButton = () => buttons()[0];
@@ -239,6 +260,7 @@ async function setAndDispatch(field: HTMLInputElement | null | undefined, value:
 beforeEach(() => {
     mocks.storedOption = "{}";
     mocks.read = [];
+    mocks.reading = undefined;
     mocks.inventory = {
         title: "Holiday", noteCount: 1,
         total: { count: 4, size: 4000 },
@@ -286,10 +308,20 @@ describe("showImageCompressionDialog", () => {
             .toEqual([ "toggle", "number", "choice", "slider", "choice", "toggle" ]);
         expect(rows().map(isNested)).toEqual([ false, true, false, true, false, false ]);
 
-        // Every choice and switch carries a consequence its label cannot — what is left untouched,
-        // a permanent loss of quality, a reach past the note the run was invoked on — so each
-        // explains itself beside its title. The two figures say all there is to say already.
-        expect(rows().map(hasHelp)).toEqual([ true, false, true, false, true, true ]);
+        // Switches explain themselves beside their title; a choice explains each entry in its menu.
+        expect(rows().map(hasHelp)).toEqual([ true, false, false, false, false, true ]);
+    });
+
+    it("describes every entry of a format's menu and marks the current one", async () => {
+        await openDialog();
+
+        await click(choiceToggles()[pngGroup()]);
+        expect(choiceEntries().map((entry) => entry.querySelector(".description")?.textContent)).toEqual([
+            "space_usage.compress_png_keep_description",
+            "space_usage.compress_png_optimize_description",
+            "space_usage.compress_png_jpeg_description"
+        ]);
+        expect(choiceEntries().map((entry) => entry.getAttribute("aria-checked"))).toEqual([ "false", "true", "false" ]);
     });
 
     it("puts the reach of the run in a card of its own, apart from how it compresses", async () => {
@@ -630,6 +662,32 @@ describe("the reading above the settings", () => {
         expect(summaryLines()[2]).toBe('space_usage.compress_info_pixels {"width":100,"height":50}');
     });
 
+    it("names a format it does not know and leaves out a size that was not read", async () => {
+        mocks.info = { ...mocks.info, width: null, height: null };
+        await openImageDialog("unknown", false);
+        const summary = document.body.querySelector(".image-compression-summary")?.textContent;
+        expect(summary).toContain("space_usage.compress_format_unknown");
+        expect(summary).not.toContain("compress_info_pixels");
+        expect(summary).toContain("space_usage.compress_info_bits");
+    });
+
+    it("tells a reading still under way from one that failed", async () => {
+        const detail = () =>
+            document.body.querySelector(".image-compression-summary-detail")?.textContent;
+        let fail: (reason: Error) => void = () => {};
+        mocks.reading = new Promise((_resolve, reject) => {
+            fail = reject;
+        });
+        vi.spyOn(console, "error").mockImplementation(() => {});
+        await openDialog();
+        expect(detail()).toBe("space_usage.compress_summary_reading");
+        await act(async () => fail(new Error("offline")));
+        await settle();
+        expect(detail()).toBe("space_usage.compress_summary_failed");
+        expect(titles()).toEqual([ "space_usage.compress_process_child_notes" ]);
+        vi.mocked(console.error).mockRestore();
+    });
+
     it("says a JPEG has been squeezed already, which is what decides whether to squeeze it more", async () => {
         mocks.info = { ...mocks.info, format: "jpg", channels: 3, hasAlpha: false, quality: 62 };
 
@@ -812,6 +870,39 @@ describe("running the compression", () => {
         await closed;
 
         expect(reportedMessage()).toBe(expected);
+    });
+
+    it("counts the images of its own run on the spinner", async () => {
+        let finish: (result: unknown) => void = () => {};
+        mocks.postWithTimeout.mockReturnValueOnce(new Promise((resolve) => {
+            finish = resolve;
+        }));
+        const subscribe = vi.spyOn(ws, "subscribeToMessages");
+        const unsubscribe = vi.spyOn(ws, "unsubscribeToMessage");
+        const { closed } = await openDialog();
+        await click(compressButton());
+        await settle();
+        const { taskId } = postedBody() ?? {};
+        const message = () => mocks.showPersistent.mock.lastCall?.[0].message;
+        const listener = subscribe.mock.lastCall?.[0];
+        if (!listener) throw new Error("The run listens to no message.");
+        const progress = (fields: object) => act(async () => {
+            await listener({ type: "taskProgressCount", ...fields } as unknown as WebSocketMessage);
+        });
+
+        await progress({ taskId: "another", progressCount: 9, totalCount: 9 });
+        expect(message()).toBe("space_usage.compress_running");
+        await progress({ taskId, progressCount: 2, totalCount: 5 });
+        expect(message())
+            .toBe(`space_usage.compress_running_progress ${JSON.stringify({ done: 2, total: 5 })}`);
+        await progress({ taskId, progressCount: 3 });
+        expect(message()).toBe("space_usage.compress_running");
+
+        await act(async () => finish(EMPTY_RESULT));
+        await closed;
+        expect(unsubscribe).toHaveBeenCalledExactlyOnceWith(listener);
+        subscribe.mockRestore();
+        unsubscribe.mockRestore();
     });
 
     it("takes the spinner down and claims nothing when the run fails", async () => {

@@ -1,8 +1,14 @@
-import { options } from "@triliumnext/core";
+import { device_records, options, TOTP_STEP_MS } from "@triliumnext/core";
 import { generateConfig, Hotp, Totp } from "time2fa";
 
 import recoveryCodesService from "./encryption/recovery_codes.js";
 import totpEncryptionService from "./encryption/totp_encryption.js";
+
+/**
+ * Bytes in a new secret: 160 bits, the length RFC 4226 (section 4) recommends and the output size
+ * of HMAC-SHA-1. It encodes to 32 base32 characters with no `=` padding.
+ */
+const SECRET_SIZE = 20;
 
 function isTotpEnabled(): boolean {
     return options.getOptionOrNull("mfaMethod") === "totp" &&
@@ -22,7 +28,8 @@ function isTotpEnabled(): boolean {
  */
 function generateSecret(accountName = "Trilium"): { success: boolean; message?: string; url?: string } {
     try {
-        const key = Totp.generateKey({ issuer: "Trilium", user: accountName });
+        const key = Totp.generateKey(
+            { issuer: "Trilium", user: accountName }, { secretSize: SECRET_SIZE });
 
         return {
             success: true,
@@ -68,7 +75,7 @@ function findTimeStep(
     drift: number,
     lastUsedStep = -Infinity
 ): number | null {
-    const config = generateConfig();
+    const config = generateConfig({ secretSize: getSecretSize(secret) });
     const currentStep = Math.floor(Date.now() / 1000 / config.period);
     const firstStep = Math.max(currentStep - drift, lastUsedStep + 1);
 
@@ -82,6 +89,14 @@ function findTimeStep(
     }
 
     return null;
+}
+
+/**
+ * Returns the byte length of a base32 `secret`. `Hotp.validate` rejects a secret whose length
+ * differs from `secretSize`, and secrets enrolled before v0.107.0 are 10 bytes long.
+ */
+function getSecretSize(secret: string): number {
+    return Math.floor(secret.trim().replaceAll("=", "").length * 5 / 8);
 }
 
 /**
@@ -113,12 +128,43 @@ function verifyTOTP(submittedPasscode: string): boolean {
     const secret = getTotpSecret();
     if (!secret) return false;
 
-    const lastUsedStep = Number(options.getOptionOrNull("totpLastUsedStep")) || -Infinity;
+    const lastUsedStep = getLastUsedStep();
     const step = findTimeStep(secret, submittedPasscode, CLOCK_DRIFT_STEPS, lastUsedStep);
     if (step === null) return false;
 
     options.setOption("totpLastUsedStep", String(step));
     return true;
+}
+
+/**
+ * Returns the time step of the last accepted code. A step that has stayed later than now for a day,
+ * which a clock running ahead wrote, is cleared; until then it refuses every code.
+ */
+function getLastUsedStep(): number {
+    const step = Number(options.getOptionOrNull("totpLastUsedStep"));
+    if (!(step > 0)) {
+        return -Infinity;
+    }
+
+    if (device_records.isTimeAheadForADay("totpLastUsedStep", step * TOTP_STEP_MS)) {
+        options.setOption("totpLastUsedStep", "");
+        device_records.addDeviceRecordEntries("startupRepairRecord", [ "totpLastUsedStep" ]);
+        return -Infinity;
+    }
+    return step;
+}
+
+/**
+ * Returns when codes are accepted again after a clock running ahead stored the time step of the
+ * last accepted code, or `null` while codes are checked.
+ */
+function getStepWaitUntil(now = Date.now()): number | null {
+    const step = Number(options.getOptionOrNull("totpLastUsedStep"));
+    const currentStep = Math.floor(now / TOTP_STEP_MS);
+    if (!(step >= currentStep + CLOCK_DRIFT_STEPS)) {
+        return null;
+    }
+    return (step - CLOCK_DRIFT_STEPS + 1) * TOTP_STEP_MS;
 }
 
 function resetTotp(): void {
@@ -135,5 +181,6 @@ export default {
     validateTOTP,
     validateTOTPForSecret,
     verifyTOTP,
+    getStepWaitUntil,
     resetTotp
 };

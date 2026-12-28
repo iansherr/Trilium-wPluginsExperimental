@@ -1,6 +1,6 @@
 import { render } from "preact";
 import { act } from "preact/test-utils";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
     askForCard, type ColumnWindow, computeWindow, estimateFor, forgetWindowHeights,
@@ -219,6 +219,7 @@ describe("useColumnWindow", () => {
     });
 
     afterEach(() => {
+        vi.unstubAllGlobals();
         if (host) render(null, host);
         host?.remove();
         area?.remove();
@@ -278,6 +279,35 @@ describe("useColumnWindow", () => {
         expect(last().windowChanged).toBe(true);
     });
 
+    it("reads a resize on the next frame, not inside the observer's pass", async () => {
+        let reportResize = () => {};
+        vi.stubGlobal("ResizeObserver", class {
+            constructor(callback: () => void) {
+                reportResize = callback;
+            }
+            observe() {}
+            disconnect() {}
+        });
+        const { seen, last } = await probe(ids(2000));
+        const frames: FrameRequestCallback[] = [];
+        vi.stubGlobal("requestAnimationFrame", (frame: FrameRequestCallback) => frames.push(frame));
+        vi.stubGlobal("cancelAnimationFrame", () => {});
+
+        const before = last().bounds.until;
+        if (area) Object.defineProperty(area, "clientHeight", { value: 6000, configurable: true });
+        const renders = seen.length;
+        await act(async () => reportResize());
+
+        // Drawing inside the pass mounts cards whose first resize Chrome can no longer deliver.
+        expect(seen.length).toBe(renders);
+        expect(frames).toHaveLength(1);
+
+        await act(async () => {
+            for (const frame of frames.splice(0)) frame(0);
+        });
+        expect(last().bounds.until).toBeGreaterThan(before);
+    });
+
     it("scrolls to a card the column is not drawing, placing it inside the area", async () => {
         const { last } = await probe(ids(2000));
 
@@ -328,6 +358,61 @@ describe("useColumnWindow", () => {
 
         // A taller column has more of itself left below the window than it was counted at.
         expect(last().bounds.below).toBeGreaterThan(tall);
+    });
+
+    it("keeps the reader on the same cards as what stands above them is measured", async () => {
+        const noteIds = ids(2000);
+        const { last } = await probe(noteIds);
+        const scrollTo = (top: number) => act(async () => {
+            if (area) area.scrollTop = top;
+            area?.dispatchEvent(new Event("scroll"));
+        });
+        await scrollTo(20_000);
+        const before = last().bounds;
+
+        // A pixel taller than assumed, which settles the height of every card not drawn yet.
+        await act(async () => {
+            for (const noteId of noteIds.slice(before.from, before.from + 20)) {
+                const card = document.createElement("div");
+                card.className = "board-note";
+                card.dataset.noteId = noteId;
+                Object.defineProperty(card, "offsetHeight",
+                    { value: NOMINAL_CARD_HEIGHT + 1, configurable: true });
+                area?.appendChild(card);
+            }
+        });
+        await scrollTo(20_001);
+
+        const after = last().bounds;
+        expect(after.from).toBe(before.from);
+        expect(after.above - before.above).toBe(before.from);
+        expect(area?.scrollTop).toBe(20_001 + before.from);
+    });
+
+    it("follows the scroll of an area drawn after the column, as a collapsed one opens", async () => {
+        const ref: { current: HTMLElement | null } = { current: null };
+        const seen: ReturnType<typeof useColumnWindow>[] = [];
+        const noteIds = ids(2000);
+        function Probe() {
+            seen.push(useColumnWindow(ref, noteIds, true));
+            return null;
+        }
+
+        await act(async () => {
+            render(<Probe />, host ?? document.body);
+        });
+        const first = seen[seen.length - 1].bounds;
+
+        ref.current = area ?? null;
+        await act(async () => {
+            render(<Probe />, host ?? document.body);
+        });
+        await act(async () => {
+            if (area) area.scrollTop = 20_000;
+            area?.dispatchEvent(new Event("scroll"));
+        });
+
+        expect(seen[seen.length - 1].bounds.from).toBeGreaterThan(first.from);
     });
 
     it("leaves the window alone for a scroll that stays inside the chunk it is drawing", async () => {

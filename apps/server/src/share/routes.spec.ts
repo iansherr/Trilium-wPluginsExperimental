@@ -33,6 +33,20 @@ describe("Share API test", () => {
         cannotSetHeadersCount = 0;
     });
 
+    it("registers the highlighter's languages only for the routes that render a page", async () => {
+        const getOption = vi.spyOn(options, "getOptionOrNull");
+        const readsMimeTypes = () => getOption.mock.calls.some(([ name ]) => name === "codeNotesMimeTypes");
+        try {
+            await supertest(app).get("/share/api/images/missingNote/image.png");
+            expect(readsMimeTypes()).toBe(false);
+
+            await supertest(app).get("/share/").expect(200);
+            expect(readsMimeTypes()).toBe(true);
+        } finally {
+            getOption.mockRestore();
+        }
+    });
+
     it("requests password for password-protected share", async () => {
         await supertest(app)
             .get("/share/YjlPRj2E9fOV")
@@ -68,6 +82,7 @@ describe("Share API test", () => {
     it("does not serve a protected note's content over the public share routes (GHSA-xmv9-3v98-7gq8)", async () => {
         // Every route that streams raw note content must refuse a protected note.
         for (const path of [
+            `/share/${PROTECTED_SHARED_NOTE_ID}?raw`,
             `/share/api/notes/${PROTECTED_SHARED_NOTE_ID}/download`,
             `/share/api/notes/${PROTECTED_SHARED_NOTE_ID}/view`,
             `/share/api/images/${PROTECTED_SHARED_NOTE_ID}/image.png`
@@ -133,6 +148,27 @@ describe("Share API test", () => {
         const wrongPasswordTitles = await searchTitles("Password protected share", "root:wrong");
         expect(wrongPasswordTitles).not.toContain("Password protected share");
 
+        expect(cannotSetHeadersCount).toBe(0);
+    });
+
+    it("refuses credentials from an address after ten guesses, until the window ends", async () => {
+        const window = 15 * 60 * 1000;
+        const basic = (credentials: string) => `Basic ${Buffer.from(credentials).toString("base64")}`;
+        const locked = () => supertest(app).get("/share/YjlPRj2E9fOV");
+        vi.advanceTimersByTime(window);
+
+        for (let i = 0; i < 5; i++) {
+            await locked().set("Authorization", basic(`root:wrong${i}`)).expect(401);
+            await searchShare("Password protected share", `root:guess${i}`);
+        }
+
+        const refused = await locked().set("Authorization", basic("root:password")).expect(429);
+        expect(refused.headers["retry-after"]).toBe("900");
+        await locked().expect(401);
+        await searchShare("Shared Note Template");
+
+        vi.advanceTimersByTime(window);
+        await locked().set("Authorization", basic("root:password")).expect(200);
         expect(cannotSetHeadersCount).toBe(0);
     });
 

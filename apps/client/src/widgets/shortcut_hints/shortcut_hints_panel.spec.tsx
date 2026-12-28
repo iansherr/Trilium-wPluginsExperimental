@@ -10,7 +10,9 @@ vi.mock("../../services/keyboard_actions.js", () => ({
 import Component from "../../components/component.js";
 import type { ShortcutHintSection } from "../../services/shortcut_hints.js";
 import { ParentComponent } from "../react/react_utils.js";
-import ShortcutHintsPanel, { ShortcutHintsSections } from "./shortcut_hints_panel.js";
+import ShortcutHintsPanel, {
+    closeShortcutHints, ShortcutHintsSections
+} from "./shortcut_hints_panel.js";
 
 let container: HTMLDivElement;
 
@@ -43,6 +45,14 @@ describe("ShortcutHintsSections", () => {
         expect(container.querySelector(".shortcut-hints-section-title")?.textContent).toBe("grp.nav");
         expect(container.querySelector(".shortcut-hint-description")?.textContent).toBe("act.next");
         expect(container.querySelectorAll(".shortcut-hint-keys kbd").length).toBeGreaterThan(0);
+    });
+
+    it("shows the text of a hint labeled with one already translated", () => {
+        mount(<ShortcutHintsSections sections={[
+            { hints: [ { keys: [ "R" ], label: "Rectangle" } ] }
+        ]} />);
+        expect(container.querySelector(".shortcut-hint-description")?.textContent)
+            .toBe("Rectangle");
     });
 
     it("resolves an action hint's keys and falls back to its friendly name", async () => {
@@ -104,6 +114,31 @@ describe("ShortcutHintsPanel", () => {
         }
     });
 
+    it("renders a live section, stays open for it, and closes on request", () => {
+        vi.useFakeTimers();
+        try {
+            const host = mountPanel();
+            expect(closeShortcutHints()).toBe(false);
+            request(host, [ ...SECTIONS, {
+                hints: [], content: () => <p className="live-section">live</p>, isPersistent: true
+            } ]);
+            expect(document.querySelector(".shortcut-hints-panel .live-section")?.textContent)
+                .toBe("live");
+            const panel = document.querySelector(".shortcut-hints-panel");
+            act(() => { panel?.dispatchEvent(new MouseEvent("mouseleave")); });
+            act(() => { vi.advanceTimersByTime(60000); });
+            expect(document.querySelector(".shortcut-hints-panel")).not.toBeNull();
+
+            let wasOpen = false;
+            act(() => { wasOpen = closeShortcutHints(); });
+            expect(wasOpen).toBe(true);
+            expect(document.querySelector(".shortcut-hints-panel")).toBeNull();
+            expect(closeShortcutHints()).toBe(false);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
     it("closes when the active note context changes", () => {
         const host = mountPanel();
         request(host, SECTIONS);
@@ -113,29 +148,36 @@ describe("ShortcutHintsPanel", () => {
         expect(document.querySelector(".shortcut-hints-panel")).toBeNull();
     });
 
-    /** A button pinned to the foot of what it sits over, as the board's is. */
-    it("opens the dropdown upwards when the anchor stands low in the window", () => {
+    it("stands beside its anchor, lined up with its end, and keeps inside the window", async () => {
+        // happy-dom lays nothing out: a 1000×800 window and a 300×200 pane, as Floating UI measures them.
+        vi.spyOn(document.documentElement, "clientWidth", "get").mockReturnValue(1000);
+        vi.spyOn(document.documentElement, "clientHeight", "get").mockReturnValue(800);
+        vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(300);
+        vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(200);
         const host = mountPanel();
         const anchor = document.createElement("button");
         document.body.appendChild(anchor);
-        // happy-dom lays nothing out, so the anchor is put near the foot of the window by hand.
-        anchor.getBoundingClientRect = () => ({
-            top: window.innerHeight - 40,
-            bottom: window.innerHeight - 10,
-            right: 300
-        }) as DOMRect;
+        const placedAt = async (x: number, y: number) => {
+            vi.spyOn(anchor, "getBoundingClientRect").mockReturnValue(DOMRect.fromRect({ x, y, width: 80, height: 30 }));
+            act(() => { host.handleEvent("shortcutHintsRequested", { sections: SECTIONS, anchor }); });
+            const panel = document.querySelector<HTMLElement>(".shortcut-hints-panel");
+            await vi.waitFor(() => expect(panel?.style.visibility).toBe("visible"));
+            const placed = [ panel?.style.left, panel?.style.top ];
+            // The same request closes it again.
+            act(() => { host.handleEvent("shortcutHintsRequested", { sections: SECTIONS, anchor }); });
+            return placed;
+        };
 
         try {
-            act(() => {
-                host.handleEvent("shortcutHintsRequested", { sections: SECTIONS, anchor });
-            });
-
-            const panel = document.querySelector<HTMLElement>(".shortcut-hints-panel");
-            // Its foot sits a gap above the anchor's head, and the corner offset is cleared.
-            expect(panel?.style.bottom).toBe("46px");
-            expect(panel?.style.top).toBe("auto");
+            // Under the anchor with the right edges lined up, as a button at the end of a toolbar has it.
+            expect(await placedAt(700, 50)).toEqual([ "480px", "86px" ]);
+            // Near the window's left edge, lined up with the anchor's start instead of running off it.
+            expect(await placedAt(20, 50)).toEqual([ "20px", "86px" ]);
+            // Near its foot, above the anchor.
+            expect(await placedAt(700, 760)).toEqual([ "480px", "554px" ]);
         } finally {
             anchor.remove();
+            vi.restoreAllMocks();
         }
     });
 
@@ -146,10 +188,7 @@ describe("ShortcutHintsPanel", () => {
         try {
             act(() => { host.handleEvent("shortcutHintsRequested", { sections: SECTIONS, anchor }); });
 
-            const panel = document.querySelector<HTMLElement>(".shortcut-hints-panel");
-            // Anchored positioning uses top/bottom-auto instead of the corner's bottom offset.
-            expect(panel?.style.top).toBe("6px");
-            expect(panel?.style.bottom).toBe("auto");
+            expect(document.querySelector(".shortcut-hints-panel")).not.toBeNull();
             // No Esc footer when opened via the button (mouse users click away).
             expect(document.querySelector(".shortcut-hints-footer")).toBeNull();
 
@@ -160,6 +199,25 @@ describe("ShortcutHintsPanel", () => {
             // A mousedown elsewhere dismisses it.
             act(() => { document.body.dispatchEvent(new MouseEvent("mousedown", { bubbles: true })); });
             expect(document.querySelector(".shortcut-hints-panel")).toBeNull();
+        } finally {
+            anchor.remove();
+        }
+    });
+
+    it("keeps the tooltip of its anchor from showing over it while open", () => {
+        const host = mountPanel();
+        const anchor = document.createElement("button");
+        document.body.appendChild(anchor);
+        const isTooltipShown = () => anchor.dispatchEvent(
+            new Event("show.bs.tooltip", { cancelable: true }));
+        try {
+            expect(isTooltipShown()).toBe(true);
+            act(() => {
+                host.handleEvent("shortcutHintsRequested", { sections: SECTIONS, anchor });
+            });
+            expect(isTooltipShown()).toBe(false);
+            act(() => { closeShortcutHints(); });
+            expect(isTooltipShown()).toBe(true);
         } finally {
             anchor.remove();
         }

@@ -1,19 +1,25 @@
 import "./shortcut_hints_kbd.css";
 import "./shortcut_hints_panel.css";
 
-import { createPortal } from "preact/compat";
-import { useCallback, useEffect, useRef, useState } from "preact/hooks";
+import { autoUpdate } from "@floating-ui/dom";
+import clsx from "clsx";
+import { createPortal, Fragment } from "preact";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 
 import { t } from "../../services/i18n.js";
 import keyboard_actions from "../../services/keyboard_actions.js";
 import type { ShortcutHint, ShortcutHintSection } from "../../services/shortcut_hints.js";
-import { useTriliumEvent } from "../react/hooks.js";
+import { useTriliumEvent } from "../react/hooks/events.js";
+import { placeFloating } from "../react/Popup.js";
 import { renderShortcutKbds } from "../react/shortcut_kbd.js";
 
 /** How long the panel stays up when left untouched. Paused while hovered; other signals dismiss it sooner. */
 const AUTO_DISMISS_MS = 5000;
 /** Gap between an anchor (help button) and the dropdown. */
 const ANCHOR_GAP = 6;
+
+/** Closes the panel that is open, or `null` while none is. */
+let closeOpenPanel: (() => void) | null = null;
 
 interface OpenState {
     sections: ShortcutHintSection[];
@@ -25,7 +31,7 @@ export default function ShortcutHintsPanel() {
     // `undefined` means closed. Only ever set with a non-empty section list, so presence == open.
     const [ state, setState ] = useState<OpenState>();
     const panelRef = useRef<HTMLDivElement>(null);
-    const timerRef = useRef<number>();
+    const timerRef = useRef<number | undefined>(undefined);
     // Kept in a ref so the outside-click handler always sees the current anchor without re-subscribing.
     const anchorRef = useRef<HTMLElement | null>(null);
     anchorRef.current = state?.anchor ?? null;
@@ -49,12 +55,16 @@ export default function ShortcutHintsPanel() {
     useTriliumEvent("activeContextChanged", close);
 
     const isOpen = state !== undefined;
+    const isPersistent = !!state?.sections.some((section) => section.isPersistent);
     useEffect(() => {
         if (!isOpen) {
             clearTimer();
             return;
         }
-        startTimer();
+        if (!isPersistent) {
+            startTimer();
+        }
+        closeOpenPanel = close;
 
         function onKeyDown(e: KeyboardEvent) {
             if (e.key === "Escape") close();
@@ -69,24 +79,46 @@ export default function ShortcutHintsPanel() {
         document.addEventListener("mousedown", onMouseDown);
         return () => {
             clearTimer();
+            if (closeOpenPanel === close) {
+                closeOpenPanel = null;
+            }
             document.removeEventListener("keydown", onKeyDown);
             document.removeEventListener("mousedown", onMouseDown);
         };
-    }, [ isOpen, startTimer, clearTimer, close ]);
+    }, [ isOpen, isPersistent, startTimer, clearTimer, close ]);
+
+    // Under the anchor with the right edges lined up, flipped and shifted as the window requires,
+    // and following the anchor while it moves.
+    const anchor = state?.anchor;
+    // The tooltip of the anchor would cover the panel, so it stays hidden while the panel is open.
+    useEffect(() => {
+        if (!anchor) return;
+        const preventTooltip = (event: Event) => event.preventDefault();
+        anchor.addEventListener("show.bs.tooltip", preventTooltip);
+        return () => anchor.removeEventListener("show.bs.tooltip", preventTooltip);
+    }, [ anchor ]);
+    useLayoutEffect(() => {
+        const panel = panelRef.current;
+        if (!panel || !anchor) return;
+        return autoUpdate(anchor, panel, () => void placeFloating(panel, anchor, {
+            placement: "bottom-end",
+            offset: ANCHOR_GAP
+        }));
+    }, [ anchor ]);
 
     if (!state) {
         return null;
     }
 
-    // Anchored: position the dropdown beside the anchor, right edges aligned. The rect is a
-    // genuinely dynamic value, so it belongs in an inline style rather than CSS.
-    const anchorRect = state.anchor?.getBoundingClientRect();
-    const style = anchorRect ? anchoredStyle(anchorRect) : undefined;
-
     // Portal to <body> so no transformed / contained / overflow-clipped ancestor breaks the fixed
     // positioning or hides it behind content.
     return createPortal(
-        <div ref={panelRef} className="shortcut-hints-panel tn-shortcut-hints-kbd" style={style} onMouseEnter={clearTimer} onMouseLeave={startTimer}>
+        <div
+            ref={panelRef}
+            className={clsx("shortcut-hints-panel tn-shortcut-hints-kbd", state.anchor && "anchored")}
+            onMouseEnter={clearTimer}
+            onMouseLeave={isPersistent ? undefined : startTimer}
+        >
             <ShortcutHintsSections sections={state.sections} />
             {/* Keyboard users get the Esc reminder; mouse users (opened via the button) click away. */}
             {!state.anchor && (
@@ -99,34 +131,26 @@ export default function ShortcutHintsPanel() {
     );
 }
 
-/**
- * Where an anchored panel stands: under the anchor, or over it where there is more room that way.
- *
- * Which side it takes is read off the room around the anchor rather than told to it, so a button
- * pinned to the foot of what it sits over drops its panel upwards instead of off the window. The
- * side not used is cleared, the corner placement the stylesheet gives otherwise being the one that
- * would fight it.
- */
-function anchoredStyle(anchor: DOMRect) {
-    const right = `${Math.max(ANCHOR_GAP, window.innerWidth - anchor.right)}px`;
-    const opensUp = window.innerHeight - anchor.bottom < anchor.top;
-
-    return opensUp
-        ? { bottom: `${window.innerHeight - anchor.top + ANCHOR_GAP}px`, top: "auto", right }
-        : { top: `${anchor.bottom + ANCHOR_GAP}px`, bottom: "auto", right };
+/** Closes the open panel, as Escape does. Returns whether one was open. */
+export function closeShortcutHints(): boolean {
+    const close = closeOpenPanel;
+    close?.();
+    return !!close;
 }
 
 export function ShortcutHintsSections({ sections }: { sections: ShortcutHintSection[] }) {
     return (
         <>
-            {sections.map((section, i) => (
-                <div className="shortcut-hints-section" key={i}>
-                    {section.titleKey && <div className="shortcut-hints-section-title">{t(section.titleKey)}</div>}
-                    <dl className="shortcut-hints-list">
-                        {section.hints.map((hint, j) => <HintRow hint={hint} key={j} />)}
-                    </dl>
-                </div>
-            ))}
+            {sections.map((section, i) => section.content
+                ? <Fragment key={i}>{section.content()}</Fragment>
+                : (
+                    <div className="shortcut-hints-section" key={i}>
+                        {section.titleKey && <div className="shortcut-hints-section-title">{t(section.titleKey)}</div>}
+                        <dl className="shortcut-hints-list">
+                            {section.hints.map((hint, j) => <HintRow hint={hint} key={j} />)}
+                        </dl>
+                    </div>
+                ))}
         </>
     );
 }
@@ -150,7 +174,12 @@ function HintRow({ hint }: { hint: ShortcutHint }) {
         return () => { cancelled = true; };
     }, [ hint ]);
 
-    const description = hint.labelKey ? t(hint.labelKey) : friendlyName ?? "";
+    let description = friendlyName ?? "";
+    if ("label" in hint) {
+        description = hint.label;
+    } else if (hint.labelKey) {
+        description = t(hint.labelKey);
+    }
 
     // `dt`/`dd` are direct children of the section's `dl`, so they align as the two grid columns:
     // action label (left) then shortcut keys (right).

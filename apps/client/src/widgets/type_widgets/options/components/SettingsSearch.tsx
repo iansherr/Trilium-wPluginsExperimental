@@ -5,7 +5,7 @@ import { RefObject } from "preact";
 import { t } from "../../../../services/i18n";
 import ActionButton from "../../../react/ActionButton";
 import FormTextBox from "../../../react/FormTextBox";
-import { useSyncedRef } from "../../../react/hooks";
+import { useSyncedRef } from "../../../react/hooks/dom";
 
 interface SettingsSearchProps {
     query: string;
@@ -14,7 +14,7 @@ interface SettingsSearchProps {
     onFocus?(): void;
     /** What the field looks through, where that is something other than the settings. */
     placeholder?: string;
-    inputRef?: RefObject<HTMLInputElement>;
+    inputRef?: RefObject<HTMLInputElement | null>;
 }
 
 /**

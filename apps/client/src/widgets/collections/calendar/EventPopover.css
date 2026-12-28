@@ -1,7 +1,6 @@
 .calendar-event-popover {
-    /* Held to the window: Popper shifts a card too wide for the room into the viewport rather than
-       narrowing it, so an unclamped width would hang off the edge.
-       Must agree with `MAX_ANCHOR_WIDTH` in selection.ts. */
+    /* `Popover` shifts a card wider than the free space back into the viewport without narrowing
+       it, so the width is clamped here. Must agree with `MAX_ANCHOR_WIDTH` in selection.ts. */
     width: min(480px, calc(100vw - 4rem));
     /* As tall as the event needs; what it holds scrolls within it (see the body below). */
     max-height: min(640px, 85vh);
@@ -26,11 +25,22 @@
 
     .calendar-event-popover-header {
         display: flex;
-        align-items: center;
+        flex-direction: column;
         gap: 4px;
-        padding: 4px 9px;
+        padding: 4px 9px 8px;
         border-bottom: 1px solid var(--main-border-color);
         flex-shrink: 0;
+
+        /* Lines the toolbar up with the body's fields, whose padding is 1px wider. */
+        > .tn-embedded-note-actions {
+            padding-inline: 1px;
+        }
+    }
+
+    .calendar-event-popover-title {
+        display: flex;
+        align-items: center;
+        gap: 4px;
 
         > .title-row {
             flex: 1;
@@ -55,7 +65,7 @@
 /*
  * The same event as a sheet (see EventSheet). What heads it, the surface and the way out are the
  * dialog's, and its head is dressed as the quick editor's (see the shared rules in
- * PopupEditor.css); what is left here is how tall it stands and the body inside it.
+ * TitleRow.css); what is left here is how tall it stands and the body inside it.
  */
 .modal.calendar-event-sheet .modal-dialog {
     /* As tall as a dialog may stand, the quick editor's own bargain: a note's editor wants the
@@ -91,4 +101,14 @@
     padding: 0;
     overflow: visible;
     scrollbar-gutter: auto;
+}
+
+.calendar-event-occurrence {
+    .calendar-event-occurrence-hint {
+        margin: 0;
+        /* The row's icon column plus its 6px gap, so the hint lines up with the date. */
+        padding-inline-start: calc(var(--icon-button-size) + 6px);
+        font-size: 0.85em;
+        color: var(--muted-text-color);
+    }
 }

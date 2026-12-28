@@ -69,6 +69,11 @@ export default class App {
                 value: isMobile ? "mobile" : "desktop"
             }
         ]);
+        // The default 1280x720 lays the mobile layout out as a tablet, with the tree docked
+        // (`STACKED_TREE_LAYOUT`), so mobile tests run at a phone's size.
+        if (isMobile) {
+            await this.page.setViewportSize({ width: 390, height: 844 });
+        }
 
         if (!url) {
             url = "/";
@@ -116,20 +121,18 @@ export default class App {
     async goToNoteInNewTab(noteTitle: string) {
         const autocomplete = this.currentNoteSplit.locator(".note-autocomplete");
         await expect(autocomplete).toBeVisible();
-        // The algolia autocomplete listens to keyboard events. `fill()` only
-        // dispatches `input`, which doesn't reliably open the dropdown — clear
-        // and type with real key events instead.
+        // Typed with real key events, as a person types, rather than `fill()`.
         await autocomplete.click();
         await autocomplete.clear();
         await autocomplete.pressSequentially(noteTitle);
 
-        // The best candidate follows the two creation suggestions ("Create note" and
-        // "Create child note"). Asserting on the suggestion itself (instead of the parent
-        // `.note-detail-empty-results`, which also contains the recent-notes
-        // list) ensures the dropdown actually opened.
+        // The notes come first, ahead of the search and creation rows, which also carry the
+        // title. Asserting on the suggestion itself (instead of the parent
+        // `.note-detail-empty-results`, which also contains the recent-notes list) ensures the
+        // dropdown actually opened.
         const suggestionSelector = this.currentNoteSplit
-            .locator(".note-detail-empty-results .aa-suggestion")
-            .nth(2);
+            .locator(".note-detail-empty-results .note-suggestion-list > .dropdown-item")
+            .first();
         await expect(suggestionSelector).toContainText(noteTitle);
         await suggestionSelector.click();
     }
@@ -169,6 +172,11 @@ export default class App {
         // Page in Playwright is not updated somehow, need to click on the tab to make sure it's rendered
         const tab = await this.getTab(0);
         await tab.click();
+        // The tabs are saved a second after they change, so a test that ends sooner would leave
+        // its tabs to the next one.
+        await this.page.evaluate(async () => {
+            await (window as any).glob.appContext.tabManager.tabsUpdate.updateNowIfNecessary();
+        });
     }
 
     /**
@@ -201,7 +209,7 @@ export default class App {
         const noteActionsButton = this.currentNoteSplit.locator(".note-actions");
         await noteActionsButton.click();
 
-        const dropdownMenu = noteActionsButton.locator(".dropdown-menu").first();
+        const dropdownMenu = this.page.locator(".tn-dropdown-portal.note-actions .dropdown-menu").first();
         await this.page.waitForTimeout(100);
         await expect(dropdownMenu).toBeVisible();
         dropdownMenu.getByText(itemToFind).click();

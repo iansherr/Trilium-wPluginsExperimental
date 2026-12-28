@@ -1,6 +1,7 @@
 import "./SegmentedChoice.css";
 
 import clsx from "clsx";
+import type { ComponentChildren } from "preact";
 
 import { isMobile } from "../../services/utils";
 import SimpleBadge from "./Badge";
@@ -13,8 +14,15 @@ export interface SegmentedChoiceOption<T extends string> {
     label?: string;
     /** An icon class without its `bx` prefix, e.g. `bx-square`. */
     icon?: string;
+    /** The SVG of an icon drawn in place of {@link icon}, such as a CKEditor toolbar item's. */
+    iconSvg?: string;
     /** What the option is called, for an option that shows as an icon alone. */
     title?: string;
+    /**
+     * A drawing shown above the label, for options told apart by a picture that no icon of the icon
+     * font has, such as the box sizes of an include.
+     */
+    glyph?: ComponentChildren;
     /**
      * How much the option holds, shown as a badge after its name.
      *
@@ -46,6 +54,12 @@ interface SegmentedChoiceProps<T extends string> {
      * segments anywhere, and hiding those behind a menu costs a press for nothing.
      */
     collapseOnMobile?: boolean;
+    /**
+     * Also draws the dropdown, which replaces the group while the nearest size container
+     * (`container-type: inline-size`) is at most 700px wide. For a group whose room changes on any
+     * screen, such as in a pane of a split.
+     */
+    collapseWhenNarrow?: boolean;
 }
 
 /**
@@ -53,16 +67,32 @@ interface SegmentedChoiceProps<T extends string> {
  * between a few named views or sections where a dropdown would hide the alternatives.
  *
  * Where there is no room for the row — a mobile screen, with {@link SegmentedChoiceProps.collapseOnMobile}
- * set — the same choice is shown as a dropdown instead.
+ * set — the same choice is shown as a dropdown instead. With
+ * {@link SegmentedChoiceProps.collapseWhenNarrow}, a narrow container shows the dropdown too.
  */
-export default function SegmentedChoice<T extends string>({ options, currentValue, onChange, className, disabled, collapseOnMobile }: SegmentedChoiceProps<T>) {
+export default function SegmentedChoice<T extends string>({
+    options, currentValue, onChange, className, disabled, collapseOnMobile, collapseWhenNarrow
+}: SegmentedChoiceProps<T>) {
+    const collapsed = (
+        <CollapsedChoice
+            options={options}
+            currentValue={currentValue}
+            onChange={onChange}
+            className={className}
+            disabled={disabled}
+        />
+    );
     if (collapseOnMobile && isMobile()) {
-        return <CollapsedChoice options={options} currentValue={currentValue} onChange={onChange} className={className} disabled={disabled} />;
+        return collapsed;
     }
 
-    return (
-        <ButtonGroup size="sm" className={clsx("tn-segmented-choice", className)}>
-            {options.map(({ value, label, icon, title, count }) => (
+    const group = (
+        <ButtonGroup
+            size="sm"
+            className={clsx("tn-segmented-choice",
+                collapseWhenNarrow && "tn-segmented-choice-expanded", className)}
+        >
+            {options.map(({ value, label, icon, iconSvg, title, glyph, count }) => (
                 <Button
                     key={value}
                     // Name and count share one inline box, rather than being two children of the
@@ -70,29 +100,52 @@ export default function SegmentedChoice<T extends string>({ options, currentValu
                     // out against the row's centre line instead of against the text, and lands a
                     // pixel above it. Inside a line box it aligns to the text itself, in the text's
                     // own units.
-                    text={count !== undefined ? (
+                    text={withGlyph(glyph, count !== undefined ? (
                         <span class="tn-segmented-choice-label">
                             {label}
                             <SimpleBadge className="tn-segmented-choice-count" title={count} />
                         </span>
-                    ) : (label ?? "")}
+                    ) : (label ?? ""))}
                     icon={icon}
+                    iconSvg={iconSvg}
                     title={title}
                     size="small"
                     disabled={disabled}
-                    className={clsx(currentValue === value && "active")}
+                    aria-pressed={currentValue === value}
+                    className={clsx(currentValue === value && "active", {
+                        "tn-segmented-choice-with-glyph": glyph
+                    })}
                     onClick={() => onChange(value)}
                 />
             ))}
         </ButtonGroup>
     );
+    if (!collapseWhenNarrow) {
+        return group;
+    }
+
+    return <>
+        {group}
+        <div className="tn-segmented-choice-collapsed">{collapsed}</div>
+    </>;
+}
+
+/** The label of a segment, under its glyph if it has one. */
+function withGlyph(glyph: ComponentChildren, label: ComponentChildren) {
+    if (!glyph) return label;
+    return <>
+        <span className="tn-segmented-choice-glyph" aria-hidden="true">{glyph}</span>
+        <span className="tn-segmented-choice-glyph-label">{label}</span>
+    </>;
 }
 
 /**
  * The narrow rendering of a {@link SegmentedChoice}: the same options as one dropdown, labelled with
  * whichever is current.
  */
-function CollapsedChoice<T extends string>({ options, currentValue, onChange, className, disabled }: Omit<SegmentedChoiceProps<T>, "collapseOnMobile">) {
+function CollapsedChoice<T extends string>({
+    options, currentValue, onChange, className, disabled
+}: Omit<SegmentedChoiceProps<T>, "collapseOnMobile" | "collapseWhenNarrow">) {
     // An icon per line, or a check mark against the current one — a list mixing the two would show the
     // current option's icon replaced by the mark, which reads as the option having changed.
     const hasIcons = options.some(({ icon }) => icon);
@@ -101,8 +154,7 @@ function CollapsedChoice<T extends string>({ options, currentValue, onChange, cl
         // An option that shows as an icon alone still needs its name once it is a line of text.
         label: label ?? title ?? value,
         icon: icon ? `bx ${icon}` : undefined,
-        // A menu line has the width for the count beside the name, so it goes there as a plain suffix
-        // rather than as the badge that keeps it legible against a button's own fill.
+        // Plain text at the end of the row; a segment needs the badge for contrast with its fill.
         count: count !== undefined ? String(count) : undefined
     }));
 
@@ -117,10 +169,7 @@ function CollapsedChoice<T extends string>({ options, currentValue, onChange, cl
             currentValue={currentValue}
             onChange={(newValue) => onChange(newValue as T)}
             disabled={disabled}
-            // A handful of options, so the menu never scrolls — see the prop's own note.
-            noDropdownListStyle
-            // This only ever renders on a phone, where a menu is a sheet from the bottom of the
-            // screen rather than a box beside the control it belongs to.
+            // On a phone, a menu is a sheet from the bottom of the screen.
             mobileBottomSheet
         />
     );

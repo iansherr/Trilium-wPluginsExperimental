@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 
-import BUILTIN_ATTRIBUTES, { type FilterLabelsByType, type LabelNames, type RelationNames } from "./builtin_attributes.js";
+import BUILTIN_ATTRIBUTES, {
+    type FilterLabelsByType, isReminderGrantLabel, isReminderServiceLabel, type LabelNames,
+    REMINDER_GRANT_LABELS, REMINDER_SERVICE_LABELS, type RelationNames
+} from "./builtin_attributes.js";
 import { LABEL_TYPES } from "./promoted_attribute_definition_parser.js";
 
 describe("BUILTIN_ATTRIBUTES", () => {
@@ -52,6 +55,51 @@ describe("BUILTIN_ATTRIBUTES", () => {
     });
 });
 
+describe("the labels of reminders", () => {
+    it("marks the grant labels dangerous, and declares the labels of the service", () => {
+        const labels = new Map(BUILTIN_ATTRIBUTES
+            .filter((attr) => attr.type === "label")
+            .map((attr) => [ attr.name, attr ]));
+
+        expect(REMINDER_GRANT_LABELS).toHaveLength(16);
+        expect(REMINDER_SERVICE_LABELS).toHaveLength(3);
+        for (const name of REMINDER_GRANT_LABELS) {
+            expect(labels.get(name)?.isDangerous, name).toBe(true);
+        }
+        expect(REMINDER_GRANT_LABELS).toEqual(expect.arrayContaining([ "reminder:notifyBeforeStart",
+            "reminder:notifyBeforeEnd", "reminder:priority", "reminder:notifyInAdvance" ]));
+        for (const name of [ "reminder:priority", "due:priority" ]) {
+            expect(labels.get(name)?.selectOptions, name).toEqual([ "low", "medium", "high" ]);
+        }
+        for (const name of REMINDER_SERVICE_LABELS) {
+            expect(labels.has(name), name).toBe(true);
+            expect(labels.get(name)?.isDangerous, name).toBeUndefined();
+        }
+        expect([ ...REMINDER_GRANT_LABELS, ...REMINDER_SERVICE_LABELS ]
+            .filter((name) => labels.get(name)?.hasUserValue))
+            .toEqual([ "reminder", "reminder:description", "due", "due:description",
+                "notificationGroup" ]);
+    });
+
+    it("reads a name as isAttributeDangerous() does: trimmed, in any case, after child:", () => {
+        for (const name of [
+            "reminder", " Reminder:Description ", "child:child:notificationGroup", "due",
+            "due:priority", "child:due", "Due:Snooze"
+        ]) {
+            expect(isReminderGrantLabel(name), name).toBe(true);
+            expect(isReminderServiceLabel(name), name).toBe(false);
+        }
+        for (const name of [ "reminder:state", "CHILD:Reminder:Activated", " reminder:mark " ]) {
+            expect(isReminderServiceLabel(name), name).toBe(true);
+            expect(isReminderGrantLabel(name), name).toBe(false);
+        }
+        for (const name of [ "disabled:reminder", "disabled:reminder:state", "label:reminder",
+            "reminder:states", "reminders", "", "dueDate", "taskSeries", "disabled:due" ]) {
+            expect(isReminderGrantLabel(name) || isReminderServiceLabel(name), name).toBe(false);
+        }
+    });
+});
+
 /**
  * The point of deriving the name types from the list above is that a name cannot be known to one and
  * missing from the other. These assertions fail at build time rather than at run time, so they carry no
@@ -65,6 +113,9 @@ describe("derived name types", () => {
         // Dangerous attributes get their `disabled:` form generated, rather than enumerated by hand.
         const disabledLabel: LabelNames = "disabled:webViewSrc";
         const disabledRelation: RelationNames = "disabled:renderNote";
+        // So do the harmless ones that opt in to being switched off.
+        const disabledImage: RelationNames = "disabled:map:image";
+        const disabledStyle: LabelNames = "disabled:map:style";
 
         const flag: FilterLabelsByType<boolean> = "archived";
         const text: FilterLabelsByType<string> = "searchString";
@@ -76,7 +127,9 @@ describe("derived name types", () => {
         // @ts-expect-error `archived` is a flag, so it is absent from the string-valued subset
         const wrongValueType: FilterLabelsByType<string> = "archived";
 
-        expect([ label, relation, disabledLabel, disabledRelation, flag, text, count, unknown, wrongValueType ])
-            .toHaveLength(9);
+        expect([
+            label, relation, disabledLabel, disabledRelation, disabledImage, disabledStyle, flag, text,
+            count, unknown, wrongValueType
+        ]).toHaveLength(11);
     });
 });

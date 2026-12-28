@@ -1,5 +1,9 @@
-import { beforeAll, describe, expect, it } from "vitest";
+import {
+    CANVAS_ATTACHMENT_MIME, type SaveConflictResponse, type SavedAttachmentBase
+} from "@triliumnext/commons";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 
+import { getImageProvider } from "../../services/image_provider";
 import { getSql } from "../../services/sql/index";
 import { createTextNote } from "../../test/api_fixtures";
 import { CoreApiTester } from "../../test/api_tester";
@@ -124,6 +128,20 @@ describe("Attachments API (core)", () => {
             expect(res.body.map((a) => a.title).sort()).toEqual([ "First", "Second" ]);
         });
 
+        it("returns no siblings for an attachment owned by a revision", async () => {
+            const { noteId } = await createTextNote(api, { title: "Revision owner" });
+            await saveAttachment(noteId, { title: "Copied into the revision" });
+            const revision = await api.post<{ revisionId: string }>(`/api/notes/${noteId}/revision`, { body: {} });
+            const revisionAttachmentId = getSql().getValue<string>(
+                "SELECT attachmentId FROM attachments WHERE ownerId = ?", [ revision.body.revisionId ]
+            );
+            expect(revisionAttachmentId).toBeTruthy();
+
+            const res = await api.get<AttachmentPojo[]>(`/api/attachments/${revisionAttachmentId}/all`);
+            expect(res.status).toBe(200);
+            expect(res.body).toEqual([]);
+        });
+
         it("returns the attachment blob", async () => {
             const { noteId } = await createTextNote(api, { title: "Blob owner" });
             const saved = await saveAttachment(noteId, {
@@ -173,6 +191,33 @@ describe("Attachments API (core)", () => {
             expect(res.body.uploaded).toBe(true);
             expect(res.body.url).toContain(`#root/${noteId}`);
             expect(res.body.url).toContain("viewMode=attachments");
+        });
+
+        it("saves an Excalidraw file as a canvas drawing, whatever type the browser sends", async () => {
+            const { noteId } = await createTextNote(api, { title: "Drawing upload target" });
+            const drawing = JSON.stringify({ type: "excalidraw", version: 2, elements: [] });
+
+            const res = await api.post<{ uploaded: boolean }>(
+                `/api/notes/${noteId}/attachments/upload`,
+                {
+                    file: {
+                        originalname: "Drawing.excalidraw",
+                        mimetype: "application/octet-stream",
+                        buffer: Buffer.from(drawing)
+                    }
+                }
+            );
+            expect(res.body.uploaded).toBe(true);
+
+            const list = await api.get<AttachmentPojo[]>(`/api/notes/${noteId}/attachments`);
+            const [ attachment ] = list.body;
+            expect(attachment).toMatchObject({
+                role: "file", mime: CANVAS_ATTACHMENT_MIME, title: "Drawing.excalidraw"
+            });
+            const blob = await api.get<{ content: string }>(
+                `/api/attachments/${attachment.attachmentId}/blob`
+            );
+            expect(blob.body.content).toBe(drawing);
         });
 
         it("uploads an image file as an image attachment", async () => {
@@ -236,6 +281,35 @@ describe("Attachments API (core)", () => {
             expect(attachment).toMatchObject({ role: "image", mime: "image/x-icon" });
         });
 
+        it("stores a picture unchanged as an image, linked to on request", async () => {
+            const { noteId } = await createTextNote(api, { title: "Picture as link target" });
+            // Past the 40 characters at which "Upload image" names a picture plain "image".
+            const originalname = "a picture with a name long enough to be trimmed.png";
+            const processImage = vi.spyOn(getImageProvider(), "processImage");
+
+            const res = await api.post<{ uploaded: boolean; url: string }>(
+                `/api/notes/${noteId}/attachments/upload`,
+                {
+                    query: { link: "true" },
+                    file: { originalname, mimetype: "image/png", buffer: PIXEL_PNG }
+                }
+            );
+            expect(res.status).toBe(200);
+            expect(res.body.uploaded).toBe(true);
+
+            const list = await api.get<AttachmentPojo[]>(`/api/notes/${noteId}/attachments`);
+            const [ attachment ] = list.body;
+            expect(attachment)
+                .toMatchObject({ role: "image", mime: "image/png", title: originalname });
+            const { attachmentId } = attachment;
+            expect(res.body.url)
+                .toBe(`#root/${noteId}?viewMode=attachments&attachmentId=${attachmentId}`);
+
+            // Not shrunk, whatever the image compression option says.
+            expect(processImage).toHaveBeenCalledWith(expect.anything(), originalname, false);
+            processImage.mockRestore();
+        });
+
         it("reports a missing upload when no file is present", async () => {
             const { noteId } = await createTextNote(api, { title: "No file target" });
 
@@ -256,6 +330,110 @@ describe("Attachments API (core)", () => {
             expect(saved.attachmentId).toBeTruthy();
             expect(saved.role).toBe("file");
             expect(saved.mime).toBe("text/plain");
+        });
+
+        it("updates the attachment matched by title or id, and ignores an unknown matchBy", async () => {
+            const { noteId } = await createTextNote(api, { title: "Match owner" });
+            const original = await saveAttachment(noteId, { title: "Matched", content: "v1" });
+
+            const byTitle = await api.post(`/api/notes/${noteId}/attachments`, {
+                query: { matchBy: "title" },
+                body: { role: "file", mime: "text/plain", title: "Matched", content: "v2" }
+            });
+            expect(byTitle.status).toBe(204);
+            const byId = await api.post(`/api/notes/${noteId}/attachments`, {
+                query: { matchBy: "attachmentId" },
+                body: { attachmentId: original.attachmentId, role: "file", mime: "text/plain", title: "Renamed", content: "v3" }
+            });
+            expect(byId.status).toBe(204);
+            const unknown = await api.post(`/api/notes/${noteId}/attachments`, {
+                query: { matchBy: "bogus" },
+                body: { attachmentId: original.attachmentId, role: "file", mime: "text/plain", title: "Again", content: "v4" }
+            });
+            expect(unknown.status).toBe(204);
+
+            const list = await api.get<AttachmentPojo[]>(`/api/notes/${noteId}/attachments`);
+            // Each save matched the existing attachment and replaced its content, so no other one appeared.
+            expect(list.body.map((a) => a.attachmentId)).toEqual([ original.attachmentId ]);
+        });
+
+        it("refuses a save based on a blob that the attachment no longer has", async () => {
+            const { noteId } = await createTextNote(api, { title: "Conflict owner" });
+            const original = await saveAttachment(noteId, { title: "Drawing", content: "v1" });
+            const url = `/api/notes/${noteId}/attachments`;
+            const { attachmentId } = original;
+            const row = { attachmentId, role: "file", mime: "text/plain", title: "Drawing" };
+            const readContent = async () => (await api.get<{ content: string }>(
+                `/api/attachments/${attachmentId}/blob`)).body.content;
+            const countRevisions = () => getSql().getValue<number>(
+                "SELECT COUNT(*) FROM revisions WHERE noteId = ?", [ noteId ]);
+
+            const saved = await api.post<SavedAttachmentBase>(url, {
+                body: { ...row, content: "v2", blobId: original.blobId }
+            });
+            expect(saved.status).toBe(200);
+            expect(saved.body).toMatchObject({ attachmentId, title: "Drawing" });
+            expect(saved.body.blobId).not.toBe(original.blobId);
+
+            // Based on the blob that the save above replaced.
+            const refused = await api.post<SaveConflictResponse>(url, {
+                body: { ...row, content: "v3", blobId: original.blobId }
+            });
+            expect(refused.status).toBe(409);
+            expect(refused.body).toMatchObject({
+                reason: "version", type: "text", isVersioned: true,
+                attachments: [ { attachmentId, title: "Drawing", blobId: saved.body.blobId } ]
+            });
+            expect(await readContent()).toBe("v2");
+
+            // Keeping this version saves over the other one, which a revision of the note keeps.
+            const revisions = countRevisions();
+            const kept = await api.post<SavedAttachmentBase>(url, {
+                body: { ...row, content: "v3", blobId: saved.body.blobId, keepOther: true }
+            });
+            expect(kept.status).toBe(200);
+            expect(await readContent()).toBe("v3");
+            expect(countRevisions()).toBe(revisions + 1);
+
+            // A save without a blob replaces the attachment as it is, and one keeping needs it.
+            const unconditional = await api.post(url, { body: { ...row, content: "v4" } });
+            expect(unconditional.status).toBe(204);
+            expect(await readContent()).toBe("v4");
+            const keepingBlind = await api.post(url, {
+                body: { ...row, content: "v5", keepOther: true }
+            });
+            expect(keepingBlind.status).toBe(400);
+            expect(await readContent()).toBe("v4");
+        });
+
+        it("checks the blob of a save by title, and creates one without an ID", async () => {
+            const { noteId } = await createTextNote(api, { title: "Conflict by title" });
+            const original = await saveAttachment(noteId, { title: "Drawing", content: "v1" });
+            const url = `/api/notes/${noteId}/attachments`;
+            const row = { role: "file", mime: "text/plain", title: "Drawing" };
+            const byTitle = { matchBy: "title" };
+
+            const refused = await api.post<SaveConflictResponse>(url, {
+                query: byTitle, body: { ...row, content: "v2", blobId: "stale" }
+            });
+            expect(refused.status).toBe(409);
+            const saved = await api.post<SavedAttachmentBase>(url, {
+                query: byTitle, body: { ...row, content: "v2", blobId: original.blobId }
+            });
+            expect(saved.status).toBe(200);
+            expect(saved.body.attachmentId).toBe(original.attachmentId);
+
+            const created = await api.post<SavedAttachmentBase>(url, {
+                body: { ...row, content: "v3", blobId: "any" }
+            });
+            expect(created.status).toBe(200);
+            expect(created.body.attachmentId).not.toBe(original.attachmentId);
+
+            const invalid = await api.post(url, { body: { ...row, content: "v4", blobId: 42 } });
+            expect(invalid.status).toBe(400);
+            const list = await api.get<AttachmentPojo[]>(`/api/notes/${noteId}/attachments`);
+            expect(list.body.map((a) => a.attachmentId).toSorted()).toStrictEqual(
+                [ original.attachmentId, created.body.attachmentId ].toSorted());
         });
 
         it("404s when saving an attachment on a missing note", async () => {
@@ -310,6 +488,16 @@ describe("Attachments API (core)", () => {
         it("404s when converting a missing attachment", async () => {
             const res = await api.post("/api/attachments/missingAttachment123/convert-to-note");
             expect(res.status).toBe(404);
+        });
+
+        it("400s annotating an attachment that is not a PDF", async () => {
+            const { noteId } = await createTextNote(api, { title: "Annotate owner" });
+            const saved = await saveAttachment(noteId, { title: "Not a PDF" });
+
+            const res = await api.post(`/api/attachments/${saved.attachmentId}/annotate-pdf`, {
+                body: { sheets: [ [ 1, 1 ] ] }
+            });
+            expect(res.status).toBe(400);
         });
     });
 

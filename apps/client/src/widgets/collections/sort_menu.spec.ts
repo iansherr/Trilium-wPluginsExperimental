@@ -5,6 +5,7 @@ import type { PromotedAttribute } from "./promoted_attributes";
 import {
     buildSortMenuItems, sortEntries, sortMenuTitle, type SortMenuOptions
 } from "./sort_menu";
+import type { StoredSortKey } from "./sorting";
 
 // i18next is never initialised under test, so `t` echoes the key it is given.
 vi.mock("../../services/i18n", () => ({ t: (key: string) => key }));
@@ -37,32 +38,32 @@ describe("buildSortMenuItems", () => {
     it("checks no sorting while nothing is sorted, and offers no direction", () => {
         const items = build();
 
-        expect(items[1]).toMatchObject({ trailingIcon: "bx bx-check" });
-        expect(items[2]).toMatchObject({ trailingIcon: undefined });
-        expect(items.at(-2)).toMatchObject({ enabled: false, trailingIcon: undefined });
-        expect(items.at(-1)).toMatchObject({ enabled: false, trailingIcon: undefined });
+        expect(items[1]).toMatchObject({ checked: true });
+        expect(items[2]).toMatchObject({ checked: false });
+        expect(items.at(-2)).toMatchObject({ enabled: false, checked: false });
+        expect(items.at(-1)).toMatchObject({ enabled: false, checked: false });
     });
 
     /** The order comes from above with a direction of its own, so there is none to pick here. */
     it("checks the collection's own order, and offers no direction with it", () => {
         const items = build({ orderBy: "default", isDescending: true });
 
-        expect(items[0]).toMatchObject({ trailingIcon: "bx bx-check" });
-        expect(items[1]).toMatchObject({ trailingIcon: undefined });
+        expect(items[0]).toMatchObject({ checked: true });
+        expect(items[1]).toMatchObject({ checked: false });
         expect(items.at(-2)).toMatchObject({ enabled: false });
-        expect(items.at(-1)).toMatchObject({ enabled: false, trailingIcon: "bx bx-check" });
+        expect(items.at(-1)).toMatchObject({ enabled: false, checked: true });
     });
 
     it("checks the key it sorts by, and the direction it sorts in", () => {
         const ascending = build({ orderBy: "title" });
-        expect(ascending[1]).toMatchObject({ trailingIcon: undefined });
-        expect(ascending[2]).toMatchObject({ trailingIcon: "bx bx-check" });
-        expect(ascending.at(-2)).toMatchObject({ enabled: true, trailingIcon: "bx bx-check" });
-        expect(ascending.at(-1)).toMatchObject({ enabled: true, trailingIcon: undefined });
+        expect(ascending[1]).toMatchObject({ checked: false });
+        expect(ascending[2]).toMatchObject({ checked: true });
+        expect(ascending.at(-2)).toMatchObject({ enabled: true, checked: true });
+        expect(ascending.at(-1)).toMatchObject({ enabled: true, checked: false });
 
         const descending = build({ orderBy: "title", isDescending: true });
-        expect(descending.at(-2)).toMatchObject({ trailingIcon: undefined });
-        expect(descending.at(-1)).toMatchObject({ trailingIcon: "bx bx-check" });
+        expect(descending.at(-2)).toMatchObject({ checked: false });
+        expect(descending.at(-1)).toMatchObject({ checked: true });
     });
 
     it("lists the attributes under the built-in keys, each with its own icon", () => {
@@ -78,8 +79,8 @@ describe("buildSortMenuItems", () => {
             `<span class="tn-menu-name">Due date</span>`,
             `<span class="tn-menu-name">Owner</span>`
         ]);
-        expect(items[4]).toMatchObject({ uiIcon: "bx bx-calendar", trailingIcon: undefined });
-        expect(items[5]).toMatchObject({ uiIcon: "bx bx-transfer", trailingIcon: "bx bx-check" });
+        expect(items[4]).toMatchObject({ uiIcon: "bx bx-calendar", checked: false });
+        expect(items[5]).toMatchObject({ uiIcon: "bx bx-transfer", checked: true });
     });
 
     it("escapes what a crafted attribute name would plant in the menu", () => {
@@ -206,6 +207,8 @@ describe("sortMenuTitle", () => {
     it("names an attribute as the collection names it, and an unknown one by its own name", () => {
         expect(sortMenuTitle({ orderBy: "attr:dueDate", attributes })).toBe("Due date");
         expect(sortMenuTitle({ orderBy: "attr:owner", attributes })).toBe("owner");
+        // A key of neither kind has no name but itself.
+        expect(sortMenuTitle({ orderBy: "priority" as StoredSortKey, attributes })).toBe("priority");
     });
 });
 
@@ -232,6 +235,8 @@ function attribute(fields: Partial<PromotedAttribute> & { name: string }): Promo
         drawnByCollection: false,
         definitionValue: "",
         isOwned: true,
+        isDefinedByItems: false,
+        isConflicting: false,
         isInheritable: true,
         ...fields
     };

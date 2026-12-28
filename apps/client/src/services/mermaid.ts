@@ -1,26 +1,43 @@
+import {
+    getMermaidConfig as getSharedMermaidConfig, type MermaidTheme, parseMermaidTheme
+} from "@triliumnext/commons/src/lib/mermaid_config.js";
 import type { MermaidConfig } from "mermaid";
 
-export function getMermaidConfig(): MermaidConfig {
-    const documentStyle = window.getComputedStyle(document.documentElement);
-    const mermaidTheme = documentStyle.getPropertyValue("--mermaid-theme") as "default";
+/** The Mermaid configuration in `theme`, or else in the `--mermaid-theme` of the page. */
+export function getMermaidConfig(theme = getMermaidTheme(document.documentElement)): MermaidConfig {
+    return getSharedMermaidConfig(theme);
+}
 
-    return {
-        theme: mermaidTheme.trim() as "default",
-        // Mermaid 12 made ELK the default layout and `neo` the default look. Both are pinned to the
-        // pre-12 values so diagrams already stored in notes keep rendering as they were written;
-        // front matter still overrides either one per diagram.
-        layout: "dagre",
-        look: "classic",
-        securityLevel: "antiscript",
-        flowchart: { useMaxWidth: false },
-        sequence: { useMaxWidth: false },
-        gantt: { useMaxWidth: false },
-        class: { useMaxWidth: false },
-        state: { useMaxWidth: false },
-        pie: { useMaxWidth: true },
-        journey: { useMaxWidth: false },
-        gitGraph: { useMaxWidth: false }
-    };
+/**
+ * The `--mermaid-theme` that applies at `element`, such as the one a presentation sets on its
+ * shadow host, or the page's one for a detached element.
+ */
+export function getMermaidTheme(element: Element) {
+    const styledElement = element.isConnected ? element : document.documentElement;
+    const style = window.getComputedStyle(styledElement);
+    return parseMermaidTheme(style.getPropertyValue("--mermaid-theme"));
+}
+
+let renderId = 0;
+
+/**
+ * Renders the Mermaid `source` to an SVG string in `theme` (by default the page's), or `""` for
+ * empty source. Throws on bad syntax.
+ */
+export async function renderMermaidSvg(source: string, theme?: MermaidTheme) {
+    if (!source.trim()) {
+        return "";
+    }
+
+    const mermaid = (await import("mermaid")).default;
+    mermaid.initialize({
+        startOnLoad: false,
+        ...(getMermaidConfig(theme) as any),
+    });
+
+    renderId++;
+    const { svg } = await mermaid.render(`mermaid-graph-${renderId}`, source);
+    return postprocessMermaidSvg(svg);
 }
 
 /**

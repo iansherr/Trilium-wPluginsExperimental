@@ -1,18 +1,23 @@
 import "./print_preview.css";
 
+import { isHandwritingNote } from "@triliumnext/commons/src/lib/notes.js";
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 
 import FNote from "../../entities/fnote";
 import { getBuiltinLabelSelectOptions } from "../../services/attributes";
 import { t } from "../../services/i18n";
+import { endLivePrint, startLivePrint } from "../../services/live_print";
 import toast from "../../services/toast";
+import { PRINTED_PAGE_SIZE } from "../collections/presentation/fit";
 import Button, { ButtonGroup } from "../react/Button";
 import Dropdown from "../react/Dropdown";
 import { FormListHeader, FormListItem } from "../react/FormList";
 import FormSelect from "../react/FormSelect";
 import FormTextBox, { FormTextBoxWithUnit } from "../react/FormTextBox";
-import { useNoteLabelBoolean, useNoteLabelWithDefault, useTriliumEvent } from "../react/hooks";
+import { useTriliumEvent } from "../react/hooks/events";
+import { useNoteLabelBoolean, useNoteLabelWithDefault } from "../react/hooks/note";
 import Modal from "../react/Modal";
+import NoItems from "../react/NoItems";
 import Slider from "../react/Slider";
 import PdfViewer from "../type_widgets/file/PdfViewer";
 import OptionsRow from "../type_widgets/options/components/OptionsRow";
@@ -81,6 +86,10 @@ function isValidPageRanges(value: string): boolean {
 export interface PrintPreviewData {
     note: FNote;
     notePath: string;
+    /** An element of the app window to print as it is on screen, instead of rendering the note again. */
+    liveTarget?: HTMLElement;
+    /** Selects "Save as PDF" instead of the default printer. */
+    destination?: "pdf";
 }
 
 interface PreviewOpts {
@@ -89,6 +98,7 @@ interface PreviewOpts {
     scale: number;
     margins: string;
     pageRanges: string;
+    documentPageSize: DocumentPageSize | undefined;
 }
 
 export default function PrintPreviewDialog() {
@@ -96,10 +106,15 @@ export default function PrintPreviewDialog() {
     const [pdfUrl, setPdfUrl] = useState<string>();
     const [note, setNote] = useState<FNote>();
     const [loading, setLoading] = useState(false);
-    const bufferRef = useRef<Uint8Array>();
+    const [error, setError] = useState<string>();
+    const bufferRef = useRef<Uint8Array | undefined>(undefined);
     const notePathRef = useRef("");
-    const pdfUrlRef = useRef<string>();
-
+    const pdfUrlRef = useRef<string | undefined>(undefined);
+    const requestIdRef = useRef(0);
+    /** The live print the dialog started for a live target, which every request names. */
+    const liveJobIdRef = useRef<number | undefined>(undefined);
+    /** A live print sent to the printer keeps the window prepared until `print-done` ends it. */
+    const isLivePrintSentRef = useRef(false);
 
     const [landscape, setLandscape] = useNoteLabelBoolean(note, "printLandscape");
     const [pageSize, setPageSize] = useNoteLabelWithDefault(note, "printPageSize", "Letter");
@@ -107,6 +122,10 @@ export default function PrintPreviewDialog() {
     const scale = parseFloat(scaleStr) || 1;
     const [marginsStr, setMarginsStr] = useNoteLabelWithDefault(note, "printMargins", "default");
     const { preset: marginPreset, custom: customMargins } = useMemo(() => parseMarginValue(marginsStr), [marginsStr]);
+    const documentPageSize = note && getDocumentPageSize(note);
+    // The paper options do not apply to a note printed on pages of its own size: a handwriting
+    // note prints each of its sheets, or its canvas, on a page of that size.
+    const hasOwnPageSize = !!documentPageSize || (!!note && isHandwritingNote(note.type, note.mime));
 
     // Page ranges are kept local — they're one-off per export, not a persistent preference.
     const [pageRanges, setPageRanges] = useState("");
@@ -116,6 +135,7 @@ export default function PrintPreviewDialog() {
     // any other value is the system printer name to use for silent printing.
     const [printers, setPrinters] = useState<PrinterInfo[]>([]);
     const [destination, setDestination] = useState<string>(DESTINATION_PDF);
+    const isPdfRequestedRef = useRef(false);
 
     useEffect(() => {
         const api = window.electronApi?.printing;
@@ -124,7 +144,7 @@ export default function PrintPreviewDialog() {
             const printerList = (list ?? []) as PrinterInfo[];
             setPrinters(printerList);
             const defaultPrinter = printerList.find((p) => p.isDefault);
-            if (defaultPrinter) setDestination(defaultPrinter.name);
+            if (defaultPrinter && !isPdfRequestedRef.current) setDestination(defaultPrinter.name);
         });
     }, [shown]);
 
@@ -142,8 +162,14 @@ export default function PrintPreviewDialog() {
         setLoading(false);
     }, []);
 
-    useTriliumEvent("showPrintPreview", (data: PrintPreviewData) => {
+    useTriliumEvent("showPrintPreview", async (data: PrintPreviewData) => {
         if (shown) return;
+
+        isLivePrintSentRef.current = false;
+        liveJobIdRef.current = data.liveTarget ? await startLivePrint(data.note, data.liveTarget) : undefined;
+
+        isPdfRequestedRef.current = data.destination === "pdf";
+        if (isPdfRequestedRef.current) setDestination(DESTINATION_PDF);
 
         setNote(data.note);
         notePathRef.current = data.notePath;
@@ -152,29 +178,27 @@ export default function PrintPreviewDialog() {
     });
 
     // Handle regeneration results via a persistent listener scoped to the
-    // dialog's lifecycle. A generation counter discards stale results when
+    // dialog's lifecycle. `requestIdRef` discards stale results when
     // multiple requests overlap.
     useEffect(() => {
         const api = window.electronApi?.printing;
         if (!shown || !api) return;
 
-        api.onExportAsPdfPreviewResult(({ buffer, error }) => {
+        api.onExportAsPdfPreviewResult(({ buffer, error, requestId }) => {
+            if (requestId !== requestIdRef.current) return;
             toast.closePersistent("printing");
             if (error) {
                 setLoading(false);
+                setError(error);
+                bufferRef.current = undefined;
                 if (pdfUrlRef.current) {
                     URL.revokeObjectURL(pdfUrlRef.current);
                     pdfUrlRef.current = undefined;
                     setPdfUrl(undefined);
                 }
-                toast.showPersistent({
-                    id: "print-preview-error",
-                    icon: "bx bx-error-circle",
-                    message: `${t("print_preview.render_error")}\n\n${error}`
-                });
                 return;
             }
-            toast.closePersistent("print-preview-error");
+            setError(undefined);
             if (buffer) {
                 updatePreview(buffer);
             }
@@ -190,12 +214,15 @@ export default function PrintPreviewDialog() {
 
         setLoading(true);
         api.exportAsPdfPreview({
+            requestId: ++requestIdRef.current,
             notePath: notePathRef.current,
+            liveJobId: liveJobIdRef.current,
             pageSize: opts.pageSize,
             landscape: opts.landscape,
             scale: opts.scale,
             margins: opts.margins,
-            pageRanges: opts.pageRanges
+            pageRanges: opts.pageRanges,
+            documentPageSize: opts.documentPageSize
         });
     }, []);
 
@@ -208,15 +235,25 @@ export default function PrintPreviewDialog() {
         isFirstGenerationRef.current = false;
 
         const handle = setTimeout(() => {
-            regeneratePreview({ landscape, pageSize, scale, margins: marginsStr, pageRanges: pageRanges.trim() });
+            regeneratePreview({
+                landscape, pageSize, scale, margins: marginsStr, pageRanges: pageRanges.trim(), documentPageSize
+            });
         }, delay);
         return () => clearTimeout(handle);
-    }, [shown, landscape, pageSize, scale, marginsStr, pageRanges, pageRangesValid, regeneratePreview]);
+    }, [
+        shown, landscape, pageSize, scale, marginsStr, pageRanges, pageRangesValid, regeneratePreview,
+        documentPageSize?.width, documentPageSize?.height
+    ]);
 
     function handleClose() {
+        if (liveJobIdRef.current !== undefined && !isLivePrintSentRef.current) {
+            endLivePrint(liveJobIdRef.current);
+        }
+        liveJobIdRef.current = undefined;
+        requestIdRef.current++;
         setShown(false);
         isFirstGenerationRef.current = true;
-        toast.closePersistent("print-preview-error");
+        setError(undefined);
         if (pdfUrlRef.current) {
             URL.revokeObjectURL(pdfUrlRef.current);
             pdfUrlRef.current = undefined;
@@ -237,13 +274,16 @@ export default function PrintPreviewDialog() {
     }
 
     function handlePrint(silent: boolean, deviceName?: string) {
+        isLivePrintSentRef.current = liveJobIdRef.current !== undefined;
         window.electronApi?.printing.printFromPreview({
             notePath: notePathRef.current,
+            liveJobId: liveJobIdRef.current,
             pageSize,
             landscape,
             scale,
             margins: marginsStr,
             pageRanges,
+            documentPageSize,
             silent,
             deviceName
         });
@@ -308,67 +348,73 @@ export default function PrintPreviewDialog() {
                             </Dropdown>
                         </OptionsRow>
 
-                        <OptionsRow name="orientation" label={t("print_preview.orientation")} stacked>
-                            <ButtonGroup className="print-preview-orientation">
-                                <Button
-                                    text={t("print_preview.portrait")}
-                                    icon="bx-rectangle bx-rotate-90"
-                                    className={!landscape ? "active" : ""}
-                                    onClick={() => setLandscape(false)}
+                        {!hasOwnPageSize && <>
+                            <OptionsRow name="orientation" label={t("print_preview.orientation")} stacked>
+                                <ButtonGroup className="print-preview-orientation">
+                                    <Button
+                                        text={t("print_preview.portrait")}
+                                        icon="bx-rectangle bx-rotate-90"
+                                        className={!landscape ? "active" : ""}
+                                        onClick={() => setLandscape(false)}
+                                        disabled={loading}
+                                        size="small"
+                                    />
+                                    <Button
+                                        text={t("print_preview.landscape")}
+                                        icon="bx-rectangle"
+                                        className={landscape ? "active" : ""}
+                                        onClick={() => setLandscape(true)}
+                                        disabled={loading}
+                                        size="small"
+                                    />
+                                </ButtonGroup>
+                            </OptionsRow>
+                        </>}
+
+                        {(!hasOwnPageSize || destination !== DESTINATION_PDF) && (
+                            <OptionsRow name="pageSize" label={t("print_preview.page_size")}>
+                                <FormSelect
+                                    values={PAGE_SIZES.map((size) => ({ key: size, title: size }))}
+                                    keyProperty="key"
+                                    titleProperty="title"
+                                    currentValue={pageSize}
+                                    onChange={setPageSize}
                                     disabled={loading}
-                                    size="small"
                                 />
-                                <Button
-                                    text={t("print_preview.landscape")}
-                                    icon="bx-rectangle"
-                                    className={landscape ? "active" : ""}
-                                    onClick={() => setLandscape(true)}
-                                    disabled={loading}
-                                    size="small"
-                                />
-                            </ButtonGroup>
-                        </OptionsRow>
-
-                        <OptionsRow name="pageSize" label={t("print_preview.page_size")}>
-                            <FormSelect
-                                values={PAGE_SIZES.map((size) => ({ key: size, title: size }))}
-                                keyProperty="key"
-                                titleProperty="title"
-                                currentValue={pageSize}
-                                onChange={setPageSize}
-                                disabled={loading}
-                            />
-                        </OptionsRow>
-
-                        <OptionsRow name="scale" label={t("print_preview.scale")} description={`${Math.round(scale * 100)}%`}>
-                            <Slider
-                                value={scale}
-                                min={0.1}
-                                max={2}
-                                step={0.1}
-                                onChange={handleScaleChange}
-                            />
-                        </OptionsRow>
-
-                        <OptionsRow name="margins" label={t("print_preview.margins")}>
-                            <FormSelect
-                                values={[
-                                    { key: "default", title: t("print_preview.margins_default") },
-                                    { key: "none", title: t("print_preview.margins_none") },
-                                    { key: "minimum", title: t("print_preview.margins_minimum") },
-                                    { key: "custom", title: t("print_preview.margins_custom") },
-                                ]}
-                                keyProperty="key"
-                                titleProperty="title"
-                                currentValue={marginPreset}
-                                onChange={(value) => setMarginsStr(serializeMargins(value as MarginPreset | "custom", customMargins))}
-                                disabled={loading}
-                            />
-                        </OptionsRow>
-
-                        {marginPreset === "custom" && (
-                            <MarginEditor margins={customMargins} onChange={handleCustomMarginChange} disabled={loading} />
+                            </OptionsRow>
                         )}
+
+                        {!hasOwnPageSize && <>
+                            <OptionsRow name="scale" label={t("print_preview.scale")} description={`${Math.round(scale * 100)}%`}>
+                                <Slider
+                                    value={scale}
+                                    min={0.1}
+                                    max={2}
+                                    step={0.1}
+                                    onChange={handleScaleChange}
+                                />
+                            </OptionsRow>
+
+                            <OptionsRow name="margins" label={t("print_preview.margins")}>
+                                <FormSelect
+                                    values={[
+                                        { key: "default", title: t("print_preview.margins_default") },
+                                        { key: "none", title: t("print_preview.margins_none") },
+                                        { key: "minimum", title: t("print_preview.margins_minimum") },
+                                        { key: "custom", title: t("print_preview.margins_custom") },
+                                    ]}
+                                    keyProperty="key"
+                                    titleProperty="title"
+                                    currentValue={marginPreset}
+                                    onChange={(value) => setMarginsStr(serializeMargins(value as MarginPreset | "custom", customMargins))}
+                                    disabled={loading}
+                                />
+                            </OptionsRow>
+
+                            {marginPreset === "custom" && (
+                                <MarginEditor margins={customMargins} onChange={handleCustomMarginChange} disabled={loading} />
+                            )}
+                        </>}
 
                         <OptionsRow
                             name="pageRanges"
@@ -407,7 +453,7 @@ export default function PrintPreviewDialog() {
                         icon={destination === DESTINATION_PDF ? "bx-file" : "bx-printer"}
                         className="btn-primary"
                         onClick={handlePrimaryAction}
-                        disabled={loading}
+                        disabled={loading || (destination === DESTINATION_PDF && !!error)}
                     />
                 </>
             }
@@ -417,6 +463,12 @@ export default function PrintPreviewDialog() {
                     <div class="print-preview-loading-overlay">
                         <span class="bx bx-loader-circle bx-spin" />
                     </div>
+                )}
+                {error && (
+                    <NoItems icon="bx bx-error-circle" text={t("print_preview.render_error_title")}>
+                        <p>{t("print_preview.render_error_description")}</p>
+                        <p>{error}</p>
+                    </NoItems>
                 )}
                 {pdfUrl && <PdfViewer pdfUrl={pdfUrl} toolbar={false} disableSelection minPixelRatio={2} />}
             </div>
@@ -470,4 +522,21 @@ function MarginSpinner({ label, value, onChange, disabled }: {
             unit="mm"
         />
     );
+}
+
+interface DocumentPageSize {
+    width: number;
+    height: number;
+}
+
+/**
+ * The size in CSS pixels of every page of a note that lays itself out page by page, which then
+ * prints without the orientation, scale and margin settings: a presentation prints one slide per
+ * page, on pages of that size as a PDF, and fitted to the chosen paper on a printer.
+ */
+export function getDocumentPageSize(note: FNote): DocumentPageSize | undefined {
+    if (note.type === "book" && note.getLabelValue("viewType") === "presentation") {
+        return { ...PRINTED_PAGE_SIZE };
+    }
+    return undefined;
 }

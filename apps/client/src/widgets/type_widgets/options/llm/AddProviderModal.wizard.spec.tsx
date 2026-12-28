@@ -1,4 +1,4 @@
-import type { LlmModelInfo } from "@triliumnext/commons";
+import type { LlmModelInfo, LlmProviderKind } from "@triliumnext/commons";
 import { render } from "preact";
 import { act } from "preact/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -7,10 +7,21 @@ const mocks = vi.hoisted(() => ({
     onSave: vi.fn(),
     onHidden: vi.fn(),
     /** The Antigravity download found for the device running Trilium. */
-    antigravityDownload: {} as { version?: string; url?: string }
+    antigravityDownload: {} as { version?: string; url?: string },
+    standalone: false,
+    /** What the wizard last handed the search provider check. */
+    searchCheck: undefined as { query: unknown; onFailedChange: (failed: boolean) => void } | undefined
 }));
 
 vi.mock("./antigravity_download", () => ({ useAntigravityDownload: () => mocks.antigravityDownload }));
+
+// `isStandalone` is a const in the target, read here through a getter so a case can flip it.
+vi.mock("../../../../services/utils", async (importOriginal) => ({
+    ...(await importOriginal<typeof import("../../../../services/utils")>()),
+    get isStandalone() {
+        return mocks.standalone;
+    }
+}));
 
 /** Messages whose text a case depends on; every other key renders as itself. */
 const MESSAGES = vi.hoisted<Record<string, string>>(() => ({
@@ -36,7 +47,7 @@ vi.mock("react-i18next", async () => {
 vi.mock("../../../react/WizardModal", () => ({
     default: ({ show, steps, step, onStepChange, onFinish }: {
         show?: boolean;
-        steps: { id: string; content: preact.ComponentChildren; canContinue?: boolean }[];
+        steps: { id: string; content: preact.ComponentChildren; canContinue?: boolean; nextLabel?: string }[];
         step: string;
         onStepChange: (id: string) => void;
         onFinish: () => void;
@@ -54,7 +65,7 @@ vi.mock("../../../react/WizardModal", () => ({
                     className="wizard-next"
                     disabled={current?.canContinue === false}
                     onClick={() => (isLast ? onFinish() : onStepChange(steps[index + 1].id))}
-                >next</button>
+                >{current?.nextLabel ?? "next"}</button>
             </div>
         );
     }
@@ -64,6 +75,14 @@ vi.mock("../../../react/WizardModal", () => ({
 // The stub renders the checklist it is handed, which the screen shows when listing fails.
 vi.mock("./ModelSelection", () => ({
     default: ({ troubleshooting }: { troubleshooting?: preact.ComponentChildren }) => <div className="model-selection-stub">{troubleshooting}</div>
+}));
+
+// The test search is a request of its own; the stub records what the wizard handed it.
+vi.mock("./SearchProviderCheck", () => ({
+    default: (props: { query: unknown; onFailedChange: (failed: boolean) => void }) => {
+        mocks.searchCheck = props;
+        return <div className="search-check-stub" />;
+    }
 }));
 
 import AddProviderModal, { type LlmProviderConfig } from "./AddProviderModal";
@@ -79,9 +98,11 @@ afterEach(() => {
     document.body.innerHTML = "";
     vi.clearAllMocks();
     mocks.antigravityDownload = {};
+    mocks.standalone = false;
+    mocks.searchCheck = undefined;
 });
 
-function open(existingProvider?: LlmProviderConfig) {
+function open(existingProvider?: LlmProviderConfig, kind?: LlmProviderKind) {
     act(() => {
         render(null, host);
         render(
@@ -90,6 +111,7 @@ function open(existingProvider?: LlmProviderConfig) {
                 onHidden={mocks.onHidden}
                 onSave={mocks.onSave}
                 existingProvider={existingProvider}
+                kind={kind}
             />,
             host
         );
@@ -261,11 +283,133 @@ describe("what gets saved", () => {
         expect(saved.selectedModels).toEqual(existing.selectedModels);
     });
 
+    it("offers search services for a search provider, and checks one with a test search before saving it", () => {
+        open(undefined, "search");
+        expect(providerCard("OpenAI")).toBeUndefined();
+        act(() => providerCard("SearXNG")?.click());
+        expect(textBoxes()[0]?.value).toBe("http://localhost:8888");
+        act(() => void nextButton()?.click());
+
+        expect(document.querySelector(".model-selection-stub")).toBeNull();
+        expect(document.querySelector(".search-check-stub")).not.toBeNull();
+        expect(mocks.searchCheck?.query).toEqual({ provider: "searxng", apiKey: "", baseURL: "http://localhost:8888" });
+        expect(mocks.onSave).not.toHaveBeenCalled();
+        expect(nextButton()?.textContent).toBe("next");
+        act(() => void nextButton()?.click());
+
+        const [ saved ] = mocks.onSave.mock.calls[0] as [ LlmProviderConfig ];
+        expect(saved).toMatchObject({ provider: "searxng", name: "SearXNG", kind: "search", baseURL: "http://localhost:8888" });
+        expect(saved).not.toHaveProperty("selectedModels");
+    });
+
+    it("explains a search API's endpoint override without pointing at model runtimes", () => {
+        open(undefined, "search");
+        act(() => providerCard("Brave Search")?.click());
+
+        const step = document.querySelector(".wizard-step")?.textContent;
+        expect(step).toContain("llm.search_base_url_description");
+        expect(step).not.toContain("llm.base_url_description");
+    });
+
+    it("disables, with the reason, the search services that refuse requests from a web page in the browser version", () => {
+        const cards = () => Object.fromEntries([ "Brave Search", "Tavily", "Exa", "Serper", "Perplexity", "SearXNG" ]
+            .map((name) => [ name, providerCard(name) ]));
+        open(undefined, "search");
+        expect(Object.values(cards()).every((card) => card && !(card as HTMLButtonElement).disabled)).toBe(true);
+
+        mocks.standalone = true;
+        open(undefined, "search");
+        const disabled = Object.entries(cards())
+            .filter(([ , card ]) => (card as HTMLButtonElement | undefined)?.disabled)
+            .map(([ name ]) => name);
+        expect(disabled).toEqual([ "Brave Search", "Exa", "Perplexity" ]);
+        expect(providerCard("Exa")?.textContent).toContain("llm.search_provider_unavailable_standalone");
+    });
+
+    it("offers to add or save anyway once the test search has failed", () => {
+        open(undefined, "search");
+        act(() => providerCard("SearXNG")?.click());
+        act(() => void nextButton()?.click());
+        act(() => mocks.searchCheck?.onFailedChange(true));
+        expect(nextButton()?.textContent).toBe("llm.add_provider_anyway");
+        act(() => void nextButton()?.click());
+        expect(mocks.onSave).toHaveBeenCalledOnce();
+
+        open({ id: "brave_1", name: "Brave Search", provider: "brave", kind: "search", apiKey: "old" });
+        type(textBoxes()[0], "new");
+        act(() => void nextButton()?.click());
+        act(() => mocks.searchCheck?.onFailedChange(true));
+        expect(nextButton()?.textContent).toBe("llm.save_anyway");
+    });
+
+    it("keeps the kind of the search provider being edited, testing a changed connection first", () => {
+        open({ id: "brave_1", name: "Brave Search", provider: "brave", kind: "search", apiKey: "old" });
+        type(textBoxes()[0], "new");
+        act(() => void nextButton()?.click());
+        expect(mocks.searchCheck?.query).toEqual({ provider: "brave", apiKey: "new", baseURL: undefined });
+        act(() => void nextButton()?.click());
+
+        const [ saved ] = mocks.onSave.mock.calls[0] as [ LlmProviderConfig ];
+        expect(saved).toMatchObject({ id: "brave_1", kind: "search", apiKey: "new" });
+    });
+
+    it("saves an edited search provider from the connection step when its connection is unchanged", () => {
+        open({ id: "searxng_1", name: "SearXNG", provider: "searxng", kind: "search", apiKey: "", baseURL: "http://localhost:8888" });
+        act(() => void nextButton()?.click());
+
+        expect(mocks.searchCheck).toBeUndefined();
+        expect(mocks.onSave).toHaveBeenCalledWith(expect.objectContaining({ id: "searxng_1", baseURL: "http://localhost:8888" }));
+
+        // The same for one saved without a key at all.
+        mocks.onSave.mockClear();
+        open({
+            id: "searxng_2", name: "SearXNG", provider: "searxng", kind: "search",
+            baseURL: "http://localhost:8888"
+        } as LlmProviderConfig);
+        act(() => void nextButton()?.click());
+        expect(mocks.searchCheck).toBeUndefined();
+        expect(mocks.onSave)
+            .toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: "searxng_2" }));
+    });
+
     it("puts the dialog away once it has saved", () => {
         open();
         act(() => providerCard("Claude Code")?.click());
         finish();
 
         expect(mocks.onHidden).toHaveBeenCalled();
+    });
+});
+
+describe("an endpoint that is not an address", () => {
+    it("is refused with the reason in place of the hint, until it is one", () => {
+        open();
+        act(() => providerCard("Ollama")?.click());
+        const box = textBoxes().find((candidate) => candidate.value.startsWith("http"));
+        const content = () => document.querySelector(".wizard-step")?.textContent;
+        expect(box).toBeDefined();
+        expect(content()).not.toContain("llm.base_url_invalid");
+
+        type(box, "not an address");
+        expect(content()).toContain("llm.base_url_invalid");
+        expect(nextButton()?.disabled).toBe(true);
+
+        type(box, "http://box:11434");
+        expect(content()).not.toContain("llm.base_url_invalid");
+        expect(nextButton()?.disabled).toBe(false);
+    });
+});
+
+describe("a provider that signs in through its own program", () => {
+    it("cannot be chosen in the browser version, which has no program to run", () => {
+        open();
+        const card = () => providerCard("Claude Code") as HTMLButtonElement | undefined;
+        expect(card()?.disabled).toBe(false);
+
+        mocks.standalone = true;
+        open();
+        expect(card()?.disabled).toBe(true);
+        expect(card()?.textContent).toContain("llm.provider_unavailable_standalone");
+        expect((providerCard("Ollama") as HTMLButtonElement | undefined)?.disabled).toBe(false);
     });
 });

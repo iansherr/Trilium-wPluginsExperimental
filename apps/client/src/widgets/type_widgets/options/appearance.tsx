@@ -1,20 +1,21 @@
 import "./appearance.css";
 
-import { useEffect, useMemo, useState } from "preact/hooks";
+import type { OptionDefinitions } from "@triliumnext/commons";
+import { useMemo } from "preact/hooks";
 
 import zoomService from "../../../components/zoom";
-import { ColorScheme, resolveColorScheme, THEME_FAMILY_SCHEMES } from "../../../services/color_scheme";
+import {
+    ColorScheme, resolveColorScheme, THEME_FAMILY_SCHEMES
+} from "../../../services/color_scheme";
 import { t } from "../../../services/i18n";
-import server from "../../../services/server";
-import { isElectron, isMobile, reloadFrontendApp } from "../../../services/utils";
-import { VerticalLayoutIcon } from "../../buttons/global_menu";
+import { isElectron, isIOS, isMobile } from "../../../services/utils";
 import { Card, CardSection, OptionCardSection } from "../../react/Card";
 import Dropdown from "../../react/Dropdown";
 import { FormListHeader, FormListItem } from "../../react/FormList";
 import { FormTextBoxWithUnit } from "../../react/FormTextBox";
 import FormToggle from "../../react/FormToggle";
 import HelpButton from "../../react/HelpButton";
-import { useTriliumOption, useTriliumOptionBool } from "../../react/hooks";
+import { useTriliumOption, useTriliumOptionBool, useUserThemes } from "../../react/hooks/options";
 import Icon from "../../react/Icon";
 import SegmentedChoice, { SegmentedChoiceOption } from "../../react/SegmentedChoice";
 import Fonts from "./appearance_fonts";
@@ -25,13 +26,6 @@ import RelatedSettings from "./components/RelatedSettings";
 import RestartAction from "./components/RestartAction";
 
 const MIN_CONTENT_WIDTH = 640;
-
-interface CustomTheme {
-    val: string;
-    title: string;
-    icon?: string;
-    noteId?: string;
-}
 
 interface ThemeFamily {
     key: string;
@@ -61,6 +55,11 @@ const COLOR_SCHEMES: SegmentedChoiceOption<ColorScheme>[] = [
     { value: "dark", label: t("theme.color_scheme_dark"), icon: "bx-moon" }
 ];
 
+const NOTE_TITLE_STYLES: SegmentedChoiceOption<OptionDefinitions["noteTitleStyle"]>[] = [
+    { value: "large", label: t("theme.note_title_style_large"), icon: "bx-heading" },
+    { value: "compact", label: t("theme.note_title_style_compact"), icon: "bx-collapse-vertical" }
+];
+
 function resolveTheme(themeVal: string | null): { family: ThemeFamily | null; scheme: ColorScheme; isCustom: boolean } {
     const { family: familyKey, scheme, isCustom } = resolveColorScheme(themeVal);
     const family = THEME_FAMILIES.find(f => f.key === familyKey) ?? null;
@@ -68,14 +67,17 @@ function resolveTheme(themeVal: string | null): { family: ThemeFamily | null; sc
 }
 
 export default function AppearanceSettings() {
+    const [ eInkMode ] = useTriliumOptionBool("eInkMode");
+
     return (
         <>
             <OptionsPageHeader />
             <UserInterface />
-            {!isMobile() && <LayoutChoices />}
+            {!isMobile() && <LayoutOrientation />}
             <Fonts />
             {isElectron() && <ElectronIntegration /> }
-            <Performance />
+            <EInkDisplay />
+            {(!eInkMode || isElectron()) && <Performance eInkMode={eInkMode} />}
             <MaxContentWidth />
             <RelatedSettings items={[
                 {
@@ -93,15 +95,9 @@ export default function AppearanceSettings() {
 
 function UserInterface() {
     const [ theme, setTheme ] = useTriliumOption("theme");
-    const [ customThemes, setCustomThemes ] = useState<CustomTheme[]>([]);
-    const [ newLayout ] = useTriliumOptionBool("newLayout");
+    const customThemes = useUserThemes();
     const [ editedNotesOpenInRibbon, setEditedNotesOpenInRibbon ] = useTriliumOptionBool("editedNotesOpenInRibbon");
-
-    useEffect(() => {
-        server.get<CustomTheme[]>("options/user-themes").then((userThemes) => {
-            setCustomThemes(userThemes);
-        });
-    }, []);
+    const [ noteTitleStyle, setNoteTitleStyle ] = useTriliumOption("noteTitleStyle");
 
     const resolved = useMemo(() => resolveTheme(theme ?? null), [theme]);
     const isCustom = resolved.isCustom;
@@ -134,9 +130,6 @@ function UserInterface() {
                         {currentFamilyLabel}
                     </>}
                     mobileBottomSheet
-                    // The card is a container, and so a backdrop root: left inside it the menu
-                    // loses its blur and reads as a flat tint.
-                    portalToBody
                 >
                     {THEME_FAMILIES.map(family => (
                         <FormListItem
@@ -183,62 +176,34 @@ function UserInterface() {
                 />
             </OptionCardSection>
 
-            {!isMobile() && !newLayout && (
-                <OptionCardSection
-                    name="edited-notes-open-in-ribbon"
-                    label={t("ribbon.edited_notes_message")}
-                >
-                    <FormToggle
-                        currentValue={editedNotesOpenInRibbon}
-                        onChange={setEditedNotesOpenInRibbon}
-                    />
-                </OptionCardSection>
-            )}
-        </Card>
-    );
-}
-
-/**
- * The two choices that decide the shape of the window, each shown as a picture rather than named in
- * words. Neither fits a settings row — an illustration is too large to stand as a value beside a
- * label — so each takes a card of its own, with what the choice is called as the card's heading.
- *
- * Side by side, being read against one another rather than one after the other; a pane too narrow to
- * hold both puts them on lines of their own instead (see the CSS).
- */
-function LayoutChoices() {
-    return (
-        <div className="appearance-layout-choices">
-            <LayoutOrientation />
-            <LayoutStyle />
-        </div>
-    );
-}
-
-function LayoutStyle() {
-    const [ newLayout, setNewLayout ] = useTriliumOptionBool("newLayout");
-
-    return (
-        <Card className="thumbnail-selector-option-card" heading={t("settings_appearance.ui_layout_style")}>
-            <CardSection>
-                <RadioWithIllustration
-                    currentValue={newLayout ? "new-layout" : "old-layout"}
-                    onChange={async newValue => {
-                        await setNewLayout(newValue === "new-layout");
-                        reloadFrontendApp();
-                    }}
-                    values={[
-                        { key: "old-layout", text: t("settings_appearance.ui_old_layout"), illustration: <LayoutIllustration /> },
-                        { key: "new-layout", text: t("settings_appearance.ui_new_layout"), illustration: <LayoutIllustration isNewLayout /> }
-                    ]}
+            <OptionCardSection
+                name="note-title-style"
+                label={t("theme.note_title_style")}
+                description={t("theme.note_title_style_description")}
+            >
+                <SegmentedChoice
+                    options={NOTE_TITLE_STYLES}
+                    currentValue={noteTitleStyle === "compact" ? "compact" : "large"}
+                    onChange={setNoteTitleStyle}
+                    collapseOnMobile
                 />
-            </CardSection>
+            </OptionCardSection>
+
+            <OptionCardSection
+                name="edited-notes-open-in-ribbon"
+                label={t("theme.edited_notes_expanded")}
+            >
+                <FormToggle
+                    currentValue={editedNotesOpenInRibbon}
+                    onChange={setEditedNotesOpenInRibbon}
+                />
+            </OptionCardSection>
         </Card>
     );
 }
 
 function LayoutOrientation() {
-    const [ layoutOrientation, setLayoutOrientation ] = useTriliumOption("layoutOrientation", true);
+    const [ layoutOrientation, setLayoutOrientation ] = useTriliumOption("layoutOrientation");
 
     return (
         <Card className="thumbnail-selector-option-card" heading={t("settings_appearance.ui_layout_orientation")}>
@@ -253,98 +218,6 @@ function LayoutOrientation() {
                 />
             </CardSection>
         </Card>
-    );
-}
-
-function LayoutIllustration({ isNewLayout }: { isNewLayout?: boolean }) {
-    return (
-        <div className="old-layout-illustration">
-            <div className="launcher-pane">
-                <VerticalLayoutIcon />
-                <Icon icon="bx bx-send" />
-                <Icon icon="bx bx-file-blank" />
-                <Icon icon="bx bx-search" />
-            </div>
-
-            <div className="tree">
-                <ul>
-                    <li>Options</li>
-                    <ul>
-                        <li>Appearance</li>
-                        <li>Shortcuts</li>
-                        <li>Text Notes</li>
-                        <li>Code Notes</li>
-                        <li>Images</li>
-                    </ul>
-                </ul>
-            </div>
-
-            <div className="main">
-                <div className="tab-bar" />
-
-                <div className="content">
-
-                    {(isNewLayout) ? (
-                        <div className="note-header">
-                            <div className="note-toolbar">
-                                <Icon icon="bx bx-dock-right" />
-                            </div>
-                            <div className="note-inline-title">
-                                <Icon className="note-icon" icon="bx bx-leaf" />
-                                <div className="note-title-row">
-                                    <div className="title">Title</div>
-                                    <div className="subtitle">Just a sample note</div>
-                                </div>
-                            </div>
-                        </div>
-                    ) : (
-                        <div>
-                            <div className="title-bar">
-                                <Icon icon="bx bx-leaf" />
-                                <span className="title">Title</span>
-                                <Icon icon="bx bx-dock-right" />
-                            </div>
-                        </div>
-                    )}
-
-                    {!isNewLayout && <div className="ribbon">
-                        <div className="ribbon-header">
-                            <Icon icon="bx bx-slider" />
-                            <Icon icon="bx bx-list-check" />
-                            <Icon icon="bx bx-list-plus" />
-                            <Icon icon="bx bx-collection" />
-                        </div>
-
-                        <div className="ribbon-body">
-                            <div className="ribbon-body-content" />
-                        </div>
-                    </div>}
-
-                    {isNewLayout && <div className="note-title-actions">
-                        <Icon icon="bx bx-chevron-down" />{" "}Promoted attributes
-                    </div>}
-
-                    <div className="content-inner">
-                        This is a "demo" document packaged with Trilium to showcase some of its features and also give you some ideas on how you might structure your notes. You can play with it, and modify the note content and tree structure as you wish.
-                    </div>
-
-                    {isNewLayout && <div className="status-bar">
-                        <div className="status-bar-breadcrumb">
-                            <Icon icon="bx bx-home" />
-                            <Icon icon="bx bx-chevron-right" />
-                            Note
-                            <Icon icon="bx bx-chevron-right" />
-                            Note
-                        </div>
-
-                        <div className="status-bar-actions">
-                            <Icon icon="bx bx-list-check" />
-                            <Icon icon="bx bx-info-circle" />
-                        </div>
-                    </div>}
-                </div>
-            </div>
-        </div>
     );
 }
 
@@ -399,6 +272,7 @@ function ElectronIntegration() {
     const [ zoomFactor ] = useTriliumOption("zoomFactor");
     const [ nativeTitleBarVisible, setNativeTitleBarVisible ] = useTriliumOptionBool("nativeTitleBarVisible");
     const [ backgroundEffects, setBackgroundEffects ] = useTriliumOptionBool("backgroundEffects");
+    const [ eInkMode ] = useTriliumOptionBool("eInkMode");
 
     const zoomPercentage = Math.round(parseFloat(zoomFactor || "1") * 100);
     // Background effects are only supported on Windows 11 and macOS; on Linux they have no
@@ -430,17 +304,19 @@ function ElectronIntegration() {
                     <FormToggle currentValue={nativeTitleBarVisible} onChange={setNativeTitleBarVisible} />
                 </OptionCardSection>
 
-                <OptionCardSection
-                    name="background-effects"
-                    label={<>{t("electron_integration.background-effects")} <PlatformIndicator windows="11" mac /></>}
-                    description={t("electron_integration.background-effects-description")}
-                >
-                    <FormToggle
-                        currentValue={backgroundEffects}
-                        onChange={setBackgroundEffects}
-                        disabled={nativeTitleBarVisible || !backgroundEffectsSupported}
-                    />
-                </OptionCardSection>
+                {!eInkMode && (
+                    <OptionCardSection
+                        name="background-effects"
+                        label={<>{t("electron_integration.background-effects")} <PlatformIndicator windows="11" mac /></>}
+                        description={t("electron_integration.background-effects-description")}
+                    >
+                        <FormToggle
+                            currentValue={backgroundEffects}
+                            onChange={setBackgroundEffects}
+                            disabled={nativeTitleBarVisible || !backgroundEffectsSupported}
+                        />
+                    </OptionCardSection>
+                )}
             </Card>
 
             <RestartAction text={t("electron_integration.restart-app-button")} icon="bx-refresh" />
@@ -448,22 +324,43 @@ function ElectronIntegration() {
     );
 }
 
-function Performance() {
+function EInkDisplay() {
+    const [ eInkMode, setEInkMode ] = useTriliumOptionBool("eInkMode");
+
+    return (
+        <Card className="appearance-eink" heading={t("eink_mode.title")}>
+            <OptionCardSection
+                name="eink-mode"
+                label={t("eink_mode.label")}
+                description={t("eink_mode.description")}
+            >
+                <FormToggle currentValue={eInkMode} onChange={setEInkMode} />
+            </OptionCardSection>
+        </Card>
+    );
+}
+
+/** The E-ink mode overrides motion, shadows and backdrop effects, so it hides their toggles. */
+function Performance({ eInkMode }: { eInkMode: boolean }) {
     const [ motionEnabled, setMotionEnabled ] = useTriliumOptionBool("motionEnabled");
     const [ shadowsEnabled, setShadowsEnabled ] = useTriliumOptionBool("shadowsEnabled");
     const [ backdropEffectsEnabled, setBackdropEffectsEnabled ] = useTriliumOptionBool("backdropEffectsEnabled");
 
     return (
-        <Card heading={t("ui-performance.title")}>
-            <OptionCardSection name="motion-enabled" label={t("ui-performance.enable-motion")}>
-                <FormToggle currentValue={motionEnabled} onChange={setMotionEnabled} />
-            </OptionCardSection>
+        <Card className="appearance-performance" heading={t("ui-performance.title")}>
+            {!eInkMode && (
+                <OptionCardSection name="motion-enabled" label={t("ui-performance.enable-motion")}>
+                    <FormToggle currentValue={motionEnabled} onChange={setMotionEnabled} />
+                </OptionCardSection>
+            )}
 
-            <OptionCardSection name="shadows-enabled" label={t("ui-performance.enable-shadows")}>
-                <FormToggle currentValue={shadowsEnabled} onChange={setShadowsEnabled} />
-            </OptionCardSection>
+            {!eInkMode && (
+                <OptionCardSection name="shadows-enabled" label={t("ui-performance.enable-shadows")}>
+                    <FormToggle currentValue={shadowsEnabled} onChange={setShadowsEnabled} />
+                </OptionCardSection>
+            )}
 
-            {!isMobile() && (
+            {!eInkMode && (!isMobile() || isIOS()) && (
                 <OptionCardSection name="backdrop-effects-enabled" label={t("ui-performance.enable-backdrop-effects")}>
                     <FormToggle currentValue={backdropEffectsEnabled} onChange={setBackdropEffectsEnabled} />
                 </OptionCardSection>

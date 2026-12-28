@@ -1,5 +1,8 @@
-import type { AttachmentRow, AttributeType, CloneResponse, EraseExcessRevisionsOptions, NoteRow, NoteType, RevisionRow, RevisionSource } from "@triliumnext/commons";
-import { dayjs, getNoteIcon } from "@triliumnext/commons";
+import type {
+    AttachmentRow, AttributeType, CloneResponse, EraseExcessRevisionsOptions, NoteRow, NoteType,
+    RevisionRow, RevisionSource, SavedAttachmentRow
+} from "@triliumnext/commons";
+import { dayjs, getNoteIcon, isDerivedAttachmentRole, isHandwritingNote, isMarkdownMime } from "@triliumnext/commons";
 
 import cloningService from "../../services/cloning.js";
 import dateUtils from "../../services/utils/date.js";
@@ -8,6 +11,7 @@ import eventService from "../../services/events.js";
 import handlers from "../../services/handlers.js";
 import noteService from "../../services/notes.js";
 import optionService from "../../services/options.js";
+import { getPluginNoteTypeExtension, getPluginNoteTypeIcon } from "../../services/plugins.js";
 import protectedSessionService from "../../services/protected_session.js";
 import searchService from "../../services/search/services/search.js";
 import { normalizeSearchText, tokenizeNormalizedText } from "../../services/search/utils/text_utils.js";
@@ -20,7 +24,12 @@ import type BBranch from "./bbranch.js";
 import BRevision from "./brevision.js";
 import { getLog } from "../../services/log.js";
 import { getSql } from "../../services/sql/index.js";
+import { decodeBase64 } from "../../services/utils/binary.js";
 import { formatDownloadTitle, isStringNote, normalize, randomString, replaceAll } from "../../services/utils/index.js";
+import { getVirtualNoteContent, isVirtualNoteContentWritable, setVirtualNoteContent } from "../../services/virtual_notes.js";
+
+/** How many notes `getAllNotePaths()` visits at most. */
+const MAX_PATH_STEPS = 20_000;
 
 const LABEL = "label";
 const RELATION = "relation";
@@ -49,10 +58,30 @@ interface ConvertOpts {
     autoConversion?: boolean;
 }
 
+export interface SaveRevisionOptions {
+    description?: string;
+    source?: RevisionSource;
+    /** The ID of the new revision, drawn by the client of a draft. */
+    revisionId?: string;
+    /** What the revision holds instead of the note as it is now. */
+    draft?: RevisionDraft;
+}
+
+/** Changes that an editor could not save, kept as a revision of their own format. */
+export interface RevisionDraft {
+    content: string;
+    type: NoteType;
+    mime: string;
+    /** The attachment edits of the draft, written into the copies of the attachments. */
+    attachments?: SavedAttachmentRow[];
+}
+
 /** A note's title in the two forms scoring needs, cached together since both derive from it. */
-interface SearchableTitle {
+export interface SearchableTitle {
     normalized: string;
     words: string[];
+    /** The title lowercased with its diacritics kept, or `null` when it has none. */
+    accented: string | null;
 }
 
 /**
@@ -92,13 +121,9 @@ class BNote extends AbstractBeccaEntity<BNote> {
     private __ancestorCache!: BNote[] | null;
 
     // following attributes are filled during searching in the database
-    /** size of the content in bytes */
     contentSize!: number | null;
-    /** size of the note content, attachment contents in bytes */
     contentAndAttachmentsSize!: number | null;
-    /** size of the note content, attachment contents and revision contents in bytes */
     contentAndAttachmentsAndRevisionsSize!: number | null;
-    /** number of note revisions for this note */
     revisionCount!: number | null;
 
     constructor(row?: Partial<NoteRow>) {
@@ -178,16 +203,10 @@ class BNote extends AbstractBeccaEntity<BNote> {
         return this.parentBranches;
     }
 
-    /**
-     * Returns <i>strong</i> (as opposed to <i>weak</i>) parent branches. See isWeak for details.
-     */
     getStrongParentBranches() {
         return this.getParentBranches().filter((branch) => !branch.isWeak);
     }
 
-    /**
-     * @deprecated use getParentBranches() instead
-     */
     getBranches() {
         return this.parentBranches;
     }
@@ -217,12 +236,14 @@ class BNote extends AbstractBeccaEntity<BNote> {
      * - but to the user note content and title changes are one and the same - single dateModified (so all changes must go through Note and content is not a separate entity)
      */
     getContent() {
+        if (this.isVirtual) {
+            // Virtual notes have no blob row; content (if any) comes from their provider.
+            return getVirtualNoteContent(this.noteId);
+        }
+
         return this._getContent();
     }
 
-    /**
-     * @throws Error in case of invalid JSON
-     */
     getJsonContent(): any | null {
         const content = this.getContent();
 
@@ -233,7 +254,6 @@ class BNote extends AbstractBeccaEntity<BNote> {
         return JSON.parse(content);
     }
 
-    /** @returns valid object or null if the content cannot be parsed as JSON */
     getJsonContentSafely() {
         try {
             return this.getJsonContent();
@@ -243,9 +263,19 @@ class BNote extends AbstractBeccaEntity<BNote> {
     }
 
     setContent(content: Uint8Array | string, opts: ContentOpts = {}) {
+        if (this.isVirtual) {
+            setVirtualNoteContent(this.noteId, content);
+            return;
+        }
+
         this._setContent(content, opts);
 
         eventService.emit(eventService.NOTE_CONTENT_CHANGE, { entity: this });
+    }
+
+    /** Whether the content can be saved: always for a persisted note, per provider for a virtual one. */
+    isContentWritable() {
+        return !this.isVirtual || isVirtualNoteContentWritable(this.noteId);
     }
 
     setJsonContent(content: {}) {
@@ -268,17 +298,14 @@ class BNote extends AbstractBeccaEntity<BNote> {
         return this.utcDateModified === null ? null : dayjs.utc(this.utcDateModified);
     }
 
-    /** @returns true if this note is the root of the note tree. Root note has "root" noteId */
     isRoot() {
         return this.noteId === "root";
     }
 
-    /** @returns true if this note is of application/json content type */
     isJson() {
         return this.mime === "application/json";
     }
 
-    /** @returns true if this note is JavaScript (code or attachment) */
     isJavaScript() {
         return (
             (this.type === "code" || this.type === "file" || this.type === "launcher") &&
@@ -290,32 +317,30 @@ class BNote extends AbstractBeccaEntity<BNote> {
         return (this.type === "code" && this.mime === "text/jsx");
     }
 
-    /** @returns true if this note is HTML */
     isHtml() {
         return ["code", "file", "render"].includes(this.type) && this.mime === "text/html";
     }
 
-    /** @returns true if this note is a Markdown code note */
     isMarkdown() {
-        return this.type === "code" && (this.mime === "text/markdown" || this.mime === "text/x-markdown" || this.mime === "text/x-gfm");
+        return this.type === "code" && isMarkdownMime(this.mime);
     }
 
-    /** @returns true if this note is an image */
+    isHandwriting() {
+        return isHandwritingNote(this.type, this.mime);
+    }
+
     isImage() {
         return this.type === "image" || (this.type === "file" && this.mime?.startsWith("image/"));
     }
 
-    /** @deprecated use hasStringContent() instead */
     isStringNote() {
         return this.hasStringContent();
     }
 
-    /** @returns true if the note has string content (not binary) */
     override hasStringContent() {
         return isStringNote(this.type, this.mime);
     }
 
-    /** @returns JS script environment - either "frontend" or "backend" */
     getScriptEnv() {
         if (this.isHtml() || (this.isJavaScript() && this.mime.endsWith("env=frontend")) || this.isJsx()) {
             return "frontend";
@@ -332,11 +357,6 @@ class BNote extends AbstractBeccaEntity<BNote> {
         return null;
     }
 
-    /**
-     * Executes this note as a script. The note must be of type "Code: JS backend".
-     *
-     * @returns the return value of the executed script
-     */
     executeScript() {
         // Lazy require to avoid circular dependency (script.ts imports BNote as a type).
         // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -344,14 +364,6 @@ class BNote extends AbstractBeccaEntity<BNote> {
         return scriptService.executeNote(this, { originEntity: this });
     }
 
-    /**
-     * Beware that the method must not create a copy of the array, but actually returns its internal array
-     * (for performance reasons)
-     *
-     * @param type - (optional) attribute type to filter
-     * @param name - (optional) attribute name to filter
-     * @returns all note's attributes, including inherited ones
-     */
     getAttributes(type?: string, name?: string): BAttribute[] {
         this.__validateTypeName(type, name);
         this.__ensureAttributeCacheIsAvailable();
@@ -405,7 +417,7 @@ class BNote extends AbstractBeccaEntity<BNote> {
                             ...templateNote
                                 .__getAttributes(newPath)
                                 // template attr is used as a marker for templates, but it's not meant to be inherited
-                                .filter((attr) => !(attr.type === "label" && (attr.name === "template" || attr.name === "workspacetemplate")))
+                                .filter((attr) => !(attr.type === "label" && (attr.name === "template" || attr.name === "workspaceTemplate")))
                         );
                     }
                 }
@@ -478,19 +490,10 @@ class BNote extends AbstractBeccaEntity<BNote> {
         return relation ? relation.targetNote : null;
     }
 
-    /**
-     * @param name - label name
-     * @param value - label value
-     * @returns true if label exists (including inherited)
-     */
     hasLabel(name: string, value?: string): boolean {
         return this.hasAttribute(LABEL, name, value);
     }
 
-    /**
-     * @param name - label name
-     * @returns true if label exists (including inherited) and does not have "false" value.
-     */
     isLabelTruthy(name: string): boolean {
         const label = this.getLabel(name);
 
@@ -501,198 +504,96 @@ class BNote extends AbstractBeccaEntity<BNote> {
         return label && label.value !== "false";
     }
 
-    /**
-     * @param name - label name
-     * @param value - label value
-     * @returns true if label exists (excluding inherited)
-     */
     hasOwnedLabel(name: string, value?: string): boolean {
         return this.hasOwnedAttribute(LABEL, name, value);
     }
 
-    /**
-     * @param name - relation name
-     * @param value - relation value
-     * @returns true if relation exists (including inherited)
-     */
     hasRelation(name: string, value?: string): boolean {
         return this.hasAttribute(RELATION, name, value);
     }
 
-    /**
-     * @param name - relation name
-     * @param value - relation value
-     * @returns true if relation exists (excluding inherited)
-     */
     hasOwnedRelation(name: string, value?: string): boolean {
         return this.hasOwnedAttribute(RELATION, name, value);
     }
 
-    /**
-     * @param name - label name
-     * @returns label if it exists, null otherwise
-     */
     getLabel(name: string): BAttribute | null {
         return this.getAttribute(LABEL, name);
     }
 
-    /**
-     * @param name - label name
-     * @returns label if it exists, null otherwise
-     */
     getOwnedLabel(name: string): BAttribute | null {
         return this.getOwnedAttribute(LABEL, name);
     }
 
-    /**
-     * @param name - relation name
-     * @returns relation if it exists, null otherwise
-     */
     getRelation(name: string): BAttribute | null {
         return this.getAttribute(RELATION, name);
     }
 
-    /**
-     * @param name - relation name
-     * @returns relation if it exists, null otherwise
-     */
     getOwnedRelation(name: string): BAttribute | null {
         return this.getOwnedAttribute(RELATION, name);
     }
 
-    /**
-     * @param name - label name
-     * @returns label value if label exists, null otherwise
-     */
     getLabelValue(name: string): string | null {
         return this.getAttributeValue(LABEL, name);
     }
 
-    /**
-     * @param name - label name
-     * @returns label value if label exists, null otherwise
-     */
     getOwnedLabelValue(name: string): string | null {
         return this.getOwnedAttributeValue(LABEL, name);
     }
 
-    /**
-     * @param name - relation name
-     * @returns relation value if relation exists, null otherwise
-     */
     getRelationValue(name: string): string | null {
         return this.getAttributeValue(RELATION, name);
     }
 
-    /**
-     * @param name - relation name
-     * @returns relation value if relation exists, null otherwise
-     */
     getOwnedRelationValue(name: string): string | null {
         return this.getOwnedAttributeValue(RELATION, name);
     }
 
-    /**
-     * @param attribute type (label, relation, etc.)
-     * @param name - attribute name
-     * @param value - attribute value
-     * @returns true if note has an attribute with given type and name (excluding inherited)
-     */
     hasOwnedAttribute(type: string, name: string, value?: string): boolean {
         return !!this.getOwnedAttribute(type, name, value);
     }
 
-    /**
-     * @param type - attribute type (label, relation, etc.)
-     * @param name - attribute name
-     * @returns attribute of the given type and name. If there are more such attributes, first is returned.
-     *          Returns null if there's no such attribute belonging to this note.
-     */
     getAttribute(type: string, name: string): BAttribute | null {
         const attributes = this.getAttributes();
 
         return attributes.find((attr) => attr.name === name && attr.type === type) || null;
     }
 
-    /**
-     * @param type - attribute type (label, relation, etc.)
-     * @param name - attribute name
-     * @returns attribute value of given type and name or null if no such attribute exists.
-     */
     getAttributeValue(type: string, name: string): string | null {
         const attr = this.getAttribute(type, name);
 
         return attr ? attr.value : null;
     }
 
-    /**
-     * @param type - attribute type (label, relation, etc.)
-     * @param name - attribute name
-     * @returns attribute value of given type and name or null if no such attribute exists.
-     */
     getOwnedAttributeValue(type: string, name: string): string | null {
         const attr = this.getOwnedAttribute(type, name);
 
         return attr ? attr.value : null;
     }
 
-    /**
-     * @param name - label name to filter
-     * @returns all note's labels (attributes with type label), including inherited ones
-     */
     getLabels(name?: string): BAttribute[] {
         return this.getAttributes(LABEL, name);
     }
 
-    /**
-     * @param name - label name to filter
-     * @returns all note's label values, including inherited ones
-     */
     getLabelValues(name: string): string[] {
         return this.getLabels(name).map((l) => l.value);
     }
 
-    /**
-     * @param name - label name to filter
-     * @returns all note's labels (attributes with type label), excluding inherited ones
-     */
     getOwnedLabels(name: string): BAttribute[] {
         return this.getOwnedAttributes(LABEL, name);
     }
 
-    /**
-     * @param name - label name to filter
-     * @returns all note's label values, excluding inherited ones
-     */
     getOwnedLabelValues(name: string): string[] {
         return this.getOwnedAttributes(LABEL, name).map((l) => l.value);
     }
 
-    /**
-     * @param name - relation name to filter
-     * @returns all note's relations (attributes with type relation), including inherited ones
-     */
     getRelations(name?: string): BAttribute[] {
         return this.getAttributes(RELATION, name);
     }
 
-    /**
-     * @param name - relation name to filter
-     * @returns all note's relations (attributes with type relation), excluding inherited ones
-     */
     getOwnedRelations(name?: string | null): BAttribute[] {
         return this.getOwnedAttributes(RELATION, name);
     }
 
-    /**
-     * Beware that the method must not create a copy of the array, but actually returns its internal array
-     * (for performance reasons)
-     *
-     * @param type - (optional) attribute type to filter
-     * @param name - (optional) attribute name to filter
-     * @param value - (optional) attribute value to filter
-     * @returns note's "owned" attributes - excluding inherited ones
-     */
     getOwnedAttributes(type: string | null = null, name: string | null = null, value: string | null = null) {
         this.__validateTypeName(type, name);
 
@@ -708,11 +609,6 @@ class BNote extends AbstractBeccaEntity<BNote> {
         return this.ownedAttributes;
     }
 
-    /**
-     * @returns attribute belonging to this specific note (excludes inherited attributes)
-     *
-     * This method can be significantly faster than the getAttribute()
-     */
     getOwnedAttribute(type: string, name: string, value: string | null = null) {
         const attrs = this.getOwnedAttributes(type, name, value);
 
@@ -784,13 +680,6 @@ class BNote extends AbstractBeccaEntity<BNote> {
         });
     }
 
-    /**
-     * This is used for:
-     * - fast searching
-     * - note similarity evaluation
-     *
-     * @returns - returns flattened textual representation of note, prefixes and attributes
-     */
     getFlatText() {
         if (!this.__flatTextCache) {
             this.__flatTextCache = `${this.noteId} ${this.type} ${this.mime} `;
@@ -827,7 +716,12 @@ class BNote extends AbstractBeccaEntity<BNote> {
     getSearchableTitle(): SearchableTitle {
         if (!this.__searchableTitleCache) {
             const normalized = normalizeSearchText(this.title);
-            this.__searchableTitleCache = { normalized, words: tokenizeNormalizedText(normalized) };
+            const lowercased = this.title.toLowerCase();
+            this.__searchableTitleCache = {
+                normalized,
+                words: tokenizeNormalizedText(normalized),
+                accented: lowercased === normalized ? null : lowercased
+            };
         }
 
         return this.__searchableTitleCache;
@@ -989,12 +883,10 @@ class BNote extends AbstractBeccaEntity<BNote> {
         };
     }
 
-    /** @returns includes the subtree root note as well */
     getSubtreeNoteIds({ includeArchived = true, includeHidden = false, resolveSearch = false } = {}) {
         return this.getSubtree({ includeArchived, includeHidden, resolveSearch }).notes.map((note) => note.noteId);
     }
 
-    /** @deprecated use getSubtreeNoteIds() instead */
     getDescendantNoteIds() {
         return this.getSubtreeNoteIds();
     }
@@ -1094,8 +986,6 @@ class BNote extends AbstractBeccaEntity<BNote> {
         return this.targetRelations;
     }
 
-    /** @returns returns only notes which are templated, does not include their subtrees
-     *           in effect returns notes which are influenced by note's non-inheritable attributes */
     getInheritingNotes(): BNote[] {
         const arr: BNote[] = [this];
 
@@ -1141,6 +1031,15 @@ class BNote extends AbstractBeccaEntity<BNote> {
         return getSql().getRows<AttachmentRow>(query, [this.noteId]).map((row) => new BAttachment(row));
     }
 
+    /**
+     * The attachments that revisions, copies and exports of the note carry: all but those of a
+     * derived role, which the note rebuilds (`isDerivedAttachmentRole()`).
+     */
+    getPortableAttachments() {
+        return this.getAttachments()
+            .filter((attachment) => !isDerivedAttachmentRole(attachment.role));
+    }
+
     getAttachmentById(attachmentId: string) {
         const query = /*sql*/`\
             SELECT attachments.*, LENGTH(blobs.content) AS contentLength
@@ -1171,26 +1070,30 @@ class BNote extends AbstractBeccaEntity<BNote> {
         return this.getAttachments().filter((attachment) => attachment.title === title)[0];
     }
 
-    /**
-     * Gives all possible note paths leading to this note. Paths containing search note are ignored (could form cycles)
-     *
-     * @returns array of notePaths (each represented by array of noteIds constituting the particular note path)
-     */
+    /** Every path from the root to the note, up to what `MAX_PATH_STEPS` allows to walk. */
     getAllNotePaths(): string[][] {
-        if (this.noteId === "root") {
-            return [["root"]];
-        }
+        const notePaths: string[][] = [];
+        const pathToHere: string[] = [];
+        let steps = 0;
 
-        const parentNotes = this.getParentNotes();
+        const walk = (note: BNote) => {
+            // Clones multiply the paths: n levels of two notes, each below both notes of the level
+            // above, have 2^n.
+            if (++steps > MAX_PATH_STEPS || pathToHere.includes(note.noteId)) {
+                return;
+            }
 
-        const notePaths =
-            parentNotes.length === 1
-                ? parentNotes[0].getAllNotePaths() // optimization for the most common case
-                : parentNotes.flatMap((parentNote) => parentNote.getAllNotePaths());
-
-        for (const notePath of notePaths) {
-            notePath.push(this.noteId);
-        }
+            pathToHere.push(note.noteId);
+            if (note.noteId === "root") {
+                notePaths.push(pathToHere.slice().reverse());
+            } else {
+                for (const parentNote of note.getParentNotes()) {
+                    walk(parentNote);
+                }
+            }
+            pathToHere.pop();
+        };
+        walk(this);
 
         return notePaths;
     }
@@ -1210,20 +1113,10 @@ class BNote extends AbstractBeccaEntity<BNote> {
         return notePaths;
     }
 
-    /**
-     * Returns a note path considered to be the "best"
-     *
-     * @return array of noteIds constituting the particular note path
-     */
     getBestNotePath(hoistedNoteId: string = "root"): string[] {
         return this.getSortedNotePathRecords(hoistedNoteId)[0]?.notePath;
     }
 
-    /**
-     * Returns a note path considered to be the "best"
-     *
-     * @return serialized note path (e.g. 'root/a1h315/js725h')
-     */
     getBestNotePathString(hoistedNoteId: string = "root"): string {
         const notePath = this.getBestNotePath(hoistedNoteId);
 
@@ -1231,42 +1124,35 @@ class BNote extends AbstractBeccaEntity<BNote> {
     }
 
     /**
-     * @return boolean - true if there's no non-hidden path, note is not cloned to the visible tree
+     * Whether every path of the note to the root goes through `_hidden`. The root and `_hidden`
+     * itself are visible. Each note and parent link is visited once per call.
      */
     isHiddenCompletely() {
         if (this.noteId === "root") {
             return false;
         }
 
-        for (const parentNote of this.parents) {
-            if (parentNote.noteId === "root") {
-                return false;
-            } else if (parentNote.noteId === "_hidden") {
-                continue;
-            } else if (!parentNote.isHiddenCompletely()) {
-                return false;
+        const visited = new Set<string>([ this.noteId ]);
+        const pending: BNote[] = [ this ];
+        for (let note = pending.pop(); note; note = pending.pop()) {
+            for (const parentNote of note.parents) {
+                if (parentNote.noteId === "root") {
+                    return false;
+                }
+                if (parentNote.noteId !== "_hidden" && !visited.has(parentNote.noteId)) {
+                    visited.add(parentNote.noteId);
+                    pending.push(parentNote);
+                }
             }
         }
 
         return true;
     }
 
-    /**
-     * @returns true if ancestorNoteId occurs in at least one of the note's paths
-     */
     isDescendantOfNote(ancestorNoteId: string): boolean {
-        const notePaths = this.getAllNotePaths();
-
-        return notePaths.some((path) => path.includes(ancestorNoteId));
+        return this.noteId === ancestorNoteId || this.getAncestorNoteIds().includes(ancestorNoteId);
     }
 
-    /**
-     * Update's given attribute's value or creates it if it doesn't exist
-     *
-     * @param type - attribute type (label, relation, etc.)
-     * @param name - attribute name
-     * @param value - attribute value (optional)
-     */
     setAttribute(type: AttributeType, name: string, value?: string) {
         const attributes = this.getOwnedAttributes();
         const attr = attributes.find((attr) => attr.type === type && attr.name === name);
@@ -1288,13 +1174,6 @@ class BNote extends AbstractBeccaEntity<BNote> {
         }
     }
 
-    /**
-     * Removes given attribute name-value pair if it exists.
-     *
-     * @param type - attribute type (label, relation, etc.)
-     * @param name - attribute name
-     * @param value - attribute value (optional)
-     */
     removeAttribute(type: string, name: string, value?: string) {
         const attributes = this.getOwnedAttributes();
 
@@ -1305,14 +1184,6 @@ class BNote extends AbstractBeccaEntity<BNote> {
         }
     }
 
-    /**
-     * Adds a new attribute to this note. The attribute is saved and returned.
-     * See addLabel, addRelation for more specific methods.
-     *
-     * @param type - attribute type (label / relation)
-     * @param name - name of the attribute, not including the leading ~/#
-     * @param value - value of the attribute - text for labels, target note ID for relations; optional.
-     */
     addAttribute(type: AttributeType, name: string, value: string = "", isInheritable: boolean = false, position: number | null = null): BAttribute {
         return new BAttribute({
             noteId: this.noteId,
@@ -1324,34 +1195,14 @@ class BNote extends AbstractBeccaEntity<BNote> {
         }).save();
     }
 
-    /**
-     * Adds a new label to this note. The label attribute is saved and returned.
-     *
-     * @param name - name of the label, not including the leading #
-     * @param value - text value of the label; optional
-     */
     addLabel(name: string, value: string = "", isInheritable: boolean = false): BAttribute {
         return this.addAttribute(LABEL, name, value, isInheritable);
     }
 
-    /**
-     * Adds a new relation to this note. The relation attribute is saved and
-     * returned.
-     *
-     * @param name - name of the relation, not including the leading ~
-     */
     addRelation(name: string, targetNoteId: string, isInheritable: boolean = false): BAttribute {
         return this.addAttribute(RELATION, name, targetNoteId, isInheritable);
     }
 
-    /**
-     * Based on enabled, the attribute is either set or removed.
-     *
-     * @param type - attribute type ('relation', 'label' etc.)
-     * @param enabled - toggle On or Off
-     * @param name - attribute name
-     * @param value - attribute value (optional)
-     */
     toggleAttribute(type: AttributeType, enabled: boolean, name: string, value?: string) {
         if (enabled) {
             this.setAttribute(type, name, value);
@@ -1360,64 +1211,26 @@ class BNote extends AbstractBeccaEntity<BNote> {
         }
     }
 
-    /**
-     * Based on enabled, label is either set or removed.
-     *
-     * @param enabled - toggle On or Off
-     * @param name - label name
-     * @param value - label value (optional)
-     */
     toggleLabel(enabled: boolean, name: string, value?: string) {
         return this.toggleAttribute(LABEL, enabled, name, value);
     }
 
-    /**
-     * Based on enabled, relation is either set or removed.
-     *
-     * @param enabled - toggle On or Off
-     * @param name - relation name
-     * @param value - relation value (noteId)
-     */
     toggleRelation(enabled: boolean, name: string, value?: string) {
         return this.toggleAttribute(RELATION, enabled, name, value);
     }
 
-    /**
-     * Update's given label's value or creates it if it doesn't exist
-     *
-     * @param name - label name
-     * @param value label value
-     */
     setLabel(name: string, value?: string) {
         return this.setAttribute(LABEL, name, value);
     }
 
-    /**
-     * Update's given relation's value or creates it if it doesn't exist
-     *
-     * @param name - relation name
-     * @param value - relation value (noteId)
-     */
     setRelation(name: string, value?: string) {
         return this.setAttribute(RELATION, name, value);
     }
 
-    /**
-     * Remove label name-value pair, if it exists.
-     *
-     * @param name - label name
-     * @param value - label value
-     */
     removeLabel(name: string, value?: string) {
         return this.removeAttribute(LABEL, name, value);
     }
 
-    /**
-     * Remove the relation name-value pair, if it exists.
-     *
-     * @param name - relation name
-     * @param value - relation value (noteId)
-     */
     removeRelation(name: string, value?: string) {
         return this.removeAttribute(RELATION, name, value);
     }
@@ -1467,21 +1280,6 @@ class BNote extends AbstractBeccaEntity<BNote> {
         return true;
     }
 
-    /**
-     * Some notes are eligible for conversion into an attachment of its parent, note must have these properties:
-     * - it has exactly one target relation
-     * - it has a relation from its parent note
-     * - it has no children
-     * - it has no clones
-     * - the parent is of type text
-     * - both notes are either unprotected or user is in protected session
-     *
-     * Currently, works only for image notes.
-     *
-     * In the future, this functionality might get more generic and some of the requirements relaxed.
-     *
-     * @returns null if note is not eligible for conversion
-     */
     convertToParentAttachment(opts: ConvertOpts = { autoConversion: false }): BAttachment | null {
         if (!this.isEligibleForConversionToAttachment(opts)) {
             return null;
@@ -1518,11 +1316,6 @@ class BNote extends AbstractBeccaEntity<BNote> {
         return attachment;
     }
 
-    /**
-     * (Soft) delete a note and all its descendants.
-     *
-     * @param deleteId - optional delete identified
-     */
     deleteNote(deleteId: string | null = null, taskContext: TaskContext<"deleteNotes"> | null = null) {
         if (this.isDeleted) {
             return;
@@ -1580,19 +1373,21 @@ class BNote extends AbstractBeccaEntity<BNote> {
         return !(this.noteId in this.becca.notes) || this.isBeingDeleted;
     }
 
-    saveRevision(opts: { description?: string; source?: RevisionSource } = {}): BRevision {
+    saveRevision(opts: SaveRevisionOptions = {}): BRevision {
         return getSql().transactional(() => {
-            let noteContent = this.getContent();
+            const { draft } = opts;
+            const type = draft?.type ?? this.type;
 
             const revision = new BRevision(
                 {
+                    revisionId: opts.revisionId,
                     noteId: this.noteId,
                     // title and text should be decrypted now
                     title: this.title,
                     description: opts.description || "",
                     source: opts.source || "auto",
-                    type: this.type,
-                    mime: this.mime,
+                    type,
+                    mime: draft?.mime ?? this.mime,
                     isProtected: this.isProtected,
                     utcDateLastEdited: this.utcDateModified,
                     utcDateCreated: dateUtils.utcNowDateTime(),
@@ -1605,33 +1400,74 @@ class BNote extends AbstractBeccaEntity<BNote> {
 
             revision.save(); // to generate revisionId, which is then used to save attachments
 
-            for (const noteAttachment of this.getAttachments()) {
-                const revisionAttachment = noteAttachment.copy();
-
-                /* v8 ignore next 3 -- defensive: revision.save() above always assigns revisionId */
-                if (!revision.revisionId) {
-                    throw new Error("Revision ID is missing.");
-                }
-
-                revisionAttachment.ownerId = revision.revisionId;
-                revisionAttachment.setContent(noteAttachment.getContent(), { forceSave: true });
-
-                if (this.type === "text" && typeof noteContent === "string") {
-                    // content is rewritten to point to the revision attachments
-                    noteContent = noteContent.replaceAll(`attachments/${noteAttachment.attachmentId}`, `attachments/${revisionAttachment.attachmentId}`);
-
-                    noteContent = noteContent.replaceAll(
-                        new RegExp(`href="[^"]*attachmentId=${noteAttachment.attachmentId}[^"]*"`, "gi"),
-                        `href="api/attachments/${revisionAttachment.attachmentId}/download"`
-                    );
-                }
+            /* v8 ignore next 3 -- defensive: revision.save() above always assigns revisionId */
+            if (!revision.revisionId) {
+                throw new Error("Revision ID is missing.");
             }
 
-            revision.setContent(noteContent);
+            const attachmentIds =
+                this.copyAttachments(revision.revisionId, draft?.attachments ?? []);
+            let content = draft ? draft.content : this.getContent();
+            if (typeof content === "string") {
+                // The revision previews a text note with download links to its own attachments.
+                if (type === "text") {
+                    content = toAttachmentDownloadLinks(content, attachmentIds);
+                }
+                content = remapAttachmentReferences(content, attachmentIds);
+            }
+            revision.setContent(content);
 
             this.eraseExcessRevisionSnapshots();
             return revision;
         });
+    }
+
+    /**
+     * Copies the attachments of this note to the owner `ownerId`, with `edits`, the attachment rows
+     * of a draft, written into the copies or added. Returns the ID of each copy by the ID of the
+     * attachment it copies.
+     */
+    private copyAttachments(ownerId: string, edits: SavedAttachmentRow[]) {
+        const attachmentIds = new Map<string, string>();
+        const usedEdits = new Set<SavedAttachmentRow>();
+        for (const noteAttachment of this.getPortableAttachments()) {
+            const edit = edits.find((row) => row.attachmentId
+                ? row.attachmentId === noteAttachment.attachmentId
+                : row.title === noteAttachment.title);
+            const copy = noteAttachment.copy();
+            copy.ownerId = ownerId;
+            if (edit) {
+                usedEdits.add(edit);
+                copy.setContent(decodeAttachmentRow(edit), { forceSave: true });
+            } else {
+                copy.setContent(noteAttachment.getContent(), { forceSave: true });
+            }
+            // Both are saved, so both have an ID.
+            attachmentIds.set(noteAttachment.attachmentId as string, copy.attachmentId as string);
+        }
+
+        // An attachment of a draft that the note does not have: a new one, or one deleted since.
+        for (const edit of edits) {
+            if (!usedEdits.has(edit)) {
+                const { role, mime, title, position } = edit;
+                const { isProtected } = this;
+                const copy = new BAttachment({ ownerId, role, mime, title, position, isProtected });
+                copy.setContent(decodeAttachmentRow(edit), { forceSave: true });
+                if (edit.attachmentId) {
+                    attachmentIds.set(edit.attachmentId, copy.attachmentId as string);
+                }
+            }
+        }
+        return attachmentIds;
+    }
+
+    /**
+     * Whether the note keeps revisions. With `#disableVersioning`, or a snapshot limit of zero, it
+     * keeps none, and a version that is replaced is lost.
+     */
+    isVersioned() {
+        return !this.isLabelTruthy("disableVersioning")
+            && this.resolveSnapshotLimit(undefined) !== 0;
     }
 
     /**
@@ -1689,10 +1525,6 @@ class BNote extends AbstractBeccaEntity<BNote> {
             : parseInt(optionService.getOption("revisionSnapshotNumberLimit"));
     }
 
-    /**
-     * @param matchBy - choose by which property we detect if to update an existing attachment.
-     *                      Supported values are either 'attachmentId' (default) or 'title'
-     */
     saveAttachment({ attachmentId, role, mime, title, content, position }: Omit<AttachmentRow, "ownerId">, matchBy: "attachmentId" | "title" | undefined = "attachmentId") {
         if (!["attachmentId", "title"].includes(matchBy)) {
             throw new Error(`Unsupported value '${matchBy}' for matchBy param, has to be either 'attachmentId' or 'title'.`);
@@ -1724,7 +1556,8 @@ class BNote extends AbstractBeccaEntity<BNote> {
     }
 
     getFileName() {
-        return formatDownloadTitle(this.title, this.type, this.mime);
+        const pluginExtension = this.type === "plugin" ? getPluginNoteTypeExtension(this.mime) : undefined;
+        return formatDownloadTitle(this.title, this.type, this.mime, pluginExtension);
     }
 
     /**
@@ -1809,7 +1642,8 @@ class BNote extends AbstractBeccaEntity<BNote> {
             iconClass: iconClassLabels.length > 0 ? iconClassLabels[0].value : undefined,
             workspaceIconClass: undefined,
             isFolder: this.isFolder.bind(this),
-            getLabelValue: this.getLabelValue.bind(this)
+            getLabelValue: this.getLabelValue.bind(this),
+            pluginIcon: this.type === "plugin" ? getPluginNoteTypeIcon(this.mime) : undefined
         });
 
         return `tn-icon ${icon}`;
@@ -1860,11 +1694,6 @@ class BNote extends AbstractBeccaEntity<BNote> {
         return this.noteId;
     }
 
-    /**
-     * Return an attribute by it's attributeId.  Requires the attribute cache to be available.
-     * @param attributeId - the id of the attribute owned by this note
-     * @returns - the BAttribute with the given id or undefined if not found.
-     */
     getAttributeById(attributeId : string): BAttribute | undefined {
         this.__ensureAttributeCacheIsAvailable();
 
@@ -1876,11 +1705,6 @@ class BNote extends AbstractBeccaEntity<BNote> {
         return this.__attributeCache.find((attr) => attr.attributeId === attributeId);
     }
 
-    /**
-     * Sets an attribute's value by it's attributeId.
-     * @param attributeId - the id of the attribute owned by this note
-     * @param value - the new value to replace
-     */
     setAttributeValueById(attributeId : string, value? : string) {
         const attributes = this.getOwnedAttributes();
         const attr = attributes.find((attr) => attr.attributeId === attributeId);
@@ -1913,6 +1737,62 @@ export function compareNotePathRecords(a: NotePathRecord, b: NotePathRecord): nu
         return a.isHidden ? 1 : -1;
     }
     return a.notePath.length - b.notePath.length;
+}
+
+/**
+ * `content` with every reference to an attachment of `attachmentIds` pointing at the attachment
+ * that the map gives for it: its URLs (`attachments/<id>`), its link parameter (`attachmentId=`)
+ * and the attribute of an attachment embed (`data-attachment-id`).
+ */
+export function remapAttachmentReferences(content: string, attachmentIds: Map<string, string>) {
+    if (attachmentIds.size === 0) {
+        return content;
+    }
+
+    const remap = (match: string, prefix: string, attachmentId: string) => {
+        const newId = attachmentIds.get(attachmentId);
+        return newId ? `${prefix}${newId}` : match;
+    };
+    return content
+        .replace(/(attachments\/)([a-zA-Z0-9_]+)(?![a-zA-Z0-9_])/g, remap)
+        .replace(/(attachmentId=)([a-zA-Z0-9_]+)(?![a-zA-Z0-9_])/g, remap)
+        .replace(/(data-attachment-id=["'])([a-zA-Z0-9_]+)(?=["'])/g, remap);
+}
+
+/**
+ * `content` with each link to an attachment of `attachmentIds` turned into a download link of the
+ * attachment that the map gives for it, which a revision can show without its note.
+ *
+ * Exported for testing.
+ */
+export function toAttachmentDownloadLinks(content: string, attachmentIds: Map<string, string>) {
+    return content.replace(/href="([^"]*)"/gi, (match, href: string) => {
+        const attachmentId = /attachmentId=([a-zA-Z0-9_]+)/i.exec(href)?.[1];
+        const newId = attachmentId && attachmentIds.get(attachmentId);
+        return newId ? `href="api/attachments/${newId}/download"` : match;
+    });
+}
+
+/**
+ * `content` with each download link of {@link toAttachmentDownloadLinks} to an attachment of
+ * `attachmentIds` turned back into a link to the attachment of the note `noteId` that the map gives
+ * for it, as a restored revision of a text note holds it.
+ */
+export function toAttachmentReferenceLinks(
+    content: string, noteId: string, attachmentIds: Map<string, string>
+) {
+    return content.replace(/href="api\/attachments\/([a-zA-Z0-9_]+)\/download"/g,
+        (match, attachmentId: string) => {
+            const newId = attachmentIds.get(attachmentId);
+            return newId
+                ? `href="#root/${noteId}?viewMode=attachments&amp;attachmentId=${newId}"`
+                : match;
+        });
+}
+
+/** The content of `row`, decoded when its `encoding` is `base64`. */
+export function decodeAttachmentRow(row: Pick<SavedAttachmentRow, "content" | "encoding">) {
+    return row.encoding === "base64" ? decodeBase64(row.content) : row.content;
 }
 
 export default BNote;

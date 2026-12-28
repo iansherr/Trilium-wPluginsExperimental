@@ -23,8 +23,8 @@ vi.mock("react-zoom-pan-pinch", () => ({
 
 // Keep the real hooks (useContextualShortcutHints is exercised below), but stub the bootstrap-Tooltip
 // one, which needs real layout.
-vi.mock("./hooks", async (importOriginal) => ({
-    ...(await importOriginal<typeof import("./hooks")>()),
+vi.mock("./hooks/tooltip", async (importOriginal) => ({
+    ...(await importOriginal<typeof import("./hooks/tooltip")>()),
     useStaticTooltip: () => {}
 }));
 
@@ -114,6 +114,31 @@ describe("ImageViewer", () => {
         expect(props.wheel).toEqual({ disabled: true });
     });
 
+    it("pans at any scale standalone, but only once zoomed in when embedded in a note", () => {
+        renderViewer({ src: "x" });
+        expect(transformWrapperSpy.mock.lastCall?.[0].panning).toEqual({ disabled: false });
+
+        // At the fitted size a drag scrolls the note.
+        renderViewer({ src: "x", environment: "embedded" });
+        const props = transformWrapperSpy.mock.lastCall?.[0];
+        expect(props.panning).toEqual({ disabled: true });
+        act(() => props.onTransform(null, { scale: 2 }));
+        expect(transformWrapperSpy.mock.lastCall?.[0].panning).toEqual({ disabled: false });
+    });
+
+    it("keeps the zoom controls but drops the shortcut-hints button when embedded", async () => {
+        const standalone = renderViewer({ src: "x" });
+        await vi.waitFor(() => {
+            expect(standalone.querySelector(".shortcut-hint-button-group")).not.toBeNull();
+        });
+
+        const embedded = renderViewer({ src: "x", environment: "embedded" });
+        await vi.waitFor(() => {
+            expect(embedded.querySelector(".image-viewer-controls")).not.toBeNull();
+        });
+        expect(embedded.querySelector(".shortcut-hint-button-group")).toBeNull();
+    });
+
     it("lets minScale and maxScale be overridden", () => {
         renderViewer({ src: "x", minScale: 1, maxScale: 8 });
         const props = transformWrapperSpy.mock.calls[0][0];
@@ -140,6 +165,44 @@ describe("ImageViewer", () => {
         expect(wrapperClassList(container)?.contains("img-loading-error")).toBe(false);
         expect(container.querySelector(".image-viewer-controls")).not.toBeNull();
         expect(container.querySelector(".content-error-message")).toBeNull();
+    });
+
+    it("waits for the image it was changed to, whatever becomes of the one before", async () => {
+        const decoded: (() => void)[] = [];
+        HTMLImageElement.prototype.decode = () => new Promise((resolve) => {
+            decoded.push(() => resolve());
+        });
+        const container = document.createElement("div");
+        const show = (src: string) =>
+            act(async () => { render(<ImageViewer src={src} />, container); });
+        await show("first");
+        await show("second");
+        await act(async () => decoded[0]());
+        expect(wrapperClassList(container)?.contains("img-loaded")).toBe(false);
+        await act(async () => decoded[1]());
+        expect(wrapperClassList(container)?.contains("img-loaded")).toBe(true);
+    });
+
+    it("marks its viewport while a drag pans, and while the image shows larger than its pixels", () => {
+        const container = document.createElement("div");
+        act(() => { render(<ImageViewer src="x" />, container); });
+        const { onPanningStart, onPanningStop, onTransform } = transformWrapperSpy.mock.lastCall?.[0] ?? {};
+        const marks = () => [ "panning", "tn-image-large-zoom" ]
+            .filter((name) => wrapperClassList(container)?.contains(name));
+        act(() => onPanningStart());
+        expect(marks()).toEqual([ "panning" ]);
+        act(() => onPanningStop());
+        expect(marks()).toEqual([]);
+
+        const img = container.querySelector("img");
+        if (!img) throw new Error("The viewer has no image.");
+        Object.defineProperties(img, {
+            naturalWidth: { value: 200 }, clientWidth: { value: 200 }
+        });
+        act(() => onTransform(null, { scale: 5 }));
+        expect(marks()).toEqual([ "tn-image-large-zoom" ]);
+        act(() => onTransform(null, { scale: 2 }));
+        expect(marks()).toEqual([]);
     });
 
     it("tints the viewport red and shows an error message, keeping the image hidden, when decoding fails", async () => {

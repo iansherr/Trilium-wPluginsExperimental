@@ -58,6 +58,14 @@ describe("SortableCard", () => {
             .toEqual([ "0:a", "1:b", "2:c" ]);
     });
 
+    it("draws the icon of an entry that has one before its caption", () => {
+        items = [ { key: "a", caption: "Alpha", icon: "bx bx-star" }, { key: "b", caption: "B" } ];
+        draw();
+
+        expect(segmentOf("a")?.querySelector(".bx-star + .tn-sortable-caption")).not.toBeNull();
+        expect(segmentOf("b")?.querySelector(".tn-icon")).toBeNull();
+    });
+
     describe("moving with the keyboard", () => {
         it("moves an entry one place, and reports the whole list in its new order", () => {
             draw();
@@ -92,6 +100,17 @@ describe("SortableCard", () => {
 
             expect(changed).toEqual([]);
             expect(captions()).toEqual([ "Alpha", "Beta", "Gamma" ]);
+        });
+
+        it("goes up an entry with the arrow, and moves one up with Control", () => {
+            draw();
+
+            press(segments()[2], "ArrowUp");
+            expect(document.activeElement).toBe(segmentOf("b"));
+            expect(changed).toEqual([]);
+
+            press(segmentOf("b"), "ArrowUp", { ctrlKey: true });
+            expect(changed.at(-1)?.map((item) => item.key)).toEqual([ "b", "a", "c" ]);
         });
 
         it("steps between entries without Control, moving nothing", () => {
@@ -173,8 +192,22 @@ describe("SortableCard", () => {
             expect(segmentOf("a")?.className).toContain("tn-sortable-dragging");
             expect(captured).toEqual([ 1 ]);
 
+            expect(released).toEqual([]);
+            // Moving a segment drops its focus.
+            act(() => segmentOf("a")?.blur());
             drop();
             expect(segmentOf("a")?.className).not.toContain("tn-sortable-dragging");
+            expect(released).toEqual([ 1 ]);
+            expect(document.activeElement).toBe(segmentOf("a"));
+        });
+
+        it("waits for no finger once the card is gone", () => {
+            draw();
+            const timers = vi.getTimerCount();
+            touch(segmentOf("a"));
+            expect(vi.getTimerCount()).toBe(timers + 1);
+            act(() => render(null, container));
+            expect(vi.getTimerCount()).toBeLessThanOrEqual(timers);
         });
 
         it("puts the entry where it was carried, and reports it once", () => {
@@ -408,6 +441,153 @@ describe("SortableCard", () => {
             expect(changed).toEqual([]);
         });
 
+        /** Before the drag, the list has not captured the pointer, so the page gets the lift. */
+        it("goes by the finger that rests, not by another one lifted outside the card", () => {
+            for (const [ pointerId, isCarried ] of [ [ 1, false ], [ 2, true ] ] as const) {
+                draw();
+                touch(segmentOf("a"));
+                act(() => {
+                    document.dispatchEvent(pointerEvent("pointerup", 0, { pointerId }));
+                });
+                rest();
+                expect(segmentOf("a")?.classList.contains("tn-sortable-dragging"), `${pointerId}`)
+                    .toBe(isCarried);
+            }
+
+            // Nor does a second finger that lifts from the card end the drag.
+            moveTo(500);
+            act(() => {
+                list()?.dispatchEvent(pointerEvent("pointerup", 0, { pointerId: 2 }));
+            });
+            expect(changed).toEqual([]);
+            expect(segmentOf("a")?.className).toContain("tn-sortable-dragging");
+            drop();
+            expect(changed.at(-1)?.map((item) => item.key)).toEqual([ "b", "c", "a" ]);
+        });
+
+        it("keeps its order when the caller draws the same entries again meanwhile", () => {
+            draw();
+            grab(segmentOf("a"));
+            moveTo(500);
+
+            redraw([ ...items ]);
+            expect(captions()).toEqual([ "Beta", "Gamma", "Alpha" ]);
+            drop();
+            expect(changed.at(-1)?.map((item) => item.key)).toEqual([ "b", "c", "a" ]);
+        });
+
+        describe("at an edge of the screen", () => {
+            const page = document.scrollingElement as HTMLElement;
+            const bar = document.createElement("div");
+            let isCoarse = false;
+
+            beforeEach(() => {
+                isCoarse = false;
+                let scrollTop = 0;
+                // happy-dom's own `scrollTo()` moves nothing on the page.
+                for (const [ name, descriptor ] of Object.entries<PropertyDescriptor>({
+                    scrollHeight: { value: 5000 },
+                    clientHeight: { value: window.innerHeight },
+                    scrollTop: { get: () => scrollTop },
+                    scrollTo: { value: ({ top = 0 }: ScrollToOptions) => {
+                        scrollTop = top;
+                        standAt(-top);
+                    } }
+                })) {
+                    Object.defineProperty(page, name, { configurable: true, ...descriptor });
+                }
+                vi.stubGlobal("matchMedia", () => ({ matches: isCoarse }));
+                document.body.append(bar);
+                bar.style.position = "fixed";
+                bar.getBoundingClientRect = () =>
+                    new DOMRect(0, window.innerHeight - 56, window.innerWidth, 56);
+            });
+
+            afterEach(() => {
+                for (const name of [ "scrollHeight", "clientHeight", "scrollTop", "scrollTo" ]) {
+                    Reflect.deleteProperty(page, name);
+                }
+                Reflect.deleteProperty(document, "elementsFromPoint");
+                vi.unstubAllGlobals();
+                bar.remove();
+            });
+
+            /** How far the page scrolls in 200 ms with the pointer `distance` px off its foot. */
+            function scrollAt(distance: number, covering: () => Element[] = () => []) {
+                document.elementsFromPoint = (_x, y) => (y > 1 ? covering() : []);
+                draw();
+                standAt(0);
+                page.scrollTo({ top: 0 });
+                grab(segmentOf("a"));
+                moveTo(window.innerHeight - distance);
+                act(() => {
+                    vi.advanceTimersByTime(200);
+                });
+                const scrolled = page.scrollTop;
+                const carried = shift(segmentOf("a"));
+                drop();
+                act(() => {
+                    vi.advanceTimersByTime(200);
+                });
+                expect(page.scrollTop).toBe(scrolled);
+                return { scrolled, carried };
+            }
+
+            it("scrolls the page, from further away for a finger, and stops at the drop", () => {
+                expect(scrollAt(80).scrolled).toBe(0);
+                const { scrolled, carried } = scrollAt(20);
+                expect(scrolled).toBeGreaterThan(0);
+                expect(carried).toBe(listHeight() - SEGMENT_HEIGHT);
+                isCoarse = true;
+                expect(scrollAt(80).scrolled).toBeGreaterThan(0);
+            });
+
+            it("measures the edge from a bar fixed over it", () => {
+                expect(scrollAt(80, () => [ document.body ]).scrolled).toBe(0);
+                expect(scrollAt(80, () => [ bar, document.body ]).scrolled).toBeGreaterThan(0);
+                // A fixed element that holds the card itself, such as a dialog, covers nothing.
+                expect(scrollAt(80, () => {
+                    container.style.position = "fixed";
+                    return [ container ];
+                }).scrolled).toBe(0);
+            });
+
+            it("measures the top edge from a bar fixed over it too", () => {
+                bar.getBoundingClientRect = () => new DOMRect(0, 0, window.innerWidth, 56);
+                const cases = [ [ [], false ], [ [ bar ], true ] ] as const;
+                for (const [ covering, isScrolled ] of cases) {
+                    document.elementsFromPoint = (_x, y) => (y === 1 ? [ ...covering ] : []);
+                    draw();
+                    page.scrollTo({ top: 1000 });
+                    grab(segmentOf("a"));
+                    moveTo(80);
+                    act(() => {
+                        vi.advanceTimersByTime(200);
+                    });
+                    drop();
+                    expect(page.scrollTop < 1000).toBe(isScrolled);
+                }
+            });
+
+            it("scrolls the pane that holds the card along with the page", () => {
+                for (const overflowY of [ "visible", "auto" ]) {
+                    draw();
+                    container.style.overflowY = overflowY;
+                    Object.defineProperties(container, {
+                        scrollHeight: { value: 2000 }, clientHeight: { value: 500 }
+                    });
+                    container.getBoundingClientRect = () => new DOMRect(0, 0, 300, 5000);
+                    grab(segmentOf("a"));
+                    moveTo(window.innerHeight - 20);
+                    act(() => {
+                        vi.advanceTimersByTime(200);
+                    });
+                    drop();
+                    expect(container.scrollTop > 0, overflowY).toBe(overflowY === "auto");
+                }
+            });
+        });
+
         it("carries a card of one entry nowhere, and says nothing about it", () => {
             items = [ { key: "a", caption: "Alpha" } ];
             draw();
@@ -433,7 +613,7 @@ describe("SortableCard", () => {
     describe("adding an entry", () => {
         it("draws no segment for adding unless it is given one", () => {
             draw();
-            expect(container.querySelector(".tn-sortable-adders")).toBeNull();
+            expect(container.querySelector(".tn-card-adders")).toBeNull();
 
             draw({ itemCreationButtons: [ makes("d", "Delta") ] });
             expect(adder()?.textContent).toContain("Add");
@@ -481,6 +661,22 @@ describe("SortableCard", () => {
             await act(async () => { answer({ key: "d", caption: "Delta" }); });
             expect(changed.at(-1)?.map((item) => item.key)).toEqual([ "a", "b", "c", "d" ]);
         });
+
+        it("reports to the caller's latest onChange, after the list changed while it asked",
+            async () => {
+                let answer: (item: SortableItem | undefined) => void = () => {};
+                const stale = vi.fn();
+                const props = { itemCreationButtons: [ { label: "Add", onCreateItem: () =>
+                    new Promise<SortableItem | undefined>((resolve) => { answer = resolve; }) } ] };
+                draw({ ...props, onChange: stale });
+
+                await click(adder());
+                redraw(items.slice(1), props);
+                await act(async () => { answer({ key: "d", caption: "Delta" }); });
+
+                expect(stale).not.toHaveBeenCalled();
+                expect(changed.at(-1)?.map((item) => item.key)).toEqual([ "b", "c", "d" ]);
+            });
 
         it("offers a button for each way of making one, each the width of the others", async () => {
             draw({ itemCreationButtons: [
@@ -620,6 +816,80 @@ describe("SortableCard", () => {
         });
     });
 
+    /** The caller removes it, from Delete, a button inside it, or a change made elsewhere. */
+    describe("removing the focused entry", () => {
+        it("moves the focus to the entry in its place, else the one before, else the creation row",
+            () => {
+                const props = { itemCreationButtons: [ makes("d", "Delta") ] };
+                draw(props);
+
+                focus(segmentOf("b"));
+                redraw([ items[0], items[2] ], props);
+                expect(document.activeElement).toBe(segmentOf("c"));
+
+                redraw([ items[0] ], props);
+                expect(document.activeElement).toBe(segmentOf("a"));
+
+                redraw([], props);
+                expect(document.activeElement).toBe(adder());
+            });
+
+        it("moves the focus from a control inside the entry too", () => {
+            const props = { renderItem: (item: SortableItem) =>
+                <button type="button" className="own">{item.caption}</button> };
+            draw(props);
+
+            focus(segmentOf("a")?.querySelector<HTMLElement>(".own") ?? null);
+            redraw(items.slice(1), props);
+
+            expect(document.activeElement).toBe(segmentOf("b"));
+        });
+
+        it("leaves the focus where it went once it left the card", () => {
+            draw();
+            const outside = document.createElement("button");
+            document.body.append(outside);
+
+            focus(segmentOf("b"));
+            focus(outside);
+            redraw([ items[0], items[2] ]);
+
+            expect(document.activeElement).toBe(outside);
+            outside.remove();
+        });
+    });
+
+    /** For a caller that sorts the entries itself, such as by name. */
+    describe("with the order fixed", () => {
+        it("draws no grip", () => {
+            draw({ isReorderable: false });
+
+            expect(container.querySelector(".tn-sortable-grip")).toBeNull();
+            expect(captions()).toEqual([ "Alpha", "Beta", "Gamma" ]);
+        });
+
+        it("takes nothing up for a finger resting on a segment", () => {
+            draw({ isReorderable: false });
+
+            touch(segmentOf("a"), { onGrip: false });
+            rest();
+
+            expect(segmentOf("a")?.className).not.toContain("tn-sortable-dragging");
+            expect(captured).toEqual([]);
+        });
+
+        it("moves nothing with Control, but still steps between the entries", () => {
+            draw({ isReorderable: false });
+
+            press(segmentOf("a"), "ArrowDown", { ctrlKey: true });
+            expect(changed).toEqual([]);
+            expect(captions()).toEqual([ "Alpha", "Beta", "Gamma" ]);
+
+            press(segmentOf("a"), "ArrowDown");
+            expect(document.activeElement).toBe(segmentOf("b"));
+        });
+    });
+
     it("carries the grip on the trailing edge of each segment, after what it reads", () => {
         draw();
         const [ first ] = segments();
@@ -650,6 +920,7 @@ describe("SortableCard", () => {
      * the order elsewhere, or refuses a move, is drawn as it decides rather than as the card left
      * things.
      */
+    let released: number[];
     it("draws the order the caller answers with", () => {
         draw();
 
@@ -674,6 +945,7 @@ describe("SortableCard", () => {
         container = document.createElement("div");
         document.body.appendChild(container);
         captured = [];
+        released = [];
 
         redraw(items, props);
     }
@@ -711,7 +983,7 @@ describe("SortableCard", () => {
 
         element.setPointerCapture = (pointerId: number) => { captured.push(pointerId); };
         element.getBoundingClientRect ??= () => new DOMRect(0, 0, 300, 0);
-        element.releasePointerCapture = () => {};
+        element.releasePointerCapture = (pointerId: number) => { released.push(pointerId); };
         Object.defineProperty(element, "clientHeight", {
             get: () => segments().length * (SEGMENT_HEIGHT + SEGMENT_GAP) - SEGMENT_GAP,
             configurable: true
@@ -748,16 +1020,16 @@ describe("SortableCard", () => {
     }
 
     function row() {
-        return container.querySelector<HTMLElement>(".tn-sortable-adders");
+        return container.querySelector<HTMLElement>(".tn-card-adders");
     }
 
     /** The first of the buttons at the foot of the card, there being at least one in these. */
     function adder() {
-        return container.querySelector<HTMLElement>(".tn-sortable-adder");
+        return container.querySelector<HTMLElement>(".tn-card-adder");
     }
 
     function adders() {
-        return [ ...container.querySelectorAll<HTMLElement>(".tn-sortable-adder") ];
+        return [ ...container.querySelectorAll<HTMLElement>(".tn-card-adder") ];
     }
 
     /** A way of making one entry, named so a test can tell which button made what. */

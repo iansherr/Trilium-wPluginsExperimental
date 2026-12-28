@@ -5,6 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
     stored: {} as Record<string, string | boolean>,
     saved: [] as [ string, string | boolean ][],
+    previewLineNumbers: [] as boolean[],
+    sampleText: "",
     colorScheme: "light" as "light" | "dark"
 }));
 
@@ -14,9 +16,12 @@ vi.mock("../../../services/i18n", () => ({ t: (key: string) => key }));
 // it are what these cases read.
 vi.mock("@triliumnext/codemirror", () => ({
     default: class {
-        setText() {}
+        setText(text: string) { mocks.sampleText = text; }
         setMimeType() {}
         setLineWrapping() {}
+        setLineNumbers(isShown: boolean) {
+            mocks.previewLineNumbers.push(isShown);
+        }
         setIndentSize() {}
         setTheme() {}
         destroy() {}
@@ -29,8 +34,8 @@ vi.mock("@triliumnext/codemirror", () => ({
     getThemeById: (id: string) => ({ id })
 }));
 
-vi.mock("../../react/hooks", async (importOriginal) => ({
-    ...(await importOriginal<typeof import("../../react/hooks")>()),
+vi.mock("../../react/hooks/options", async (importOriginal) => ({
+    ...(await importOriginal<typeof import("../../react/hooks/options")>()),
     useColorScheme: () => mocks.colorScheme,
     useTriliumOption: (name: string) => [
         String(mocks.stored[name] ?? ""),
@@ -40,9 +45,10 @@ vi.mock("../../react/hooks", async (importOriginal) => ({
         mocks.stored[name] === true,
         (value: boolean) => void mocks.saved.push([ name, value ])
     ],
-    // The MIME type list at the foot of the page reads its set as JSON and hangs a delegated
-    // tooltip off it; neither is what these cases are about.
-    useTriliumOptionJson: () => [ [], vi.fn() ],
+    useTriliumOptionJson: () => [ [], vi.fn() ]
+}));
+vi.mock("../../react/hooks/tooltip", async (importOriginal) => ({
+    ...(await importOriginal<typeof import("../../react/hooks/tooltip")>()),
     useStaticTooltip: vi.fn()
 }));
 
@@ -55,6 +61,7 @@ let host: HTMLElement;
 beforeEach(() => {
     mocks.stored = { codeNoteTabWidth: "4" };
     mocks.saved = [];
+    mocks.previewLineNumbers = [];
     mocks.colorScheme = "light";
     host = document.body.appendChild(document.createElement("div"));
 });
@@ -118,9 +125,23 @@ describe("the code note editor settings", () => {
 
         // A segment of its own, holding the editor rather than a control beside a label — and a
         // padded one, so the sample sits in the card the way a code block sits in a note.
-        const preview = host.querySelector(".code-note-preview");
+        const preview = host.querySelector(".code-theme-sample");
         expect(preview?.className).not.toContain("tn-no-padding");
-        expect(preview?.querySelector(".note-detail-readonly-code-content")).not.toBeNull();
+        const sample = preview?.querySelector(".note-detail-readonly-code-content");
+        expect(sample?.classList.contains("code-block-sample")).toBe(false);
+    });
+
+    it("indents the lines of its own sample by the tab width", () => {
+        for (const tabWidth of [ 2, 8 ]) {
+            mocks.stored = { ...mocks.stored, codeNoteTabWidth: String(tabWidth) };
+            open();
+            const indent = " ".repeat(tabWidth);
+            expect(mocks.sampleText.split(/\r?\n/)).toEqual(expect.arrayContaining([
+                "export default class CodeMirror extends EditorView {",
+                `${indent}private config: EditorConfig;`,
+                `${indent.repeat(3)}extensions.push(vim());`
+            ]));
+        }
     });
 
     it("keeps word wrapping on the editor card, where it belongs with the rest of the editing settings", () => {
@@ -131,5 +152,24 @@ describe("the code note editor settings", () => {
 
         act(() => void wrap?.dispatchEvent(new Event("input", { bubbles: true })));
         expect(mocks.saved).toContainEqual([ "codeLineWrapEnabled", true ]);
+    });
+
+    it("offers line numbers below word wrapping, and shows them in the preview as set", () => {
+        mocks.stored = { ...mocks.stored, codeLineNumbersEnabled: true };
+        open();
+        expect(optionLabels().slice(0, 2))
+            .toEqual([ "code_theme.word_wrapping", "code-editor-options.line_numbers" ]);
+        expect(mocks.previewLineNumbers).toEqual([ true ]);
+
+        const toggle = host.querySelector<HTMLInputElement>(
+            "input.switch-toggle[id^='line-numbers-']"
+        );
+        expect(toggle?.checked).toBe(true);
+        act(() => void toggle?.dispatchEvent(new Event("input", { bubbles: true })));
+        expect(mocks.saved).toContainEqual([ "codeLineNumbersEnabled", false ]);
+
+        mocks.stored = { ...mocks.stored, codeLineNumbersEnabled: false };
+        open();
+        expect(mocks.previewLineNumbers).toEqual([ true, false ]);
     });
 });

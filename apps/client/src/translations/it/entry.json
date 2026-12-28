@@ -38,7 +38,6 @@
         "sync-from-desktop-warning": "Assicurati che entrambi i dispositivi siano connessi alla stessa rete.",
         "sync-from-desktop-waiting": "In attesa della connessione...",
         "advanced-options": "Opzioni avanzate",
-        "sync-failed": "Sincronizzazione non riuscita: {{- message}}",
         "server-host": "Indirizzo del server Trilium",
         "server-host-placeholder": "https://<hostname>:<port>",
         "server-password": "Password",
@@ -134,12 +133,17 @@
         "existing-data-skip-warning": "Non è stato ancora cancellato nulla. La tua knowledge base verrà sostituita solo quando deciderai di crearne una nuova, ripristinare un backup o eseguire la sincronizzazione da un altro dispositivo.",
         "unlock-refused": "Questi dati non sono stati accettati. Si prega di riprovare.",
         "keep-existing": "Torna all'app",
-        "keep-existing-description": "Continua a utilizzare la tua base di conoscenze esistente e torna all'app."
+        "keep-existing-description": "Continua a utilizzare la tua base di conoscenze esistente e torna all'app.",
+        "backup-saved-to": "Il backup è stato salvato in {{- location}}. Premere \"Fine\" per tornare all'applicazione.",
+        "sync-from-server-failed": "Sincronizzazione non riuscita",
+        "server-totp-token": "Password monouso o codice di recupero (facoltativo)",
+        "totp-required": "Questo server richiede una password monouso o un codice di recupero.",
+        "wrong-totp": "Password monouso o codice di recupero errato. Riprova."
     },
     "login": {
         "password": "Password",
         "remember-me": "Ricordami",
-        "incorrect-totp": "La password one-time non è corretta. Per favore riprova.",
+        "incorrect-totp": "La password monouso non è corretta. Riprova.",
         "heading": "Accedi a Trilium Notes",
         "totp-token": "Password monouso o codice di recupero",
         "button": "Login",
@@ -159,6 +163,7 @@
         "password-confirmation": "Conferma della password",
         "button": "Imposta password",
         "password-too-short": "La password deve essere lunga almeno {{length}} caratteri.",
-        "passwords-dont-match": "Le password inserite non corrispondono."
+        "passwords-dont-match": "Le password inserite non corrispondono.",
+        "desktop-description": "Questa app desktop Trilium non ha ancora una password, quindi non è possibile aprirla da un browser. Nell'app desktop, vai su Opzioni → Password e autenticazione e imposta una password, quindi ricarica questa pagina per effettuare l'accesso."
     }
 }

@@ -7,7 +7,9 @@ export declare module "express-serve-static-core" {
             "x-labels"?: string;
 
             authorization?: string;
+            cookie?: string;
             "trilium-cred"?: string;
+            "trilium-totp"?: string;
             "x-csrf-token"?: string;
 
             "trilium-component-id"?: string;
@@ -30,6 +32,8 @@ export declare module "express-serve-static-core" {
 export declare module "express-session" {
     interface SessionData {
         loggedIn: boolean;
+        /** Which login made the session; read through `login_session.ts`. */
+        sessionKind?: "interactive" | "sync";
         lastAuthState: {
             totpEnabled: boolean;
             ssoEnabled: boolean;

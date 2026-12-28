@@ -221,6 +221,11 @@ describe("preload script", () => {
             expect(ipcRendererSent).toContainEqual({ channel: "show-window", args: [] });
         });
 
+        it("releaseFirstPaint sends correct IPC message", () => {
+            win().releaseFirstPaint();
+            expect(ipcRendererSent).toContainEqual({ channel: "release-first-paint", args: [] });
+        });
+
         it("reportStartupMetric sends correct IPC message", () => {
             win().reportStartupMetric("client-full-render");
             expect(ipcRendererSent).toContainEqual({
@@ -232,16 +237,6 @@ describe("preload script", () => {
         it("clearCache invokes correct IPC channel", async () => {
             await win().clearCache();
             expect(ipcRendererInvoked).toContainEqual({ channel: "clear-cache", args: [] });
-        });
-
-        it("setBackgroundMaterial sends correct IPC message", () => {
-            win().setBackgroundMaterial("mica");
-            expect(ipcRendererSent).toContainEqual({ channel: "set-background-material", args: ["mica"] });
-        });
-
-        it("setVibrancy sends correct IPC message", () => {
-            win().setVibrancy("under-window");
-            expect(ipcRendererSent).toContainEqual({ channel: "set-vibrancy", args: ["under-window"] });
         });
 
         it("onGlobalShortcut registers and forwards globalShortcut channel", () => {
@@ -261,6 +256,17 @@ describe("preload script", () => {
             listeners[0]({}, "abc123");
             expect(callback).toHaveBeenCalledWith("abc123");
         });
+
+        it("onOpenAppLink forwards open-app-link, then reports that the window listens", () => {
+            const callback = vi.fn();
+            win().onOpenAppLink(callback);
+            const listeners = ipcRendererListeners.get("open-app-link") ?? [];
+            expect(listeners).toHaveLength(1);
+            expect(ipcRendererSent).toEqual([ { channel: "app-links-ready", args: [] } ]);
+            const target = { kind: "note", notePath: "root/abc123", viewScope: { block: "s1" } };
+            listeners[0]({}, target);
+            expect(callback).toHaveBeenCalledExactlyOnceWith(target);
+        });
     });
 
     describe("clipboard", () => {
@@ -278,6 +284,11 @@ describe("preload script", () => {
         it("readText invokes correct IPC channel", async () => {
             await clip().readText();
             expect(ipcRendererInvoked).toContainEqual({ channel: "read-clipboard-text", args: [] });
+        });
+
+        it("readHTML invokes correct IPC channel", async () => {
+            await clip().readHTML();
+            expect(ipcRendererInvoked).toContainEqual({ channel: "read-clipboard-html", args: [] });
         });
     });
 
@@ -324,9 +335,9 @@ describe("preload script", () => {
             });
         });
 
-        it("openCustom sends correct IPC message", () => {
-            shell().openCustom("/tmp/test.txt");
-            expect(ipcRendererSent).toContainEqual({
+        it("openCustom invokes correct IPC channel", async () => {
+            await shell().openCustom("/tmp/test.txt");
+            expect(ipcRendererInvoked).toContainEqual({
                 channel: "open-custom",
                 args: ["/tmp/test.txt"]
             });
@@ -430,7 +441,9 @@ describe("preload script", () => {
             const listeners = ipcRendererListeners.get("print-done")!;
             expect(listeners).toHaveLength(1);
             listeners[0]({}, { success: true });
-            expect(callback).toHaveBeenCalledWith({ success: true });
+            expect(callback).toHaveBeenCalledWith({ success: true }, undefined);
+            listeners[0]({}, { type: "single-note" }, 3);
+            expect(callback).toHaveBeenLastCalledWith({ type: "single-note" }, 3);
         });
 
         it("removePrintListeners clears both print listeners", () => {
@@ -645,6 +658,41 @@ describe("preload script", () => {
         });
     });
 
+    describe("backupLocation", () => {
+        const backupLocation = () => getGroup("backupLocation");
+
+        it("choose invokes its IPC channel, passing no folder of its own", async () => {
+            await backupLocation().choose();
+            expect(ipcRendererInvoked)
+                .toContainEqual({ channel: "backup-location-choose", args: [] });
+        });
+
+        it("reset invokes its IPC channel", async () => {
+            await backupLocation().reset();
+            expect(ipcRendererInvoked)
+                .toContainEqual({ channel: "backup-location-reset", args: [] });
+        });
+
+        it("exposes no way to name a folder", () => {
+            expect(Object.keys(backupLocation()).sort()).toEqual([ "choose", "reset" ]);
+        });
+    });
+
+    describe("noteShortcuts", () => {
+        it("asks for the sizes at once, and passes a request on", async () => {
+            const { getIconSizes, createOnDesktop } = getGroup("noteShortcuts");
+            ipcRendererSyncResults.set("note-shortcut-icon-sizes:undefined", [ 16, 256 ]);
+            expect(getIconSizes()).toEqual([ 16, 256 ]);
+
+            const request = {
+                notePath: "root/note1", name: "My note", isTitleKnown: true, pictures: null
+            };
+            await createOnDesktop(request);
+            expect(ipcRendererInvoked)
+                .toContainEqual({ channel: "note-shortcut-create", args: [ request ] });
+        });
+    });
+
     describe("onenote", () => {
         const onenote = () => getGroup("onenote");
 
@@ -711,6 +759,142 @@ describe("preload script", () => {
         it("pickBackup invokes the open-dialog IPC channel, passing nothing it could steer", async () => {
             await restore().pickBackup();
             expect(ipcRendererInvoked).toContainEqual({ channel: "restore-pick-backup", args: [] });
+        });
+    });
+
+    describe("transcription", () => {
+        const transcription = () => getGroup("transcription");
+
+        it("isSupported, start, stop, getState, renameSpeaker and getRecordingsDirectory invoke their IPC channels", async () => {
+            await transcription().isSupported();
+            await transcription().start("meeting");
+            await transcription().stop();
+            await transcription().getState();
+            await transcription().renameSpeaker("transcript1", "system:1", "Alexandra");
+            await transcription().getRecordingsDirectory();
+            expect(ipcRendererInvoked).toEqual([
+                { channel: "transcription-is-supported", args: [] },
+                { channel: "transcription-start", args: [ "meeting" ] },
+                { channel: "transcription-stop", args: [] },
+                { channel: "transcription-get-state", args: [] },
+                {
+                    channel: "transcription-rename-speaker",
+                    args: [ "transcript1", "system:1", "Alexandra" ]
+                },
+                { channel: "transcription-get-recordings-directory", args: [] }
+            ]);
+        });
+
+        it("onStateChanged relays each state until unsubscribed", () => {
+            const callback = vi.fn();
+            const unsubscribe = transcription().onStateChanged(callback);
+
+            const listeners = ipcRendererListeners.get("transcription-state") ?? [];
+            expect(listeners).toHaveLength(1);
+            listeners[0]({}, { status: "recording", noteId: "meeting" });
+            expect(callback).toHaveBeenCalledExactlyOnceWith({ status: "recording", noteId: "meeting" });
+
+            unsubscribe();
+            expect(ipcRendererListeners.has("transcription-state")).toBe(false);
+        });
+
+        it("onLevel relays each source's level until unsubscribed", () => {
+            const callback = vi.fn();
+            const unsubscribe = transcription().onLevel(callback);
+
+            const listeners = ipcRendererListeners.get("transcription-level") ?? [];
+            expect(listeners).toHaveLength(1);
+            listeners[0]({}, "microphone", 0.25);
+            expect(callback).toHaveBeenCalledExactlyOnceWith("microphone", 0.25);
+
+            unsubscribe();
+            expect(ipcRendererListeners.has("transcription-level")).toBe(false);
+        });
+    });
+
+    describe("notifications", () => {
+        const notifications = () => getGroup("notifications");
+
+        it("sends the state, the start and the result of a press, an icon and a render patch, and "
+            + "invokes the status and the test", async () => {
+                const state = {
+                    handlers: [ "trilium:reminders" ], renderFilters: [ { tag: "build" } ]
+                };
+                notifications().reportState(state);
+                notifications().reportPressStarted("press-1");
+                notifications().reportPressResult("press-1", "handled");
+                notifications().sendIcon("icon-1", "data:image/png;base64,AA==");
+                notifications().sendIcon("icon-2", null);
+                notifications().sendRenderPatch("render-1", { title: "T", description: null });
+                notifications().sendRenderPatch("render-2", null);
+                await notifications().getStatus();
+                await notifications().sendTest();
+                expect(ipcRendererSent).toEqual([
+                    { channel: "notification-surface-state", args: [ state ] },
+                    { channel: "notification-press-start", args: [ "press-1" ] },
+                    { channel: "notification-press-result", args: [ "press-1", "handled" ] },
+                    {
+                        channel: "notification-icon-result",
+                        args: [ "icon-1", "data:image/png;base64,AA==" ]
+                    },
+                    { channel: "notification-icon-result", args: [ "icon-2", null ] },
+                    {
+                        channel: "notification-render-result",
+                        args: [ "render-1", { title: "T", description: null } ]
+                    },
+                    { channel: "notification-render-result", args: [ "render-2", null ] }
+                ]);
+                expect(ipcRendererInvoked).toEqual([
+                    { channel: "notification-surface-status", args: [] },
+                    { channel: "notification-surface-test", args: [] }
+                ]);
+            });
+
+        it("onPress relays each press until unsubscribed", () => {
+            const callback = vi.fn();
+            const unsubscribe = notifications().onPress(callback);
+
+            const listeners = ipcRendererListeners.get("notification-press") ?? [];
+            expect(listeners).toHaveLength(1);
+            const press = {
+                pressId: "press-1", id: "a", raisedAt: "2026-12-10 10:00:00.000Z", action: null
+            };
+            listeners[0]({}, press);
+            expect(callback).toHaveBeenCalledExactlyOnceWith(press);
+
+            unsubscribe();
+            expect(ipcRendererListeners.has("notification-press")).toBe(false);
+        });
+
+        it("onIconRequest relays each request until unsubscribed", () => {
+            const callback = vi.fn();
+            const unsubscribe = notifications().onIconRequest(callback);
+
+            const listeners = ipcRendererListeners.get("notification-icon-request") ?? [];
+            expect(listeners).toHaveLength(1);
+            const request = { requestId: "icon-1", iconClass: "bx bx-bell", color: "red", size: 8 };
+            listeners[0]({}, request);
+            expect(callback).toHaveBeenCalledExactlyOnceWith(request);
+
+            unsubscribe();
+            expect(ipcRendererListeners.has("notification-icon-request")).toBe(false);
+        });
+
+        it("onRenderRequest relays each request until unsubscribed", () => {
+            const callback = vi.fn();
+            const unsubscribe = notifications().onRenderRequest(callback);
+
+            const listeners = ipcRendererListeners.get("notification-render-request") ?? [];
+            expect(listeners).toHaveLength(1);
+            const request = {
+                requestId: "render-1", id: "a", raisedAt: "2026-12-24 10:00:00.000Z",
+                revision: "r1", base: { title: "T", icon: "bx bx-bell" }
+            };
+            listeners[0]({}, request);
+            expect(callback).toHaveBeenCalledExactlyOnceWith(request);
+
+            unsubscribe();
+            expect(ipcRendererListeners.has("notification-render-request")).toBe(false);
         });
     });
 });

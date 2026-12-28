@@ -9,6 +9,182 @@ export function getMaxMigrationVersion() {
 
 // Migrations should be kept in descending order, so the latest migration is first.
 export const MIGRATIONS: (SqlMigration | JsMigration)[] = [
+    // Converts the themes of code blocks from those of highlight.js to those of CodeMirror. Some
+    // have the same ID there and some a close match. The others become VS Code Light or Dark, and
+    // "No syntax highlighting" the themes that match the app.
+    {
+        version: 249,
+        sql: /*sql*/`
+            UPDATE options SET value = 'true'
+                WHERE name = 'codeBlockThemeMatchesApp' AND EXISTS
+                (SELECT 1 FROM options WHERE name = 'codeBlockTheme' AND value = 'none');
+
+            UPDATE options SET value = CASE
+                WHEN value IN ('default:catppuccin-frappe', 'default:catppuccin-latte',
+                    'default:catppuccin-macchiato', 'default:catppuccin-mocha',
+                    'default:github-dark', 'default:monokai', 'default:nord',
+                    'default:rose-pine-dawn', 'default:vs-code-dark', 'default:vs-code-light')
+                    THEN value
+                WHEN value = 'default:github' THEN 'default:github-light'
+                WHEN value = 'default:github-dark-dimmed' THEN 'default:github-dark'
+                WHEN value = 'default:androidstudio' THEN 'default:android-studio'
+                WHEN value = 'default:monokai-sublime' THEN 'default:monokai'
+                WHEN value IN ('default:atom-one-dark', 'default:atom-one-dark-reasonable')
+                    THEN 'default:one-dark'
+                WHEN value = 'default:tokyo-night-light' THEN 'default:tokyo-night-day'
+                WHEN value = 'default:tokyo-night-dark' THEN 'default:tokyo-night-storm'
+                WHEN name = 'codeBlockThemeLight' THEN 'default:vs-code-light'
+                WHEN name = 'codeBlockTheme' AND value IN ('default:1c-light',
+                    'default:a11y-light', 'default:arduino-light', 'default:ascetic',
+                    'default:atom-one-light', 'default:brown-paper', 'default:color-brewer',
+                    'default:default', 'default:docco', 'default:foundation',
+                    'default:googlecode', 'default:gradient-light', 'default:grayscale',
+                    'default:idea', 'default:intellij-light', 'default:isbl-editor-light',
+                    'default:kimbie-light', 'default:lightfair', 'default:magula',
+                    'default:mono-blue', 'default:nnfx-light', 'default:panda-syntax-light',
+                    'default:paraiso-light', 'default:purebasic', 'default:qtcreator-light',
+                    'default:routeros', 'default:school-book', 'default:stackoverflow-light',
+                    'default:vs', 'default:xcode')
+                    THEN 'default:vs-code-light'
+                ELSE 'default:vs-code-dark'
+            END
+            WHERE name IN ('codeBlockTheme', 'codeBlockThemeLight', 'codeBlockThemeDark');
+        `
+    },
+    // Deletes the rows of the five new device options below, since earlier versions stored a
+    // peer's option row under any name and `repairPlantedDeviceOptions()` keeps their value.
+    // Deletes every session, since every route refuses one without `sessionKind`. Creates the
+    // tables of notifications and of the keyring with the statements of schema.sql.
+    {
+        version: 248,
+        sql: /*sql*/`
+            DELETE FROM options WHERE name IN ('secondFactorState', 'totpWrongCodeCount',
+                'signInAttemptRecord', 'startupRepairRecord', 'clockAheadMarks');
+            DELETE FROM entity_changes WHERE entityName = 'options' AND entityId IN
+                ('secondFactorState', 'totpWrongCodeCount', 'signInAttemptRecord',
+                'startupRepairRecord', 'clockAheadMarks');
+
+            DELETE FROM sessions;
+
+            CREATE TABLE IF NOT EXISTS "notifications"
+            (
+                notificationId TEXT NOT NULL PRIMARY KEY,
+                id TEXT NOT NULL,
+                raisedAt TEXT NOT NULL,
+                tag TEXT,
+                noteId TEXT,
+                category TEXT NOT NULL,
+                type TEXT NOT NULL,
+                attentionLevel TEXT NOT NULL,
+                isSensitive INT NOT NULL DEFAULT 0,
+                producer TEXT NOT NULL,
+                content TEXT NOT NULL,
+                utcDateCreated TEXT NOT NULL,
+                utcDateModified TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS IDX_notifications_id ON notifications (id);
+            CREATE INDEX IF NOT EXISTS IDX_notifications_tag ON notifications (tag);
+            CREATE INDEX IF NOT EXISTS IDX_notifications_noteId ON notifications (noteId);
+
+            CREATE TABLE IF NOT EXISTS "notification_marks"
+            (
+                markId TEXT NOT NULL PRIMARY KEY,
+                notificationId TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                utcDateCreated TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS IDX_notification_marks_notificationId
+                ON notification_marks (notificationId);
+
+            CREATE TABLE IF NOT EXISTS "notification_private_texts"
+            (
+                notificationId TEXT NOT NULL PRIMARY KEY,
+                content TEXT NOT NULL,
+                utcDateCreated TEXT NOT NULL,
+                utcDateModified TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS "notification_channel_records"
+            (
+                recordId TEXT NOT NULL PRIMARY KEY,
+                channelId TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                content TEXT NOT NULL,
+                utcDateCreated TEXT NOT NULL,
+                utcDateModified TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS IDX_notification_channel_records_channelId
+                ON notification_channel_records (channelId);
+
+            CREATE TABLE IF NOT EXISTS "notification_deliveries"
+            (
+                deliveryKey TEXT NOT NULL PRIMARY KEY,
+                notificationId TEXT NOT NULL,
+                channelId TEXT NOT NULL,
+                activationId TEXT NOT NULL,
+                revision TEXT NOT NULL,
+                configurationId TEXT,
+                graceTime INT NOT NULL,
+                dueAt TEXT NOT NULL,
+                status TEXT NOT NULL,
+                reason TEXT,
+                attempts INT NOT NULL DEFAULT 0,
+                nextAttemptAt TEXT,
+                isPublicOnly INT NOT NULL DEFAULT 0,
+                profiles TEXT,
+                utcDateCreated TEXT NOT NULL,
+                utcDateFinished TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS "keyring"
+            (
+                owner TEXT NOT NULL,
+                name TEXT NOT NULL,
+                keyId TEXT NOT NULL,
+                value BLOB,
+                revision INTEGER NOT NULL,
+                utcDateModified TEXT NOT NULL,
+                PRIMARY KEY (owner, name)
+            );
+        `
+    },
+    // The in-app help (`_help` subtree) became virtual — injected into becca from the bundled
+    // help meta on every load, never persisted or synced (see services/virtual_notes.ts).
+    // Remove the previously persisted rows, including their entity_changes so the deletions
+    // don't churn through sync: every instance in a cluster runs this same migration (the
+    // accompanying sync-version bump guarantees no un-migrated peers), so all copies converge.
+    // User clones of help notes and user attributes on them are dropped by design — the help
+    // structure is application-owned. Orphaned blobs are vacuumed by the regular erase job.
+    // The rows for indirectly-keyed entities must be removed from entity_changes before their
+    // base rows disappear from under the subselects.
+    {
+        version: 242,
+        sql: /*sql*/`
+            DELETE FROM entity_changes WHERE entityName = 'branches' AND entityId IN
+                (SELECT branchId FROM branches WHERE noteId LIKE '\\_help%' ESCAPE '\\' OR parentNoteId LIKE '\\_help%' ESCAPE '\\');
+            DELETE FROM entity_changes WHERE entityName = 'attributes' AND entityId IN
+                (SELECT attributeId FROM attributes WHERE noteId LIKE '\\_help%' ESCAPE '\\');
+            DELETE FROM entity_changes WHERE entityName = 'revisions' AND entityId IN
+                (SELECT revisionId FROM revisions WHERE noteId LIKE '\\_help%' ESCAPE '\\');
+            DELETE FROM entity_changes WHERE entityName = 'attachments' AND entityId IN
+                (SELECT attachmentId FROM attachments WHERE ownerId LIKE '\\_help%' ESCAPE '\\');
+            -- Blanket sweep by ID prefix: catches notes and note_reordering rows directly, plus
+            -- tombstones of help branches/attributes deleted (and later erased) by past releases —
+            -- their base rows are gone, so the subselects above cannot find them, but branch IDs
+            -- ('parentNoteId_noteId') and attribute IDs ('noteId_...') carry the _help prefix.
+            DELETE FROM entity_changes WHERE entityId LIKE '\\_help%' ESCAPE '\\';
+            DELETE FROM branches WHERE noteId LIKE '\\_help%' ESCAPE '\\' OR parentNoteId LIKE '\\_help%' ESCAPE '\\';
+            DELETE FROM attributes WHERE noteId LIKE '\\_help%' ESCAPE '\\';
+            DELETE FROM revisions WHERE noteId LIKE '\\_help%' ESCAPE '\\';
+            DELETE FROM attachments WHERE ownerId LIKE '\\_help%' ESCAPE '\\';
+            DELETE FROM notes WHERE noteId LIKE '\\_help%' ESCAPE '\\';
+        `
+    },
+    // Delete the globe icon the web clipper wrote onto clippings, so they take the icon of their clipType
+    {
+        version: 241,
+        module: () => import("./0241__drop_clipper_globe_icon.js")
+    },
     // Give every board its own select definition for the label it groups by, so the columns stop
     // living only in the board.json attachment
     {

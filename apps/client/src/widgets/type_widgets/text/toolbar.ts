@@ -42,26 +42,100 @@ export function buildToolbarConfig(isClassicToolbar: boolean, aiAssistant: boole
     }
 }
 
+/**
+ * The bar above the virtual keyboard: scrolling rows whose only nested group is the insert menu,
+ * which holds the least used insertions. Undo and redo lead the main row, since a virtual keyboard
+ * has no key for either. The `textFormatting` button swaps in a second row of the formatting
+ * applied to text, which `TextFormattingToolbar` builds.
+ */
 export function buildMobileToolbar(aiAssistant: boolean) {
-    const classicConfig = buildClassicToolbar(false, aiAssistant);
-    const items: string[] = [];
-
-    for (const item of classicConfig.toolbar.items) {
-        if (typeof item === "object" && "items" in item) {
-            for (const subitem of item.items) {
-                items.push(subitem);
-            }
-        } else {
-            items.push(item);
-        }
-    }
-
     return {
-        ...classicConfig,
         toolbar: {
-            ...classicConfig.toolbar,
-            items
-        }
+            items: [
+                "undo",
+                "redo",
+                // Shown while the selection is in a widget, in place of the widget's balloon toolbar.
+                "contextToolbar",
+                "|",
+                "blockType",
+                {
+                    ...buildInsertGroup(),
+                    // Groups of three fill the rows of tiles.
+                    asMenu: { layout: "tiles" },
+                    items: [
+                        // The image and the to-do list are also under the paperclip and in the block
+                        // type menu, and these blocks in the latter, where a reader might not look.
+                        // The size grid of `insertTable` needs a pointer that hovers over its cells.
+                        "addImage", "insertTableMenu", "todoList",
+                        "|",
+                        "codeBlock", "blockQuote", "admonition",
+                        "|",
+                        "collapsible", "tabs", "multicolumnLayout",
+                        "|",
+                        "horizontalLine", "pageBreak", "footnote",
+                        "|",
+                        "aside", "math", "drawingCanvas", "mermaid", "insertMedia",
+                        "|",
+                        "bookmark", "childNote", "contentEmbed",
+                        "|",
+                        "specialCharacters", "emoji", "insertIcon",
+                        "|",
+                        "dateTime", "insertTemplate", "markdownImport"
+                    ]
+                },
+                "textFormatting",
+                "|",
+                // The most used after the blocks and text formatting, so they show without scrolling.
+                // One button for links to notes and to addresses, which the link dialog tells apart.
+                "addLink",
+                "attachMenu",
+                "|",
+                "outdent",
+                "indent",
+                "moveBlockUp",
+                "moveBlockDown",
+                "sortSelection",
+                ...(aiAssistant ? ["|", "aiAssistantMenu"] : [])
+            ]
+        },
+        textFormattingToolbar: [
+            "bold",
+            "italic",
+            "underline",
+            "strikethrough",
+            "code",
+            "|",
+            // Turns the selection into a link.
+            "addLink",
+            "|",
+            "superscript",
+            "subscript",
+            "kbd",
+            "|",
+            "fontSizeMenu",
+            "colorMenu",
+            "|",
+            "removeFormat",
+            "formatPainter",
+            "|",
+            // Of the block, but set as the look of selected text is.
+            "alignment:left",
+            "alignment:center",
+            "alignment:right",
+            "alignment:justify",
+            "|",
+            // Acts on the selection, which brings this row up.
+            "cuttonote"
+        ],
+        // The row of the `contextToolbar` button in a list, as a list has no toolbar of its own. It
+        // replaces the main row, so it repeats the indentation, the moves and the sort, used most
+        // in a list.
+        listToolbar: [
+            "outdent", "indent", "moveBlockUp", "moveBlockDown", "sortSelection",
+            "|",
+            "listTypeMenu", "listStartAt", "listReversed"
+        ],
+        attachMenu: { camera: true }
     };
 }
 
@@ -93,7 +167,8 @@ export function buildClassicToolbar(multilineToolbar: boolean, aiAssistant: bool
                 // down among the last items the assistant was grouped away at every ordinary note
                 // width.
                 ...(aiAssistant ? ["aiAssistant"] : []),
-                "imageUpload",
+                "link",
+                "attachMenu",
                 "blockQuote",
                 "admonition",
                 "insertTable",
@@ -101,15 +176,24 @@ export function buildClassicToolbar(multilineToolbar: boolean, aiAssistant: bool
                 "code",
                 "codeBlock",
                 "|",
-                "footnote",
                 {
                     ...buildInsertGroup(),
-                    items: ["link", "linkEmbed", "bookmark", "internallink", "includeNote", "|", "collapsible", "math", "mermaid", "horizontalLine", "pageBreak", "|", "dateTime", "specialCharacters", "emoji", "insertIcon"]
+                    items: [
+                        "collapsible", "tabs", "multicolumnLayout",
+                        "aside", "math", "drawingCanvas", "mermaid", "insertMedia",
+                        "horizontalLine", "pageBreak",
+                        "|",
+                        "bookmark", "footnote", "dateTime",
+                        "specialCharacters", "emoji", "insertIcon",
+                        "|",
+                        "contentEmbed", "childNote"
+                    ]
                 },
                 "|",
                 buildAlignmentToolbar(),
                 "outdent",
                 "indent",
+                "sortSelection",
                 "|",
                 "insertTemplate",
                 "markdownImport",
@@ -166,20 +250,29 @@ export function buildFloatingToolbar(aiAssistant: boolean) {
             "numberedList",
             "todoList",
             "|",
-            "imageUpload",
+            "link",
+            "attachMenu",
             "blockQuote",
             "admonition",
             "codeBlock",
             "insertTable",
-            "footnote",
             {
                 ...buildInsertGroup(),
-                items: ["link", "linkEmbed", "bookmark", "internallink", "includeNote", "|", "collapsible", "math", "mermaid", "horizontalLine", "pageBreak", "dateTime"]
+                items: [
+                    "collapsible", "tabs", "multicolumnLayout",
+                    "aside", "math", "drawingCanvas", "mermaid", "insertMedia",
+                    "horizontalLine", "pageBreak",
+                    "|",
+                    "bookmark", "footnote", "dateTime",
+                    "|",
+                    "contentEmbed", "childNote"
+                ]
             },
             "|",
             buildAlignmentToolbar(),
             "outdent",
             "indent",
+            "sortSelection",
             "|",
             "insertTemplate",
             "markdownImport",
@@ -204,7 +297,10 @@ function buildTextFormattingGroup() {
 function buildInsertGroup() {
     return {
         label: t("text-editor.toolbar-groups.insert"),
-        icon: "plus"
+        icon: "plus",
+        // The group holds enough entries that a strip of icons reads as a puzzle; `asMenu` (see
+        // the `ToolbarGroupMenu` plugin) opens it as the app's menu of icon-and-label rows instead.
+        asMenu: true
     };
 }
 

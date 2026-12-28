@@ -1,9 +1,10 @@
 import { cls, options } from "@triliumnext/core";
 import type { Request } from "express";
+import type { TotpConfig, TotpOptions } from "time2fa";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const { mockGenerateKey, mockValidate } = vi.hoisted(() => ({
-    mockGenerateKey: vi.fn<(opts: { issuer: string; user: string }) => { secret: string; url: string }>(),
+    mockGenerateKey: vi.fn<GenerateKey>(),
     mockValidate: vi.fn<typeof import("time2fa").Hotp.validate>()
 }));
 
@@ -37,7 +38,8 @@ describe("TOTP API", () => {
         expect(result.message).toMatch(/^[A-Z2-7]+$/);
         expect(result.url).toContain("otpauth://");
         // The request hostname is used as the account label under the "Trilium" issuer.
-        expect(mockGenerateKey).toHaveBeenCalledWith({ issuer: "Trilium", user: "localhost" });
+        expect(mockGenerateKey).toHaveBeenCalledWith(
+            { issuer: "Trilium", user: "localhost" }, expect.anything());
         // Generation must not store the secret — that only happens at enable.
         expect(totpRoute.getTOTPStatus().set).toBe(false);
     });
@@ -101,9 +103,64 @@ describe("TOTP API", () => {
         expect(typeof status.set).toBe("boolean");
     });
 
-    it("exposes the configured secret (empty when none is set)", () => {
-        const result = totpRoute.getSecret();
-        expect(result).toBeDefined();
+    it("resetTOTP removes the secret and the recovery codes, deactivating TOTP", () => {
+        runEnable({ secret: SECRET, recoveryCodes: [ "recovery-code" ] });
+        expect(totpRoute.getTOTPStatus()).toEqual(
+            { success: true, message: true, set: true, isCodeAsked: true });
+
+        expect(cls.init(() => totpRoute.resetTOTP())).toEqual({ success: true });
+
+        expect(totpRoute.getTOTPStatus()).toEqual(
+            { success: true, message: false, set: false, isCodeAsked: false });
+        expect(recoveryCodes.isRecoveryCodeSet()).toBe(false);
+    });
+
+    it("enableSecret clears the legacy state: a new secret makes older copies worthless", () => {
+        cls.init(() => options.setOption("secondFactorState", "legacy"));
+
+        runEnable({ secret: SECRET, recoveryCodes: [ "recovery-code" ] });
+
+        expect(options.getOption("secondFactorState")).toBe("");
+    });
+
+    it("writes the sign-in method, and refuses one it does not know", () => {
+        const setMethod = (method: unknown) =>
+            cls.init(() => totpRoute.setMethod({ body: { method } } as unknown as Request));
+
+        expect(setMethod("oauth")).toEqual({ success: true });
+        expect(options.getOption("mfaMethod")).toBe("oauth");
+        expect(() => setMethod("")).toThrow("Unknown sign-in method");
+        expect(setMethod("totp")).toEqual({ success: true });
+    });
+
+    it("hands the page of the sign-in settings what this device holds", () => {
+        cls.init(() => {
+            options.setOption("secondFactorState", "legacy");
+            options.setOption("totpWrongCodeCount", JSON.stringify({
+                count: 5, lastAt: new Date().toISOString()
+            }));
+            options.setOption("startupRepairRecord", JSON.stringify([
+                { name: "mfaMethod", count: 1, lastAt: new Date().toISOString() }
+            ]));
+        });
+        try {
+            const records = totpRoute.getSignInRecords();
+
+            expect(records).toMatchObject(
+                { secondFactorState: "legacy", wrongCodeCount: 5, attempts: [] });
+            expect(records.repairs.map(({ name }) => name)).toEqual([ "mfaMethod" ]);
+            expect(records.waitUntil).toBeGreaterThan(Date.now());
+        } finally {
+            cls.init(() => {
+                for (const name of [
+                    "secondFactorState",
+                    "totpWrongCodeCount",
+                    "startupRepairRecord"
+                ] as const) {
+                    options.setOption(name, "");
+                }
+            });
+        }
     });
 });
 
@@ -114,3 +171,5 @@ function runVerify(body: unknown) {
 function runEnable(body: unknown) {
     return cls.init(() => totpRoute.enableSecret({ body } as unknown as Request));
 }
+
+type GenerateKey = (opts: TotpOptions, config?: TotpConfig) => { secret: string; url: string };

@@ -36,7 +36,34 @@ export function sanitizeHtml(dirtyHtml: string) {
     }
 
     const colorRegex = [/^#(0x)?[0-9a-f]+$/i, /^rgb\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})\s*\)$/, /^hsl\(\s*(\d{1,3})\s*,\s*(\d{1,3})%\s*,\s*(\d{1,3})%\s*\)$/];
+    const borderColorRegex = [ ...colorRegex, /^\s*transparent\s*$/ ];
     const sizeRegex = [/^\d+\.?\d*(?:px|em|%)$/];
+    // The border styles CKEditor writes for tables and cells: the shorthand for a border with a
+    // custom width, separate properties otherwise.
+    const tableBorderStyles = {
+        "border": [
+            /^\s*\d+\.?\d*(?:px|em|%)\s*(none|hidden|dotted|dashed|solid|double|groove|ridge|inset|outset)\s*(#(0x)?[0-9a-fA-F]+|rgb\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})\s*\)|hsl\(\s*(\d{1,3})\s*,\s*(\d{1,3})%\s*,\s*(\d{1,3})%\))\s*$/
+        ],
+        "border-color": borderColorRegex,
+        "--tn-border-color": borderColorRegex,
+        "border-style": [
+            /^\s*(none|hidden|dotted|dashed|solid|double|groove|ridge|inset|outset)\s*$/
+        ],
+        "border-width": sizeRegex
+    };
+    // A converted Word document gives cells a value for each side, in points.
+    const length = String.raw`\d+(?:\.\d+)?(?:px|em|%|pt)`;
+    const sides = (value: string) => new RegExp(String.raw`^\s*${value}(?:\s+${value}){0,3}\s*$`, "i");
+    const borderStyle = "(?:none|hidden|dotted|dashed|solid|double|groove|ridge|inset|outset)";
+    const tableCellStyles = {
+        ...tableBorderStyles,
+        "border-color": [ ...borderColorRegex, sides("#[0-9a-f]+") ],
+        "border-style": [ sides(borderStyle) ],
+        "border-width": [ sides(length) ],
+        padding: [ sides(length) ],
+        "vertical-align": [ /^\s*(top|middle|bottom)\s*$/ ],
+        height: [ new RegExp(`^\\s*${length}\\s*$`) ]
+    };
 
     // to minimize document changes, compress H
     return sanitizeHtmlCustom(dirtyHtml, {
@@ -46,6 +73,7 @@ export function sanitizeHtml(dirtyHtml: string) {
             a: ["id"],
             h2: ["id"],
             li: ["id"],
+            ol: ["start", "reversed"],
             // Collapsible blocks: keep the native open/closed state (e.g. preserved from a Notion import)
             // so the published/share view, which renders this HTML directly, reflects it.
             details: ["open"],
@@ -58,6 +86,9 @@ export function sanitizeHtml(dirtyHtml: string) {
             "*": {
                 color: colorRegex,
                 "background-color": colorRegex,
+                // Copies of the colors that the app's and the share theme's stylesheets adapt.
+                "--tn-color": colorRegex,
+                "--tn-background": colorRegex,
                 "margin-left": sizeRegex,
                 "padding-left": sizeRegex,
                 "text-align": [/^\s*(left|center|right|justify)\s*$/],
@@ -66,7 +97,28 @@ export function sanitizeHtml(dirtyHtml: string) {
             figure: {
                 float: [/^\s*(left|right|none)\s*$/],
                 width: sizeRegex,
-                height: sizeRegex
+                height: sizeRegex,
+                // The size of a resized embed.
+                "--include-note-width": sizeRegex,
+                "--include-note-height": sizeRegex
+            },
+            // The size of a resized embed that keeps its source in the note, as a code block.
+            pre: {
+                "--include-note-width": sizeRegex,
+                "--include-note-height": sizeRegex
+            },
+            // The width of a resized video, saved as the `<section>` of its link preview.
+            section: {
+                "--include-note-width": sizeRegex
+            },
+            // The editor's page break.
+            div: {
+                "page-break-after": [ /^\s*always\s*$/ ],
+                "page-break-before": [ /^\s*always\s*$/ ]
+            },
+            // The width of a resized aside.
+            aside: {
+                "--aside-width": sizeRegex
             },
             img: {
                 // Allow fractional ratios too (e.g. OneNote reports 577.5×277.5 screen clippings).
@@ -74,19 +126,9 @@ export function sanitizeHtml(dirtyHtml: string) {
                 width: sizeRegex,
                 height: sizeRegex
             },
-            table: {
-                "border-color": [...colorRegex, /^\s*transparent\s*$/],
-                "border-style": [/^\s*(none|hidden|dotted|dashed|solid|double|groove|ridge|inset|outset)\s*$/]
-            },
-            td: {
-                "border-color": [...colorRegex, /^\s*transparent\s*$/],
-                border: [
-                    /^\s*\d+(?:px|em|%)\s*(none|hidden|dotted|dashed|solid|double|groove|ridge|inset|outset)\s*(#(0x)?[0-9a-fA-F]+|rgb\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})\s*\)|hsl\(\s*(\d{1,3})\s*,\s*(\d{1,3})%\s*,\s*(\d{1,3})%\))\s*$/
-                ]
-            },
-            th: {
-                "border-color": [...colorRegex, /^\s*transparent\s*$/]
-            },
+            table: tableBorderStyles,
+            td: tableCellStyles,
+            th: tableCellStyles,
             col: {
                 width: sizeRegex
             }

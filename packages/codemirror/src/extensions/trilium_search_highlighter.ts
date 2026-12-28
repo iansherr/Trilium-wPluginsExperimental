@@ -1,5 +1,8 @@
 import { type EditorState, type Extension, RangeSetBuilder, StateField } from "@codemirror/state";
 import { Decoration, type DecorationSet, EditorView } from "@codemirror/view";
+import {
+    blankSearchQuotes, readSearchFunction
+} from "@triliumnext/commons/src/lib/search_syntax.js";
 
 /**
  * Highlighter for Trilium's search syntax, as entered in the `#searchString` of a saved search.
@@ -11,10 +14,13 @@ import { Decoration, type DecorationSet, EditorView } from "@codemirror/view";
  *
  * Recognised tokens:
  *  - `#label` and `~relation`, either optionally negated with `!`
- *  - `note` and the dotted path after it or after a relation (`~author.relations.son.title`)
- *  - the comparison operators, including the fuzzy `~=` and `~*` that look like a relation prefix
+ *  - `note` and the dotted path after it or after a relation (`~author.relations.son.title`),
+ *    which can end at a search function (`note.isEditedOn(TODAY)`)
+ *  - the comparison operators, including the fuzzy `~=` and `~*` that look like a relation prefix,
+ *    and the arrows `->` and `→` of a range of dates
  *  - `and`, `or`, `not`, `orderBy`, `limit`, `asc`, `desc`
- *  - quoted operands, numbers, and the smart date values `now`, `today`, `month` and `year`
+ *  - quoted operands, numbers, dates, months, times, and the smart date values `now`, `today`,
+ *    `month` and `year`
  *
  * Words outside all of that are the full-text part of the query and stay unstyled.
  */
@@ -53,17 +59,38 @@ const ATTRIBUTE = new RegExp(`([#~])!?${NAME}+`, "y");
 // The segment is allowed to be empty so a trailing `note.` colours while it is being typed.
 const PATH_SEGMENT = new RegExp(`\\.${NAME}*`, "y");
 const NOTE_PREFIX = /note(?=\.)/iy;
-const OPERATOR = /\*=\*|~=|~\*|!=|>=|<=|%=|\*=|=\*|[=><]|[+\-](?=\d)/y;
+const OPERATOR = /->|→|\*=\*|~=|~\*|!=|>=|<=|%=|\*=|=\*|[=><]|[+\-](?=\d)/y;
 const BRACKET = /[()]/y;
+// A date, a month and a time, not followed by a word character, `:` or a `-` other than an arrow's.
+const DATE_LITERAL = /\d{4}-\d{2}-\d{2}(?:[Tt]\d{1,2}:\d{2})?(?![\w:]|-(?!>))/y;
+const MONTH_LITERAL = /\d{4}-\d{2}(?![\w:]|-(?!>))/y;
+const TIME_LITERAL = /\d{1,2}:\d{2}(?![\w:]|-(?!>))/y;
 const NUMBER = /\d+(?:\.\d+)?/y;
+/** Tried in this order, so a date is read before the numbers it starts with. */
+const LITERALS = [ DATE_LITERAL, MONTH_LITERAL, TIME_LITERAL, NUMBER ];
 const WORD = /[^\s#~().,=<>*!%+\-'"`]+/y;
+// Matches text that ends at the start of a word, or after grouping `(`s that open one.
+const WORD_START = /(?:^|\s)\(*$/;
+/** A word among the values of a search function. It ends before `→`, which splits a range. */
+const CALL_WORD = /[^\s#~().,=<>*!%+\-'"`→]+/y;
+const QUOTES = new Set([ "\"", "'", "`" ]);
 
 /** Splits a search query into the tokens worth colouring, skipping over everything else. */
 export function tokenizeSearchQuery(text: string): SearchToken[] {
     const tokens: SearchToken[] = [];
+    // A quote that the lexer opens is blanked here; any other quote is a character of a word.
+    const { bare } = blankSearchQuotes(text);
     let pos = 0;
     // Set by `note` and by a relation, both of which a dotted property path can follow.
     let inPath = false;
+    // The segments of the path being read, from `note` or the relation on.
+    let segments: string[] = [];
+    // Where the name of a search function ends, or -1 after a path that ends at something else.
+    let functionEnd = -1;
+    // The number of open brackets among the values of a search function.
+    let callDepth = 0;
+    // Set by the first attribute or `note.`, which end the full-text part as they do in `lex()`.
+    let fulltextEnded = false;
 
     const match = (pattern: RegExp) => {
         pattern.lastIndex = pos;
@@ -82,13 +109,15 @@ export function tokenizeSearchQuery(text: string): SearchToken[] {
 
         if (inPath) {
             if (match(PATH_SEGMENT)) {
+                segments.push(text.slice(pos + 1, PATH_SEGMENT.lastIndex));
                 take("property", PATH_SEGMENT);
+                functionEnd = readSearchFunction(segments) ? pos : -1;
                 continue;
             }
             inPath = false;
         }
 
-        if (match(STRING)) {
+        if (QUOTES.has(text[pos]) && bare[pos] !== text[pos] && match(STRING)) {
             take("string", STRING);
             continue;
         }
@@ -100,16 +129,26 @@ export function tokenizeSearchQuery(text: string): SearchToken[] {
         }
 
         const attribute = match(ATTRIBUTE);
+        if (attribute && !fulltextEnded && !WORD_START.test(text.slice(0, pos))) {
+            // Inside a full-text word, `#` and `~` are text: `c#`, `towers#book`.
+            pos++;
+            continue;
+        }
+
         if (attribute) {
             const isLabel = attribute[1] === "#";
+            segments = [ attribute[0] ];
             take(isLabel ? "label" : "relation", ATTRIBUTE);
             inPath = !isLabel;
+            fulltextEnded = true;
             continue;
         }
 
         if (match(NOTE_PREFIX)) {
+            segments = [ "note" ];
             take("property", NOTE_PREFIX);
             inPath = true;
+            fulltextEnded = true;
             continue;
         }
 
@@ -119,24 +158,33 @@ export function tokenizeSearchQuery(text: string): SearchToken[] {
         }
 
         if (match(BRACKET)) {
+            // A bracket opens a call when only whitespace separates it from the function name.
+            const opensCall = functionEnd >= 0 && text.slice(functionEnd, pos).trim() === "";
+            if (text[pos] === ")") {
+                callDepth = Math.max(0, callDepth - 1);
+            } else if (callDepth > 0 || opensCall) {
+                callDepth++;
+            }
             take("bracket", BRACKET);
             continue;
         }
 
-        if (match(NUMBER)) {
-            take("literal", NUMBER);
+        const literal = LITERALS.find((pattern) => match(pattern));
+        if (literal) {
+            take("literal", literal);
             continue;
         }
 
-        const word = match(WORD);
+        const wordPattern = callDepth > 0 ? CALL_WORD : WORD;
+        const word = match(wordPattern);
         if (word) {
             const lowerCased = word[0].toLowerCase();
             if (KEYWORDS.has(lowerCased)) {
-                take("keyword", WORD);
+                take("keyword", wordPattern);
             } else if (DATE_VALUES.has(lowerCased)) {
-                take("literal", WORD);
+                take("literal", wordPattern);
             } else {
-                pos = WORD.lastIndex;
+                pos = wordPattern.lastIndex;
             }
             continue;
         }
@@ -171,7 +219,7 @@ const NEGATION_MARK = Decoration.mark({ class: "cm-search-negation" });
  * The fallbacks below are what the legacy themes — which don't define those variables — render
  * with, so they are mid-tones that hold up on a light and a dark background alike.
  */
-const searchHighlightTheme = EditorView.baseTheme({
+export const searchHighlightTheme = EditorView.baseTheme({
     ".cm-search-label": { color: "var(--search-label-color, #539bf5)" },
     ".cm-search-relation": { color: "var(--search-relation-color, #8957e5)" },
     ".cm-search-negation": { color: "var(--search-negation-color, #e5534b)" },
@@ -200,22 +248,30 @@ export const triliumSearchHighlighter: Extension = [ searchHighlightField, searc
 
 function buildSearchDecorations(state: EditorState): DecorationSet {
     const builder = new RangeSetBuilder<Decoration>();
-    const text = state.doc.toString();
+    decorateSearchQuery(builder, state.doc.toString());
+    return builder.finish();
+}
 
+/**
+ * Adds the marks of the search query `text`, which starts at `offset` in the document, to
+ * `builder`. The marks need {@link searchHighlightTheme} for their colors.
+ */
+export function decorateSearchQuery(
+    builder: RangeSetBuilder<Decoration>, text: string, offset = 0
+) {
     for (const token of tokenizeSearchQuery(text)) {
-        const negation = token.from + 1;
+        const from = offset + token.from;
+        const to = offset + token.to;
 
-        if (ATTRIBUTE_KINDS.has(token.kind) && text[negation] === "!") {
-            builder.add(token.from, negation, MARKS[token.kind]);
-            builder.add(negation, negation + 1, NEGATION_MARK);
-            builder.add(negation + 1, token.to, MARKS[token.kind]);
+        if (ATTRIBUTE_KINDS.has(token.kind) && text[token.from + 1] === "!") {
+            builder.add(from, from + 1, MARKS[token.kind]);
+            builder.add(from + 1, from + 2, NEGATION_MARK);
+            builder.add(from + 2, to, MARKS[token.kind]);
             continue;
         }
 
-        builder.add(token.from, token.to, MARKS[token.kind]);
+        builder.add(from, to, MARKS[token.kind]);
     }
-
-    return builder.finish();
 }
 
 /** The tokens spelled with a marker, which is the only place a `!` can negate. */

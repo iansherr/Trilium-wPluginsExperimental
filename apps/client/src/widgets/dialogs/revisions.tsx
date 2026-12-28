@@ -1,17 +1,23 @@
 import "./revisions.css";
 
-import { dayjs, type RevisionItem, type RevisionPojo, safeHostname, safeLinkPreviewHref } from "@triliumnext/commons";
+import {
+    applyListItemAlignment
+} from "@triliumnext/ckeditor5/src/plugins/list_item_alignment_read_only.js";
+import type { RevisionItem, RevisionPojo } from "@triliumnext/commons";
+import { safeHostname, safeLinkPreviewHref } from "@triliumnext/commons/src/lib/link_embed.js";
+import { isHandwritingNote } from "@triliumnext/commons/src/lib/notes.js";
 import clsx from "clsx";
 import { diffWords } from "diff";
-import HtmlDiff from "htmldiff-js";
-import { Fragment } from "preact";
-import type { CSSProperties } from "preact/compat";
-import { Dispatch, StateUpdater, useEffect, useRef, useState } from "preact/hooks";
+import { type CSSProperties, Fragment } from "preact";
+import { Dispatch, StateUpdater, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 
 import appContext from "../../components/app_context";
 import FNote from "../../entities/fnote";
+import { copyHtmlWithToast } from "../../services/clipboard_ext";
+import { dayjs } from "../../services/dayjs.js";
 import dialog from "../../services/dialog";
 import froca from "../../services/froca";
+import { diffHtml } from "../../services/html_diff";
 import { t } from "../../services/i18n";
 import { applyLinkEmbeds } from "../../services/link_embed";
 import open from "../../services/open";
@@ -22,12 +28,14 @@ import server from "../../services/server";
 import toast from "../../services/toast";
 import utils from "../../services/utils";
 import ActionButton from "../react/ActionButton";
+import Alert from "../react/Alert";
 import Button from "../react/Button";
 import Dropdown from "../react/Dropdown";
 import FormList, { FormDropdownDivider, FormListItem } from "../react/FormList";
 import FormToggle from "../react/FormToggle";
-import { useTriliumEvent } from "../react/hooks";
-import { DetailPane, MasterDetailHeader, MasterPane, useMobileMasterDetail } from "../react/master_detail";
+import { useTriliumEvent } from "../react/hooks/events";
+import { DetailPane, MasterPane, useMobileMasterDetail } from "../react/master_detail";
+import MasterDetailHeader from "../react/MasterDetailHeader";
 import Modal from "../react/Modal";
 import NoItems from "../react/NoItems";
 import { RawHtmlBlock, SanitizedHtml } from "../react/RawHtml";
@@ -35,6 +43,8 @@ import PdfViewer, { getPdfUrl } from "../type_widgets/file/PdfViewer";
 import { applyReferenceLinks } from "../type_widgets/text/read_only_helper";
 
 const DIFFABLE_TYPES = ["text", "code", "mermaid"];
+/** How long `diffWords()` can run before the revision is shown without highlights. */
+const CODE_DIFF_TIMEOUT_MS = 500;
 
 export default function RevisionsDialog() {
     const [ note, setNote ] = useState<FNote>();
@@ -48,8 +58,8 @@ export default function RevisionsDialog() {
     const { isMasterDetail, mobileView, switchMobileView, resetMobileView } = useMobileMasterDetail(modalRef);
     const isMobile = utils.isMobile();
 
-    useTriliumEvent("showRevisions", async ({ noteId }) => {
-        const note = await getNote(noteId);
+    useTriliumEvent("showRevisions", async ({ noteId, ntxId }) => {
+        const note = await getNote(noteId, ntxId);
         if (note) {
             setNote(note);
             // Mobile opens on the revision list; selecting one slides to its detail.
@@ -129,7 +139,9 @@ export default function RevisionsDialog() {
         />
     );
 
-    const handleRevisionDeleted = () => {
+    const handleRevisionDeleted = (deletedId: string) => {
+        // Drop the deleted revision now, so the auto-select above does not pick it again before the refetch.
+        setRevisions(prev => prev?.filter(r => r.revisionId !== deletedId));
         setRefreshCounter(c => c + 1);
         setCurrentRevision(undefined);
         // The detail is now empty; on mobile slide back to the list.
@@ -244,8 +256,7 @@ function RevisionsMenu({ note, onRevisionSaved, onAllDeleted, hasRevisions }: {
             buttonClassName="custom-title-bar-button"
             noSelectButtonStyle
             buttonProps={{ title: t("revisions.menu_tooltip") }}
-            dropdownContainerClassName="mobile-bottom-menu"
-            dropdownOptions={{ popperConfig: { strategy: "fixed" } }}
+            mobileBottomSheet
         >
             <FormListItem
                 icon="bx bx-save"
@@ -315,7 +326,9 @@ const REVISION_SOURCE_ICONS: Record<string, string> = {
     manual: "bx bx-save",
     etapi: "bx bx-code-alt",
     llm: "bx bx-bot",
-    restore: "bx bx-history"
+    restore: "bx bx-history",
+    draft: "bx bx-git-compare",
+    fragment: "bx bx-git-compare"
 };
 const DEFAULT_REVISION_ICON = "bx bx-file";
 
@@ -426,10 +439,10 @@ function RevisionToolbar({ revisionItem, showDiff, setShowDiff, setShown, showAc
     setShown: Dispatch<StateUpdater<boolean>>,
     /** Whether the delete/download/restore buttons are shown inline; on mobile they move to a footer. */
     showActions: boolean,
-    onRevisionDeleted?: () => void,
+    onRevisionDeleted?: (deletedId: string) => void,
     onDescriptionUpdated?: (revisionId: string, description: string) => void,
 }) {
-    const canShowDiff = DIFFABLE_TYPES.includes(revisionItem?.type ?? "");
+    const canShowDiff = !!revisionItem && canDiff(revisionItem);
     const canInteract = revisionItem && canInteractWithRevision(revisionItem);
     const [ editingDescription, setEditingDescription ] = useState(false);
     const [ descriptionDraft, setDescriptionDraft ] = useState("");
@@ -460,6 +473,9 @@ function RevisionToolbar({ revisionItem, showDiff, setShowDiff, setShown, showAc
                         />
                     )}
                 </div>
+            )}
+            {revisionItem?.source === "fragment" && (
+                <Alert type="info">{t("revisions.fragment_not_restorable")}</Alert>
             )}
             {revisionItem && (
                 <RevisionDescription
@@ -497,14 +513,18 @@ function canInteractWithRevision(revisionItem: RevisionItem) {
 function RevisionActions({ revisionItem, setShown, onRevisionDeleted, variant }: {
     revisionItem: RevisionItem,
     setShown: Dispatch<StateUpdater<boolean>>,
-    onRevisionDeleted?: () => void,
+    onRevisionDeleted?: (deletedId: string) => void,
     variant: "toolbar" | "footer"
 }) {
     const onDelete = async () => {
+        if (!revisionItem.revisionId) {
+            return;
+        }
+
         if (await dialog.confirm(t("revisions.confirm_delete"))) {
             await server.remove(`revisions/${revisionItem.revisionId}`);
             toast.showMessage(t("revisions.revision_deleted"));
-            onRevisionDeleted?.();
+            onRevisionDeleted?.(revisionItem.revisionId);
         }
     };
     const onDownload = () => {
@@ -519,22 +539,30 @@ function RevisionActions({ revisionItem, setShown, onRevisionDeleted, variant }:
             toast.showMessage(t("revisions.revision_restored"));
         }
     };
+    const onCopy = async () => {
+        const { content } = await server.get<RevisionPojo>(`revisions/${revisionItem.revisionId}`);
+        if (typeof content === "string") {
+            await copyHtmlWithToast(content);
+        }
+    };
 
-    if (variant === "footer") {
-        return (
-            <>
-                <ActionButton icon="bx bx-trash" text={t("revisions.delete_button")} onClick={onDelete} frame />
-                <ActionButton icon="bx bx-download" text={t("revisions.download_button")} onClick={onDownload} frame />
-                <Button kind="primary" icon="bx bx-history" text={t("revisions.restore_button")} onClick={onRestore} />
-            </>
+    // The edited blocks of an excerpt, kept alone, can be copied and not restored.
+    const lastAction = revisionItem.source === "fragment"
+        ? <Button icon="bx bx-copy" text={t("revisions.copy_button")} onClick={onCopy} />
+        : (
+            <Button
+                kind={variant === "footer" ? "primary" : undefined}
+                icon="bx bx-history"
+                text={t("revisions.restore_button")}
+                onClick={onRestore}
+            />
         );
-    }
 
     return (
         <>
             <ActionButton icon="bx bx-trash" text={t("revisions.delete_button")} onClick={onDelete} frame />
             <ActionButton icon="bx bx-download" text={t("revisions.download_button")} onClick={onDownload} frame />
-            <Button icon="bx bx-history" text={t("revisions.restore_button")} onClick={onRestore} />
+            {lastAction}
         </>
     );
 }
@@ -630,12 +658,15 @@ function RevisionContent({ noteContent, revisionItem, fullRevision, showDiff }: 
         return <></>;
     }
 
-    if (showDiff && DIFFABLE_TYPES.includes(revisionItem.type)) {
+    if (showDiff && canDiff(revisionItem)) {
         return <RevisionContentDiff noteContent={noteContent} itemContent={content} itemType={revisionItem.type}/>;
+    }
+    if (isHandwritingNote(revisionItem.type, revisionItem.mime)) {
+        return <RevisionImage revisionItem={revisionItem} />;
     }
     switch (revisionItem.type) {
         case "text":
-            return <RevisionContentText content={content} />;
+            return <RevisionContentText content={content} noteId={revisionItem.noteId} />;
         case "code":
             return <div className="revision-diff-code">{content}</div>;
         case "image":
@@ -660,18 +691,30 @@ function RevisionContent({ noteContent, revisionItem, fullRevision, showDiff }: 
         case "canvas":
         case "mindMap":
         case "mermaid":
-        case "spreadsheet": {
-            const encodedTitle = encodeURIComponent(revisionItem.title);
-            return <img
-                src={`api/revisions/${revisionItem.revisionId}/image/${encodedTitle}?${Math.random()}`}
-                style={IMAGE_STYLE} />;
-        }
+        case "spreadsheet":
+            return <RevisionImage revisionItem={revisionItem} />;
         default:
             return <>{t("revisions.preview_not_available")}</>;
     }
 }
 
-export function RevisionContentText({ content }: { content: string | Uint8Array | undefined }) {
+/** Whether the revision's content can be compared to the note's, which a handwriting note's ink cannot. */
+function canDiff(revisionItem: RevisionItem) {
+    return DIFFABLE_TYPES.includes(revisionItem.type) && !isHandwritingNote(revisionItem.type, revisionItem.mime);
+}
+
+/** The picture the server keeps as an attachment of the revision of a drawn note. */
+function RevisionImage({ revisionItem }: { revisionItem: RevisionItem }) {
+    const encodedTitle = encodeURIComponent(revisionItem.title);
+    return <img
+        src={`api/revisions/${revisionItem.revisionId}/image/${encodedTitle}?${Math.random()}`}
+        style={IMAGE_STYLE} />;
+}
+
+export function RevisionContentText({ content, noteId }: {
+    content: string | Uint8Array | undefined;
+    noteId: string;
+}) {
     const contentRef = useRef<HTMLDivElement>(null);
 
     // A revision stores what CKEditor's data downcast produced, and two of those constructs carry
@@ -684,17 +727,20 @@ export function RevisionContentText({ content }: { content: string | Uint8Array 
         if (!container) return;
 
         applyLinkEmbeds(container);
-        void applyReferenceLinks(container);
-    }, [content]);
+        applyListItemAlignment(container);
+        void applyReferenceLinks(container, noteId);
+    }, [content, noteId]);
 
     useEffect(() => {
         if (contentRef.current?.querySelector("span.math-tex")) {
             // KaTeX is heavy, so the math service is only loaded when there are formulas to render.
-            void import("../../services/math").then(({ renderMathInElement }) => {
+            void import("../../services/math").then(({ isTrustedCommand, renderMathInElement }) => {
                 if (contentRef.current) {
                     // throwOnError: false renders invalid formulas as an inline red error
                     // instead of throwing and logging to the console.
-                    renderMathInElement(contentRef.current, { trust: true, throwOnError: false });
+                    renderMathInElement(contentRef.current, {
+                        trust: isTrustedCommand, throwOnError: false
+                    });
                 }
             });
         }
@@ -702,11 +748,23 @@ export function RevisionContentText({ content }: { content: string | Uint8Array 
     return <RawHtmlBlock containerRef={contentRef} className="ck-content" html={sanitizeNoteContentHtml(content as string)} />;
 }
 
-function RevisionContentDiff({ noteContent, itemContent, itemType }: {
+export function RevisionContentDiff({ noteContent, itemContent, itemType }: {
     noteContent?: string,
     itemContent: string | Uint8Array | undefined,
     itemType: string
 }) {
+    const contentRef = useRef<HTMLDivElement>(null);
+    useLayoutEffect(() => {
+        if (contentRef.current) {
+            applyListItemAlignment(contentRef.current);
+        }
+    }, [ noteContent, itemContent, itemType ]);
+
+    const html = useMemo(
+        () => typeof itemContent === "string" ? renderDiff(noteContent, itemContent, itemType) : undefined,
+        [ noteContent, itemContent, itemType ]
+    );
+
     if (typeof itemContent !== "string") {
         return (
             <div className="revision-diff-content">
@@ -715,39 +773,59 @@ function RevisionContentDiff({ noteContent, itemContent, itemType }: {
         );
     }
 
-    let diffHtml: string;
-    if (itemType === "text") {
-        // Use proper HTML-aware diff for rich text content
-        diffHtml = HtmlDiff.execute(seedLinkPreviewTitles(noteContent), seedLinkPreviewTitles(itemContent));
-    } else {
-        // Use word diff for code/mermaid (plain text)
-        const diff = diffWords(noteContent ?? "", itemContent);
-        diffHtml = diff.map(part => {
-            if (part.added) {
-                return `<span class="revision-diff-added">${utils.escapeHtml(part.value)}</span>`;
-            } else if (part.removed) {
-                return `<span class="revision-diff-removed">${utils.escapeHtml(part.value)}</span>`;
-            }
-            return utils.escapeHtml(part.value);
-        }).join("");
+    if (html === null) {
+        return (
+            <>
+                <Alert type="info">{t("revisions.diff_too_large")}</Alert>
+                <div className="revision-diff-code">{itemContent}</div>
+            </>
+        );
     }
 
     // Diff returned no results, meaning that they are identical.
-    if (!diffHtml) {
+    if (!html) {
         return <NoItems className="revision-diff-content" icon="bx bx-copy" text={t("revisions.diff_identical")} />;
     }
 
     return <SanitizedHtml
+        containerRef={contentRef}
         className={clsx("revision-diff-content", itemType === "text" ? "ck-content" : "revision-diff-code")}
-        html={diffHtml}
+        html={html}
     />;
+}
+
+/**
+ * Returns the revision as HTML with its changes from the note marked, or `null` when the word diff
+ * of a code note takes longer than `CODE_DIFF_TIMEOUT_MS`.
+ */
+function renderDiff(noteContent: string | undefined, itemContent: string, itemType: string) {
+    if (itemType === "text") {
+        return sanitizeNoteContentHtml(diffHtml(
+            seedLinkPreviewTitles(noteContent) ?? "",
+            seedLinkPreviewTitles(itemContent) ?? ""
+        ));
+    }
+
+    // The cost of `diffWords()` grows with the size of the content times the number of changes.
+    const diff = diffWords(noteContent ?? "", itemContent, { timeout: CODE_DIFF_TIMEOUT_MS });
+    if (!diff) {
+        return null;
+    }
+    return diff.map(part => {
+        if (part.added) {
+            return `<span class="revision-diff-added">${utils.escapeHtml(part.value)}</span>`;
+        } else if (part.removed) {
+            return `<span class="revision-diff-removed">${utils.escapeHtml(part.value)}</span>`;
+        }
+        return utils.escapeHtml(part.value);
+    }).join("");
 }
 
 /**
  * Fills every link preview with a real link carrying the title it displays, so that the differ can
  * see it and the reader gets something they recognise as a link.
  *
- * htmldiff-js diffs words, and a link preview holds none: it is stored as an empty
+ * `diffHtml()` diffs words, and a link preview holds none: it is stored as an empty
  * `<span class="link-mention">` / `<section class="link-embed">` carrying its metadata in data
  * attributes, which only the note view turns into a card. Left alone the differ emits the element
  * unmarked whether it was added or removed, so a revision that gained a link and one that lost it
@@ -850,16 +928,16 @@ function FilePreviewInner({ revisionItem, fullRevision }: { revisionItem: Revisi
     }
 
     if (fullRevision.content) {
-        return <pre className="file-preview-content" style={CODE_STYLE}>{fullRevision.content}</pre>;
+        return <pre style={CODE_STYLE}>{fullRevision.content}</pre>;
     }
 
     return t("revisions.preview_not_available");
 }
 
-async function getNote(noteId?: string | null) {
+async function getNote(noteId: string | null | undefined, ntxId: string | null | undefined) {
     if (noteId) {
         return await froca.getNote(noteId);
     }
-    return appContext.tabManager.getActiveContextNote();
+    return appContext.tabManager.getCommandContext(ntxId)?.note;
 
 }

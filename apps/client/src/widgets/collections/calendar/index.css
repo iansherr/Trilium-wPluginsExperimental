@@ -19,14 +19,6 @@
     }
 }
 
-.search-result-widget-content .calendar-view {
-    position: absolute;
-    top: 0;
-    inset-inline-start: 0;
-    inset-inline-end: 0;
-    bottom: 0;
-}
-
 .calendar-container {
     height: 100%;
 }
@@ -170,6 +162,11 @@
 .calendar-view .calendar-event-selected {
     outline: 2px solid var(--custom-color, var(--input-focus-outline-color));
     outline-offset: -2px;
+}
+
+.calendar-view .calendar-event-series {
+    outline: 1px dashed var(--custom-color, var(--input-focus-outline-color));
+    outline-offset: -1px;
 }
 
 /* #endregion */

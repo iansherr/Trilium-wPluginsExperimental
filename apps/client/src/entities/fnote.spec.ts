@@ -1,3 +1,4 @@
+import type { NoteType } from "@triliumnext/commons";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import froca from "../services/froca.js";
@@ -10,7 +11,7 @@ import FAttachment from "./fattachment.js";
 import FAttribute from "./fattribute.js";
 import FBlob from "./fblob.js";
 import FBranch from "./fbranch.js";
-import FNote, { type FNoteRow, type NoteType } from "./fnote.js";
+import FNote, { type FNoteRow } from "./fnote.js";
 
 vi.mock("../services/search.js", () => ({
     default: {
@@ -194,6 +195,52 @@ describe("FNote branches & children", () => {
         expect(child.getParentNotes().map((n) => n.noteId)).toContain(parent.noteId);
     });
 
+    it("leaves the share root, the bookmarks and saved searches out of the real parents", () => {
+        const first = buildNote({ title: "First", children: [ { id: "cloned", title: "Cloned" } ] });
+        const cloned = froca.notes["cloned"];
+        if (!cloned) throw new Error("expected the cloned note");
+        expect(cloned.getRealParentNotes().map((n) => n.noteId)).toEqual([ first.noteId ]);
+
+        const second = buildNote({ title: "Second" });
+        const parents = [
+            buildNote({ id: "_share", title: "Share" }),
+            buildNote({ id: "_lbBookmarks", title: "Bookmarks" }),
+            buildNote({ title: "Saved search", type: "search" }),
+            second
+        ];
+        for (const parent of parents) {
+            const branchId = `${parent.noteId}_cloned`;
+            froca.branches[branchId] = new FBranch(froca, {
+                branchId, noteId: "cloned", parentNoteId: parent.noteId, notePosition: 0, fromSearchNote: false
+            });
+            parent.addChild("cloned", branchId, false);
+            cloned.addParent(parent.noteId, branchId, false);
+        }
+
+        expect(cloned.getRealParentNotes().map((n) => n.noteId)).toEqual([ first.noteId, second.noteId ]);
+    });
+
+    it("lists a limited number of paths for a note below many clones", () => {
+        let level = [ buildNote({ id: "latticeTop", title: "Top" }) ];
+        buildNote({ id: "root", title: "root" }).addChild("latticeTop", "root_latticeTop", false);
+        level[0].addParent("root", "root_latticeTop", false);
+        for (let depth = 0; depth < 22; depth++) {
+            const next = [ 0, 1 ].map((index) => buildNote({ id: `lattice${depth}_${index}`, title: "x" }));
+            for (const parent of level) {
+                for (const child of next) {
+                    const branchId = `${parent.noteId}_${child.noteId}`;
+                    parent.addChild(child.noteId, branchId, false);
+                    child.addParent(parent.noteId, branchId, false);
+                }
+            }
+            level = next;
+        }
+        const start = Date.now();
+        const paths = level[0].getAllNotePaths();
+        expect(Date.now() - start).toBeLessThan(500);
+        expect([ paths[0][0], paths[0].at(-1) ]).toEqual([ "root", level[0].noteId ]);
+    });
+
     it("getChildNotes / getSubtreeNoteIds / getSubtreeNotes traverse the tree and skip archived", async () => {
         const root = buildNote({
             title: "root",
@@ -217,6 +264,52 @@ describe("FNote branches & children", () => {
 
         const subtreeNotes = await root.getSubtreeNotes();
         expect(subtreeNotes.map((n) => n.noteId).sort()).toEqual(["branchA", "leafA"]);
+    });
+
+    it("getSubtreeNoteIds stops at maxDepth, a negative one meaning no limit", async () => {
+        const root = buildNote({
+            title: "root",
+            children: [{
+                id: "depth0",
+                title: "depth0",
+                children: [{
+                    id: "depth1",
+                    title: "depth1",
+                    children: [{ id: "depth2", title: "depth2" }]
+                }]
+            }]
+        });
+
+        expect(await root.getSubtreeNoteIds(false, 0)).toEqual(["depth0"]);
+        expect(await root.getSubtreeNoteIds(false, 1)).toEqual(["depth0", "depth1"]);
+        expect(await root.getSubtreeNoteIds(false, -1)).toEqual(["depth0", "depth1", "depth2"]);
+        expect(await root.getSubtreeNoteIds()).toEqual(["depth0", "depth1", "depth2"]);
+    });
+
+    it("getSubtreeNoteIds lists a saved search but not its results, and a clone once", async () => {
+        const root = buildNote({
+            title: "journal",
+            children: [
+                {
+                    id: "day",
+                    title: "day",
+                    children: [
+                        { id: "savedSearch", title: "search", type: "search" },
+                        { id: "clonedNote", title: "clone" }
+                    ]
+                },
+                { id: "otherDay", title: "other day" }
+            ]
+        });
+        const savedSearch = froca.getNoteFromCache("savedSearch");
+        const otherDay = froca.getNoteFromCache("otherDay");
+        expect(savedSearch).toBeTruthy();
+        expect(otherDay).toBeTruthy();
+        savedSearch?.children.push(buildNote({ id: "searchResult", title: "result" }).noteId, root.noteId);
+        otherDay?.children.push("clonedNote");
+
+        expect(await root.getSubtreeNoteIds()).toEqual(
+            [ "day", "savedSearch", "clonedNote", "otherDay" ]);
     });
 
     it("getChildNoteIdsWithArchiveFiltering returns children directly for hidden/search/includeArchived", async () => {
@@ -260,6 +353,17 @@ describe("FNote attachments", () => {
         expect((await note.getAttachmentsByRole("image")).map((a) => a.attachmentId)).toEqual(["att1"]);
         expect((await note.getAttachmentById("att2"))?.attachmentId).toBe("att2");
         expect(await note.getAttachmentById("missing")).toBeUndefined();
+    });
+
+    it("loads the attachments once for callers that ask before they arrive", async () => {
+        const attachments = [ makeAttachment({ attachmentId: "att1", role: "image" }) ];
+        const getAttachmentsForNote = vi.fn(async () => attachments);
+        const note = makeNote({ getAttachmentsForNote });
+
+        const results = await Promise.all([ note.getAttachments(), note.getAttachments(), note.getAttachmentsByRole("image") ]);
+
+        expect(getAttachmentsForNote).toHaveBeenCalledTimes(1);
+        expect(results).toEqual([ attachments, attachments, attachments ]);
     });
 });
 
@@ -369,7 +473,7 @@ describe("FNote attributes & inheritance", () => {
 
     it("__getCachedAttributes inherits from parents and templates, and breaks cycles", () => {
         // fresh notes that are NOT pre-cached by easy-froca for the parent/template relationship
-        const template = buildNote({ id: "tmplNote", title: "template", "#fromTemplate(inheritable)": "yes", "#template": "marker" });
+        const template = buildNote({ id: "tmplNote", title: "template", "#fromTemplate(inheritable)": "yes", "#template": "marker", "#workspaceTemplate": "" });
         const parent = buildNote({ id: "parentInh", title: "parent", "#fromParent(inheritable)": "p" });
         const instance = buildNote({ id: "instanceNote", title: "instance", "~template": "tmplNote" });
         // wire parent
@@ -392,8 +496,10 @@ describe("FNote attributes & inheritance", () => {
         const names = instance.getAttributes().map((a) => a.name);
         expect(names).toContain("fromParent");
         expect(names).toContain("fromTemplate");
-        // the "template" marker label must not be inherited
-        expect(instance.getAttributes("label").some((a) => a.name === "template")).toBe(false);
+        // the marker labels must not be inherited
+        const labelNames = instance.getAttributes("label").map((a) => a.name);
+        expect(labelNames).not.toContain("template");
+        expect(labelNames).not.toContain("workspaceTemplate");
     });
 
     it("__getCachedAttributes ignores a template relation pointing at the note itself", () => {
@@ -823,6 +929,44 @@ describe("FNote paths & hierarchy", () => {
         // active path equal to one of the candidate paths -> equal-overlap branch exercised
         const withActive = leaf.getSortedNotePathRecords("root", "root/plainP/hoistLeaf");
         expect(withActive[0].notePath).toEqual(["root", "plainP", "hoistLeaf"]);
+
+        // An active path that no candidate shares more than the root of leaves the shorter first.
+        const deepBranch = "br-hoistP-deepP";
+        const deepP = buildNote({ id: "deepP", title: "deep" });
+        registerBranch(deepBranch, "deepP", "hoistP", 0);
+        hoistP.addChild("deepP", deepBranch, false);
+        deepP.addParent("hoistP", deepBranch, false);
+        const deepLeaf = buildNote({ id: "deepLeaf", title: "leaf" });
+        for (const p of [ deepP, plainP ]) {
+            const br = `br-${p.noteId}-deepLeaf`;
+            registerBranch(br, "deepLeaf", p.noteId, 0);
+            p.addChild("deepLeaf", br, false);
+            deepLeaf.addParent(p.noteId, br, false);
+        }
+        expect(deepLeaf.getSortedNotePathRecords("root", "root/elsewhere/other")
+            .map((record) => record.notePath.join("/")))
+            .toEqual([ "root/plainP/deepLeaf", "root/hoistP/deepP/deepLeaf" ]);
+    });
+
+    it("getBestNotePathString still resolves a note that froca has dropped", () => {
+        const root = froca.notes["root"] ?? buildNote({ id: "root", title: "root" });
+        const parent = buildNote({ id: "droppedParent", title: "parent" });
+        registerBranch("br-root-droppedParent", "droppedParent", "root", 0);
+        root.addChild("droppedParent", "br-root-droppedParent", false);
+        parent.addParent("root", "br-root-droppedParent", false);
+
+        const leaf = buildNote({ id: "droppedLeaf", title: "leaf", "#archived": "" });
+        registerBranch("br-droppedParent-droppedLeaf", "droppedLeaf", "droppedParent", 0);
+        parent.addChild("droppedLeaf", "br-droppedParent-droppedLeaf", false);
+        leaf.addParent("droppedParent", "br-droppedParent-droppedLeaf", false);
+
+        // `froca_updater` removes a deleted note from `froca.notes`, while a view can still hold it.
+        delete froca.notes["droppedLeaf"];
+
+        const [ record ] = leaf.getSortedNotePathRecords("root");
+        expect(record.notePath).toEqual(["root", "droppedParent", "droppedLeaf"]);
+        expect(record.isArchived).toBe(true);
+        expect(leaf.getBestNotePathString()).toBe("root/droppedParent/droppedLeaf");
     });
 
     it("getSortedNotePathRecords comparator exercises both ternary directions (reversed parent order)", () => {
@@ -1158,6 +1302,16 @@ describe("FNote system-note predicates", () => {
         expect(note.getScriptEnv()).toBeNull();
     });
 
+    it("title stays a string when a note row arrives without a title", () => {
+        const note = makeNote({ title: "Real title" });
+
+        // The same skeleton row as above; `NoteTreeWidget.getTitleHtml()` passes the title to
+        // `escapeHtml()`, which calls `.replace()` on it.
+        note.update({ noteId: note.noteId, blobId: "blob1", isProtected: false } as unknown as FNoteRow);
+
+        expect(note.title).toBe("");
+    });
+
     it("getScriptEnv returns frontend / backend / null", () => {
         expect(makeNote({ type: "code", mime: "text/html" }).getScriptEnv()).toBe("frontend");
         expect(makeNote({ type: "code", mime: "application/javascript;env=frontend" }).getScriptEnv()).toBe("frontend");
@@ -1179,7 +1333,10 @@ describe("FNote executeScript", () => {
     });
 
     it("posts to the server for a backend script", async () => {
-        const postSpy = vi.spyOn(server, "post").mockResolvedValue(undefined);
+        // Runs through backend_scripting, so a failure is reported against the note rather than as
+        // a request that went wrong — which is why the silent variant is the one called.
+        const postSpy = vi.spyOn(server, "postWithSilentInternalServerError")
+            .mockResolvedValue(undefined);
         const note = makeNote({ type: "code", mime: "application/javascript;env=backend" });
 
         await note.executeScript();
