@@ -1,35 +1,50 @@
 import {
-    type AttachmentUploadHost, type ContentEmbedDialogRequest, type ContentEmbedHost,
-    type EditorConfig, getCkLocale,
+    assignBlockId, type AttachmentUploadHost, type ContentEmbedDialogRequest,
+    type ContentEmbedHost, type EditorConfig, getAnchorNames, getCkLocale, getHeadings,
     type IconPickerRequest, LINK_TOOLBAR, type LinkDialogRequest, type LinkEmbedHost,
-    type InsertMediaRequest, type LinkMenuHost, SnippetDefinition, type TextTransformationConfig
+    type InsertMediaRequest, type LinkMenuHost, SnippetDefinition, type TextTransformationConfig,
+    type VimConfig
 } from "@triliumnext/ckeditor5";
 import emojiDefinitionsUrl from "@triliumnext/ckeditor5/src/emoji_definitions/en.json?url";
-import { ALLOWED_PROTOCOLS, DISPLAYABLE_LOCALE_IDS, formatShortcut, IMAGE_UPLOAD_SUBTYPES, joinShortcut, KATEX_MACROS, MIME_TYPE_AUTO, normalizeMimeTypeForCKEditor } from "@triliumnext/commons";
+import type { DISPLAYABLE_LOCALE_IDS } from "@triliumnext/commons";
+import { IMAGE_UPLOAD_SUBTYPES } from "@triliumnext/commons/src/lib/image_mimes.js";
+import { KATEX_MACROS } from "@triliumnext/commons/src/lib/katex_macros.js";
+import {
+    formatShortcut, joinShortcut
+} from "@triliumnext/commons/src/lib/keyboard_shortcut_display.js";
+import { normalizeMimeTypeForCKEditor } from "@triliumnext/commons/src/lib/mime_type.js";
+import { ALLOWED_PROTOCOLS } from "@triliumnext/commons/src/lib/shared_constants.js";
 import i18next from "i18next";
 
 import type { CommandMappings, CommandNames } from "../../../components/app_context.js";
 import { openInCurrentNoteContext } from "../../../components/note_context.js";
 import linkContextMenu from "../../../menus/link_context_menu.js";
 import { buildReferenceConfig, type ReferenceSource } from "../../../services/block_reference.js";
-import { copyHtmlWithToast, copyTextWithToast } from "../../../services/clipboard_ext.js";
-import { getUploadBoxSize } from "../../../services/content_renderer.js";
+import { takeCatalogue } from "../../../services/catalogue_requests.js";
+import { copyReferenceLinkWithToast, copyTextWithToast } from "../../../services/clipboard_ext.js";
+import { getEmbedContentInfo, getUploadBoxDefaults } from "../../../services/content_renderer.js";
+import { formatCustomDateTime } from "../../../services/dayjs.js";
 import { prompt } from "../../../services/dialog.js";
-import { isExperimentalFeatureEnabled } from "../../../services/experimental_features.js";
+import froca from "../../../services/froca.js";
 import { t } from "../../../services/i18n.js";
 import imageService from "../../../services/image.js";
+import { embedReferenceImageAsDataUrl } from "../../../services/image_embed.js";
 import { getNoteImageSourceToLoad } from "../../../services/image_urls.js";
 import linkService from "../../../services/link.js";
 import { detectEmbedType, fetchMetadata, renderEmbedPreview, renderMentionPreview, unresolvedMetadata } from "../../../services/link_embed.js";
+import {
+    createAnchorTargets, createEditorHeadings, type LinkTarget
+} from "../../../services/link_targets.js";
 import { captureVideoThumbnail } from "../../../services/media_thumbnail.js";
-import { default as mimeTypesService, getHighlightJsNameForMime } from "../../../services/mime_types.js";
+import mimeTypesService from "../../../services/mime_types.js";
+import { getNoteIdFromUrl } from "../../../services/navigation_state.js";
 import options from "../../../services/options.js";
 import { sanitizeNoteContentHtml } from "../../../services/sanitize_content.js";
 import server from "../../../services/server.js";
 import { getSourceEmbedTypeByLanguage, SOURCE_EMBED_TYPES } from "../../../services/source_embeds.js";
-import { ensureMimeTypesForHighlighting, isSyntaxHighlightEnabled } from "../../../services/syntax_highlight.js";
+import { detectCodeLanguage } from "../../../services/syntax_highlight.js";
 import { getTaskStateDefinitions, openCustomTaskStateConfig } from "../../../services/task_states.js";
-import { formatDateTime, isMac, isMobile } from "../../../services/utils.js";
+import { isMac, isMobile } from "../../../services/utils.js";
 import { resolveContentLanguage } from "../../../utils/formatters.js";
 import { FLOATING_LAYER_SELECTOR } from "../../react/floating_layers.js";
 import { convertImageToDrawing } from "../canvas/image_to_drawing.js";
@@ -39,7 +54,9 @@ import diffAiResponse from "./ai_diff.js";
 import { buildChildNoteHost, type ChildNoteParent } from "./child_note.js";
 import { createColorMenuHost } from "./color_menu.js";
 import { buildFontColorConfig, buildTableColorConfig } from "./color_palette.js";
-import { createEmojiList, createNoteMentionList, createSlashCommandList } from "./mention_list_view.js";
+import {
+    createEmojiList, createNoteMentionList, createSlashCommandList, openSlashCommandMenu
+} from "./mention_list_view.js";
 import { getShownToolbarIsland } from "./mobile_editor_toolbar.js";
 import { buildQuoteTransformation, resolveQuoteSetting } from "./quotes.js";
 import { buildCustomTransformations, parseCustomReplacements } from "./replacements.js";
@@ -96,12 +113,14 @@ export interface BuildEditorOptions {
      * state of the component that hosts the editor, which changes as it renders.
      */
     getContentEmbedHandlers?: () => ContentEmbedHandlers | undefined;
+    /** The configuration of the Vim mode of the editor. */
+    vim?: VimConfig;
 }
 
 /** The members of `contentEmbed` that the component hosting the editor implements. */
 export type ContentEmbedHandlers = Omit<ContentEmbedHost,
-    "pickNote" | "inlineLanguages" | "renderInlinePreview" | "sanitizeHtml"
-    | "captureVideoThumbnail">;
+    "pickNote" | "inlineLanguages" | "detectLanguage" | "renderInlinePreview" | "sanitizeHtml"
+    | "captureVideoThumbnail" | "getEmbedContentInfo">;
 
 export async function buildConfig(opts: BuildEditorOptions): Promise<EditorConfig> {
     // `undefined` when the AI features are off or no LLM provider is configured. Decided once:
@@ -118,29 +137,25 @@ export async function buildConfig(opts: BuildEditorOptions): Promise<EditorConfi
         codeBlock: {
             languages: buildListOfLanguages()
         },
-        math: {
-            engine: "katex",
-            outputType: "span", // or script
-            lazyLoad: async () => {
-                (window as any).katex = (await import("../../../services/math.js")).default;
-            },
-            forceOutputType: false, // forces output to use outputType
-            enablePreview: true, // Enable preview view
-            // Map MathLive-only commands (e.g. \differentialD) onto KaTeX equivalents so
-            // formulas produced by the visual editor render instead of erroring out (#9523).
-            katexRenderOptions: { macros: KATEX_MACROS },
-            enableMathField: options.get("mathFieldEnabled") !== "false"
-        },
+        math: buildMathConfig(),
         mermaid: {
             samples: SAMPLE_DIAGRAMS
         },
         contentEmbed: {
             pickNote: (request) => opts.showContentEmbedDialog?.(request) ?? null,
             inlineLanguages: SOURCE_EMBED_TYPES.map((type) => type.language),
+            detectLanguage: detectCodeLanguage,
             renderInlinePreview: (language, source, container) => {
                 void getSourceEmbedTypeByLanguage(language)?.renderPreview(source, container);
             },
             sanitizeHtml: sanitizeNoteContentHtml,
+            // The embed has rendered by the time the editor asks, so the cache holds its content.
+            getEmbedContentInfo: ({ noteId, attachmentId }) => {
+                const entity = attachmentId
+                    ? froca.attachments[attachmentId]
+                    : noteId && froca.getNoteFromCache(noteId);
+                return entity ? getEmbedContentInfo(entity) : null;
+            },
             captureVideoThumbnail: async (preview) => {
                 const noteId = opts.getNoteId?.();
                 return noteId ? await captureVideoThumbnail(preview.url, noteId) : null;
@@ -251,21 +266,12 @@ export async function buildConfig(opts: BuildEditorOptions): Promise<EditorConfi
                 : emojiDefinitionsUrl,
             list: createEmojiList
         },
-        syntaxHighlighting: {
-            loadHighlightJs: async () => {
-                await ensureMimeTypesForHighlighting();
-                return await import("@triliumnext/highlightjs");
-            },
-            mapLanguageName: getHighlightJsNameForMime,
-            defaultMimeType: MIME_TYPE_AUTO,
-            enabled: isSyntaxHighlightEnabled()
-        },
         clipboard: {
             copy: copyTextWithToast,
-            copyHtml: copyHtmlWithToast
+            copyReference: copyReferenceLinkWithToast
         },
         // Reads `customDateTimeFormat` on each call, so a changed format applies to open editors.
-        formatDateTime: (date, format) => formatDateTime(date, format ?? options.get("customDateTimeFormat")),
+        formatDateTime: (date, format) => formatCustomDateTime(date, format ?? options.get("customDateTimeFormat")),
         referenceLink: {
             getTitle: linkService.getReferenceLinkTitle,
             getTitleSync: (href, storedTitle, content) => linkService.getReferenceLinkTitleSync(
@@ -309,15 +315,12 @@ export async function buildConfig(opts: BuildEditorOptions): Promise<EditorConfi
             cut: bindHostCommand(opts, "cutIntoNote"),
             saveNow: bindHostCommand(opts, "saveNoteDetailNow")
         },
-        slashCommand: {
-            // Drop CKEditor's built-in list slash commands, whose Title Case titles the palette
-            // re-defines in sentence case, and those of the experimental features that are off.
-            removeCommands: ["bulletedList", "numberedList", ...getDisabledExperimentalCommands()],
-            list: createSlashCommandList
-        },
+        slashCommand: buildSlashCommandConfig(),
+        blockDragHandle: { openInsertMenu: openSlashCommandMenu },
         snippets: {
             definitions: opts.templates
         },
+        vim: opts.vim,
         aiAssistant: {
             stream: aiAssistantStream,
             // The "Changes" review view: a block-aware inline diff, so that a response which
@@ -338,7 +341,7 @@ export async function buildConfig(opts: BuildEditorOptions): Promise<EditorConfi
         removePlugins: getDisabledPlugins(),
         // The locale's CKEditor translations, plus the dictionary of Trilium-authored editor
         // strings resolved through the app's i18n (see `messages.ts` in the ckeditor5 package).
-        ...await getCkLocale(opts.uiLanguage, { englishMessages: getEnglishEditorMessages(), translate: (key) => t(key) })
+        ...await getCkLocale(opts.uiLanguage, { englishMessages: await getEnglishEditorMessages(), translate: (key) => t(key) })
     };
 
     // User-configurable todo task states (from the `_taskStates` hidden subtree).
@@ -388,7 +391,7 @@ export async function buildConfig(opts: BuildEditorOptions): Promise<EditorConfi
     // boolean would leave an open editor still embedding after the switch was flipped.
     config.clipboardImageEmbed = {
         enabled: () => options.get("clipboardImageEmbedEnabled") === "true",
-        embedImage: (src: string) => imageService.embedReferenceImageAsDataUrl(src)
+        embedImage: (src: string) => embedReferenceImageAsDataUrl(src)
     };
 
     // Table sorting reads dates inserted in the user's own format.
@@ -426,9 +429,11 @@ export async function buildConfig(opts: BuildEditorOptions): Promise<EditorConfi
                 minimumCharacters: 0,
                 // Note titles contain spaces, so the query must be allowed to as well.
                 allowSpaces: true,
-                list: () => createNoteMentionList({
+                list: (editor) => createNoteMentionList({
                     allowCreatingNotes: true,
-                    getChildNoteParent: opts.getChildNoteParent
+                    getChildNoteParent: opts.getChildNoteParent,
+                    getOwnLinkTargets: (notePath) =>
+                        getOwnLinkTargets(editor, opts.getNoteId?.(), notePath)
                 })
             }
         ] : []
@@ -444,6 +449,53 @@ export async function buildConfig(opts: BuildEditorOptions): Promise<EditorConfi
         ...config,
         ...buildToolbarConfig(opts.isClassicEditor, !!aiAssistantStream)
     };
+}
+
+/**
+ * The configuration of `TriliumSlashCommands`. The block handle's insert menu always uses its
+ * entries; the `textNoteSlashCommandsEnabled` option only decides whether `/` opens them.
+ */
+export function buildSlashCommandConfig(): EditorConfig["slashCommand"] {
+    return {
+        // Drop CKEditor's built-in list slash commands, whose Title Case titles the palette
+        // re-defines in sentence case.
+        removeCommands: [ "bulletedList", "numberedList" ],
+        ...(options.get("textNoteSlashCommandsEnabled") === "true" && { list: createSlashCommandList })
+    };
+}
+
+/** The configuration of the `Math` plugin: KaTeX, loaded on the first formula, with Trilium's macros. */
+export function buildMathConfig(): EditorConfig["math"] {
+    return {
+        engine: "katex",
+        outputType: "span", // or script
+        lazyLoad: async () => {
+            (window as any).katex = (await import("../../../services/math.js")).default;
+        },
+        forceOutputType: false, // forces output to use outputType
+        enablePreview: true, // Enable preview view
+        // Map MathLive-only commands (e.g. \differentialD) onto KaTeX equivalents so
+        // formulas produced by the visual editor render instead of erroring out (#9523).
+        katexRenderOptions: { macros: KATEX_MACROS },
+        enableMathField: options.get("mathFieldEnabled") !== "false"
+    };
+}
+
+/**
+ * The headings and anchors of the document in `editor`, for a link at `notePath` to the note
+ * `noteId` that the editor is open on. `undefined` for a link to another note.
+ */
+function getOwnLinkTargets(
+    editor: Parameters<typeof getHeadings>[0], noteId: string | undefined, notePath: string
+): LinkTarget[] | undefined {
+    if (!noteId || getNoteIdFromUrl(notePath) !== noteId) return undefined;
+
+    return [
+        ...createEditorHeadings(
+            getHeadings(editor), notePath, (heading) => assignBlockId(editor.model, heading.element)
+        ),
+        ...createAnchorTargets(getAnchorNames(editor), notePath)
+    ];
 }
 
 /** The `contentEmbed` members that call the handlers `getHandlers()` returns at the time. */
@@ -464,11 +516,6 @@ function bindContentEmbedHandlers(
         getTools: (embed) => getHandlers()?.getTools(embed) ?? null,
         enter: (embed, edge) => getHandlers()?.enter(embed, edge) ?? false
     };
-}
-
-/** The slash commands of the experimental features that are off. */
-function getDisabledExperimentalCommands(): string[] {
-    return isExperimentalFeatureEnabled("extendedCodeBlocks") ? [] : [ "extended-code-block" ];
 }
 
 /** A callback that triggers `command` on the component that hosts the editor, and waits for it. */
@@ -493,7 +540,7 @@ function buildAttachmentUploadHost(getComponentId?: () => string | undefined): A
             return sent;
         },
         getLocalUpload: server.getLocalUpload,
-        getEmbedBoxSize: getUploadBoxSize
+        getEmbedBox: getUploadBoxDefaults
     };
 }
 
@@ -587,37 +634,38 @@ function buildTransformationsConfig(contentLanguage: string | null): TextTransfo
  * registry of Trilium-authored editor strings — there is no list of them in code — so reading it
  * back is what lets the message dictionary be built.
  *
- * English is always loaded, being i18next's `fallbackLng`; an empty section only means every editor
- * string renders its English message id, which is what an unconfigured editor does anyway.
+ * i18next holds the English catalog only while the app is in English, so in another language it is
+ * fetched once, with the first editor. An empty section only means every editor string renders its
+ * English message id, which is what an unconfigured editor does anyway.
  *
  * `getResourceBundle` is bound onto the i18next instance by `init()`, so it is missing until
  * `initLocale()` has run — the case for a test that builds a config without booting i18n.
  */
-function getEnglishEditorMessages(): Record<string, string> {
-    const bundle = i18next.getResourceBundle?.("en", "translation") as
+async function getEnglishEditorMessages(): Promise<Record<string, string>> {
+    if (!i18next.getResourceBundle) return {};
+    const bundle = (i18next.getResourceBundle("en", "translation") ?? await loadEnglishCatalogue()) as
         { "text-editor"?: { ck?: Record<string, string> } } | undefined;
     return bundle?.["text-editor"]?.ck ?? {};
 }
 
-function buildListOfLanguages() {
-    const userLanguages = mimeTypesService
-        .getEnabledMimeTypes()
-        // The `env=frontend`/`env=backend` JavaScript variants are Trilium script environments,
-        // which are meaningless inside a (display-only) code block. Plain `text/javascript`
-        // already provides JavaScript highlighting, so omit the script-specific variants here.
-        .filter((mt) => mt.mime && !mt.mime.startsWith("application/javascript;env="))
-        .map((mt) => ({
-            language: normalizeMimeTypeForCKEditor(mt.mime),
-            label: mt.title
-        }));
+let englishCatalogue: Promise<Record<string, unknown> | undefined> | undefined;
 
-    return [
-        {
-            language: mimeTypesService.MIME_TYPE_AUTO,
-            label: t("editable_text.auto-detect-language")
-        },
-        ...userLanguages
-    ];
+/** The English `translation` catalog, fetched once; a failed fetch is tried again by the next editor. */
+function loadEnglishCatalogue() {
+    englishCatalogue ??= takeCatalogue("en", "translation").catch((e: unknown) => {
+        console.warn("Could not load the English editor messages:", e);
+        englishCatalogue = undefined;
+        return undefined;
+    });
+    return englishCatalogue;
+}
+
+/** The languages that the code block button of the toolbar offers. */
+function buildListOfLanguages() {
+    return mimeTypesService.getCodeBlockMimeTypes().map((mimeType) => ({
+        language: normalizeMimeTypeForCKEditor(mimeType.mime),
+        label: mimeType.title
+    }));
 }
 
 /**
@@ -668,10 +716,6 @@ function getDisabledPlugins() {
 
     if (options.get("textNoteEmojiCompletionEnabled") !== "true") {
         disabledPlugins.push("TriliumEmojiMention");
-    }
-
-    if (options.get("textNoteSlashCommandsEnabled") !== "true") {
-        disabledPlugins.push("TriliumSlashCommands");
     }
 
     // The mobile layout leaves no margin beside the blocks for the drag handle.

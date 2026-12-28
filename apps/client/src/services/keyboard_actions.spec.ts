@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ActionKeyboardShortcut } from "@triliumnext/commons";
 import appContext from "../components/app_context.js";
-import { closeOpenPopups } from "../widgets/react/Popup";
+import { closeOpenPopups } from "../widgets/react/open_popups";
 
 // `appContext` pulls in a very large dependency graph (CKEditor, CodeMirror,
 // Tabulator, …) and at module-load `keyboard_actions.ts` only needs
@@ -14,7 +14,7 @@ vi.mock("../components/app_context.js", () => ({
     }
 }));
 
-vi.mock("../widgets/react/Popup", () => ({ closeOpenPopups: vi.fn() }));
+vi.mock("../widgets/react/open_popups", () => ({ closeOpenPopups: vi.fn() }));
 
 // `updateDisplayedShortcuts` formats shortcuts via keyboard_shortcut_display, which resolves each key
 // label through i18n. Stub `t` to resolve the shortcut-key labels the way the translation files do.
@@ -127,7 +127,7 @@ describe("keyboard_actions", () => {
         );
 
         // Importing the module must not bind anything: the handlers read `appContext.tabManager`,
-        // which only exists once `AppContext.initComponents()` has run and called setupWindowShortcuts.
+        // which only exists once `startAppAroundLayout()` has run and called setupWindowShortcuts.
         await kb.default.getActions();
         await Promise.resolve();
         expect(spy).not.toHaveBeenCalled();
@@ -168,6 +168,27 @@ describe("keyboard_actions", () => {
         expect(appContext.triggerCommand).toHaveBeenCalledWith("winA", { ntxId: "ntx-active" });
     });
 
+    it("leaves the open popups to an action that toggles one of them", async () => {
+        const { kb } = await loadModule([
+            action({ actionName: "winA", scope: "window", effectiveShortcuts: [ "ctrl+1" ] }),
+            action({
+                actionName: "toggleNotificationPanel", scope: "window",
+                effectiveShortcuts: [ "ctrl+2" ]
+            })
+        ]);
+        const $el = $("<div></div>");
+        const [ other, toggle ] = await kb.default.setupWindowShortcutsForElement($el);
+        vi.mocked(closeOpenPopups).mockClear();
+
+        toggle.handler(new KeyboardEvent("keydown"));
+        expect(appContext.triggerCommand)
+            .toHaveBeenLastCalledWith("toggleNotificationPanel", { ntxId: "ntx-active" });
+        expect(closeOpenPopups).not.toHaveBeenCalled();
+
+        other.handler(new KeyboardEvent("keydown"));
+        expect(closeOpenPopups).toHaveBeenCalledOnce();
+    });
+
     it("setupActionsForElement returns [] for an empty jQuery element", async () => {
         const { kb } = await loadModule([action({ actionName: "a", scope: "text-detail", effectiveShortcuts: ["ctrl+a"] })]);
         const $empty = $(); // length 0 -> $el[0] undefined
@@ -199,7 +220,7 @@ describe("keyboard_actions", () => {
         // The loader normalizes effectiveShortcuts to an array, but the repo entry is
         // shared by reference (getActionSync returns it), so it can be mutated back to
         // nullish — exercising the defensive `?? []` fallbacks in the reader functions.
-        const { kb } = await loadModule([
+        const { kb, shortcuts } = await loadModule([
             action({ actionName: "nullable", scope: "text-detail", effectiveShortcuts: ["ctrl+a"] })
         ]);
         await kb.default.getActions();
@@ -210,6 +231,15 @@ describe("keyboard_actions", () => {
         const $el = $("<div></div>");
         const bindings = await kb.default.setupActionsForElement("text-detail", $el as any, { triggerCommand: vi.fn() } as any, "n");
         expect(bindings).toEqual([]);
+
+        // The window-scoped binders skip it as well.
+        const nullableWindow = kb.getActionSync("nullable");
+        nullableWindow.scope = "window";
+        const bindGlobal = vi.spyOn(shortcuts, "bindGlobalShortcut");
+        await kb.default.setupWindowShortcuts();
+        expect(bindGlobal).not.toHaveBeenCalled();
+        expect(await kb.default.setupWindowShortcutsForElement($el as any)).toEqual([]);
+        nullableWindow.scope = "text-detail";
 
         // updateDisplayedShortcuts: both `(effectiveShortcuts ?? []).join(...)` fallbacks
         const $container = $(`<div>
@@ -242,6 +272,34 @@ describe("keyboard_actions", () => {
         expect(bindSpy).toHaveBeenCalledTimes(1);
         expect(bindings).toEqual([]);
         bindSpy!.mockRestore();
+    });
+
+    it("setupWindowShortcutsForElement skips falsy bindings too", async () => {
+        const { kb, shortcuts } = await loadModule([
+            action({ actionName: "winA", scope: "window", effectiveShortcuts: [ "ctrl+1" ] })
+        ]);
+        const bindSpy = vi.spyOn(shortcuts, "bindElShortcut").mockReturnValue(undefined);
+
+        expect(await kb.default.setupWindowShortcutsForElement($("<div></div>") as any)).toEqual([]);
+        expect(bindSpy).toHaveBeenCalledTimes(1);
+        bindSpy.mockRestore();
+    });
+
+    it("requests no actions on the pre-auth screens", async () => {
+        vi.resetModules();
+        vi.doMock("./utils.js", async (importOriginal) => ({
+            ...(await importOriginal<typeof import("./utils.js")>()),
+            isPreAuthScreen: () => true
+        }));
+        const freshServer = (await import("./server.js")).default;
+        const get = vi.spyOn(freshServer, "get");
+        try {
+            const kb = await import("./keyboard_actions.js");
+            expect(await kb.default.getActions()).toEqual([]);
+            expect(get).not.toHaveBeenCalledWith("keyboard-actions");
+        } finally {
+            vi.doUnmock("./utils.js");
+        }
     });
 
     it("getAction throws for an unknown action by default and is silent when asked", async () => {

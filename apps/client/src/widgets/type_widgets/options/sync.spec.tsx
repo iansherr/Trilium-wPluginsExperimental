@@ -26,8 +26,8 @@ vi.mock("../../../services/toast", () => ({
     default: { showMessage: mocks.showMessage, showError: mocks.showError }
 }));
 
-vi.mock("../../react/hooks", async (importOriginal) => ({
-    ...(await importOriginal<typeof import("../../react/hooks")>()),
+vi.mock("../../react/hooks/options", async (importOriginal) => ({
+    ...(await importOriginal<typeof import("../../react/hooks/options")>()),
     useTriliumOption: (name: string) => [
         mocks.stored[name] ?? "",
         async (value: string) => void mocks.saved.push([ name, value ])
@@ -156,5 +156,35 @@ describe("the sync settings", () => {
 
         expect(effectiveServerRow()?.querySelector(".tn-card-option-value")?.textContent)
             .toBe("sync_2.effective_server_disabled");
+    });
+});
+
+describe("an unfinished sync", () => {
+    const confirmButton = () =>
+        host.querySelector<HTMLButtonElement>("button[name='confirm-alone-button']");
+
+    it("says the last sync did not finish, and marks the device as not syncing", async () => {
+        mocks.stored.isLastSyncUnfinished = "true";
+        open();
+        expect(host.textContent).toContain("sync_2.unfinished_description");
+
+        const button = confirmButton();
+        expect(button).not.toBeNull();
+        await act(async () => button?.click());
+
+        expect(mocks.post).toHaveBeenCalledWith("sync/confirm-alone");
+        expect(confirmButton()).toBeNull();
+    });
+
+    it("says nothing once a sync server is entered, or while the last sync finished", () => {
+        mocks.stored.isLastSyncUnfinished = "true";
+        mocks.stored.syncServerHost = "https://sync.example";
+        open();
+        expect(confirmButton()).toBeNull();
+
+        render(null, host);
+        mocks.stored = { isLastSyncUnfinished: "false" };
+        open();
+        expect(confirmButton()).toBeNull();
     });
 });

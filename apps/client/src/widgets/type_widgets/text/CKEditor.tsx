@@ -1,24 +1,28 @@
 import {
-    assignBlockId, type CKEditorError, CKTextEditor, ClassicEditor,
+    assignBlockId, type Batch, type CKEditorError, CKTextEditor, ClassicEditor,
     type ContentEmbedDialogRequest, type DocumentHeading,
     getAnchorNames, getHeadings, getLinkAtSelection, type IconPickerRequest,
-    type InsertMediaRequest, type LinkAtSelection, type LinkDialogRequest, type LinkDisplayMode,
-    onTextEditorError, PopupEditor, replaceLinkAtSelection, SnippetDefinition
+    type InsertMediaRequest, isRedrawOnly, type LinkAtSelection, type LinkDialogRequest,
+    type LinkDisplayMode, onTextEditorError, PopupEditor, replaceLinkAtSelection,
+    SnippetDefinition
 } from "@triliumnext/ckeditor5";
-import { DISPLAYABLE_LOCALE_IDS } from "@triliumnext/commons";
+import { type BoxSize, DISPLAYABLE_LOCALE_IDS } from "@triliumnext/commons";
 import { createPortal, HTMLAttributes, RefObject } from "preact";
 import { useEffect, useImperativeHandle, useRef, useState } from "preact/hooks";
 
 import froca from "../../../services/froca";
 import { isMobile } from "../../../services/utils";
-import { useKeyboardShortcuts, useNoteContext, useSyncedRef, useTriliumOption, useTriliumOptionBool } from "../../react/hooks";
+import { useSyncedRef } from "../../react/hooks/dom";
+import { useTriliumOption, useTriliumOptionBool } from "../../react/hooks/options";
+import { useNoteContext } from "../../react/hooks/note_context";
+import { useKeyboardShortcuts } from "../../react/hooks/shortcuts";
 import { InsertMediaBalloon } from "../../dialogs/insert_media";
+import { openHelpPageFor } from "../../react/HelpButton";
 import IconPicker from "../../react/IconPicker";
 import type { AiNoteLocation } from "./ai_assistant_stream";
 import { useAiMenuFooter, useAiQuickActions } from "./ai_quick_actions";
 import { buildConfig, BuildEditorOptions, type ContentEmbedHandlers } from "./config";
-
-export type BoxSize = "tiny" | "small" | "medium" | "full" | "expandable";
+import { buildVimConfig, useVimMode } from "./vim_mode";
 
 export interface CKEditorApi {
     /** returns true if user selected some text, false if there's no selection */
@@ -51,7 +55,8 @@ export interface CKEditorApi {
     ): Promise<void>;
     addLinkToEditor(linkHref: string, linkTitle: string): void;
     addHtmlToEditor(html: string): void;
-    addContentEmbed(noteId: string, boxSize?: BoxSize): void;
+    /** Inserts an embed of the note at the selection, untitled when `hideTitle`. */
+    addContentEmbed(noteId: string, boxSize?: BoxSize, options?: { hideTitle?: boolean }): void;
     addImage(noteId: string): Promise<void>;
 }
 
@@ -97,13 +102,15 @@ interface CKEditorProps extends Pick<HTMLAttributes<HTMLDivElement>, "className"
     showContentEmbedDialog?: (request: ContentEmbedDialogRequest) => (() => void) | null;
     /** Whether the editor holds only some blocks of its note, as the editor of an excerpt does. */
     isExcerpt?: boolean;
+    /** Whether the type widget of the editor is displayed. Only a displayed one shows Vim mode. */
+    isVisible?: boolean;
 }
 
 export default function CKEditor({
     containerRef: externalContainerRef, contentLanguage, className, tabIndex, isClassicEditor,
     editorRef: externalEditorRef, onNotificationWarning, onNotificationInfo, onEditorError,
     onChange, onEditorInitialized, editorApi, templates, rebuildKey, contentEmbedHandlers,
-    showLinkDialog, showContentEmbedDialog, isExcerpt
+    showLinkDialog, showContentEmbedDialog, isExcerpt, isVisible
 }: CKEditorProps) {
     const containerRef = useSyncedRef<HTMLDivElement>(externalContainerRef, null);
     const editorRef = useRef<CKTextEditor>(null);
@@ -164,7 +171,7 @@ export default function CKEditor({
     const quickActions = useAiQuickActions();
     const menuFooter = useAiMenuFooter();
     const [ editor, setEditor ] = useState<CKTextEditor>();
-    const { parentComponent, ntxId, note, notePath } = useNoteContext();
+    const { parentComponent, ntxId, note, notePath, noteContext } = useNoteContext();
     // Which note the assistant says a run is writing into. Kept in a ref for the same reason the
     // snippets are: switching notes reuses the editor rather than rebuilding it, so a captured
     // note would name whichever one happened to be open when the editor was built.
@@ -212,6 +219,7 @@ export default function CKEditor({
     }
 
     useKeyboardShortcuts("text-detail", containerRef, parentComponent, ntxId);
+    useVimMode(editor, note, noteContext, isVisible);
 
     useImperativeHandle(editorApi, () => ({
         hasSelection() {
@@ -293,7 +301,7 @@ export default function CKEditor({
                 }
             });
         },
-        addContentEmbed(noteId, boxSize) {
+        addContentEmbed(noteId, boxSize, options) {
             const editor = editorRef.current;
             if (!editor) return;
 
@@ -303,7 +311,8 @@ export default function CKEditor({
                 editor?.model.insertContent(
                     writer.createElement("contentEmbed", {
                         noteId,
-                        boxSize
+                        boxSize,
+                        ...(options?.hideTitle ? { hideTitle: true } : {})
                     })
                 );
             });
@@ -390,12 +399,17 @@ export default function CKEditor({
                     getEditor: () => editorRef.current,
                     getNote: () => noteRef.current,
                     getNotePath: () => noteLocationRef.current?.notePath,
-                    save: () => parentComponent?.triggerCommand("saveNoteDetailNow")
+                    save: () => parentComponent?.triggerCommand("saveNoteDetailNow"),
+                    openHelpPage: (helpPage) => openHelpPageFor(helpPage, ntxId)
                 },
                 getContentEmbedHandlers: () => contentEmbedHandlersRef.current,
                 showLinkDialog: (request) => showLinkDialogRef.current?.(request) ?? null,
                 showContentEmbedDialog:
-                    (request) => showContentEmbedDialogRef.current?.(request) ?? null
+                    (request) => showContentEmbedDialogRef.current?.(request) ?? null,
+                vim: buildVimConfig({
+                    getContainer: () => containerRef.current,
+                    triggerHostCommand: (command) => parentComponent?.triggerCommand(command)
+                })
             });
 
             if (isStale) {
@@ -509,11 +523,16 @@ export default function CKEditor({
         return () => notificationPlugin.off("show:info", onNotificationInfo);
     }, [ editor, onNotificationInfo ]);
 
-    // React to on change listener.
+    // `isRedrawOnly()` skips a link drawn again with a renamed note's title: saving it would send
+    // content that another editor or device can have changed since.
     useEffect(() => {
         if (!editor) return;
-        editor.model.document.on("change:data", onChange);
-        return () => editor.model.document.off("change:data", onChange);
+        const modelDocument = editor.model.document;
+        const listener = (_event: unknown, batch: Batch) => {
+            if (!isRedrawOnly(modelDocument, batch)) onChange();
+        };
+        modelDocument.on("change:data", listener);
+        return () => modelDocument.off("change:data", listener);
     }, [ editor, onChange ]);
 
     return (

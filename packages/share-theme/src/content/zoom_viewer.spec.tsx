@@ -5,9 +5,17 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { ZoomViewer } from "./zoom_viewer.js";
 
+// `services/utils.ts` reads `window.glob` as it loads, which a shared page's `boot_script.ejs`
+// defines before any module runs.
+vi.hoisted(() => {
+    Object.assign(window, { glob: { isShare: true, isStatic: false, theme: "light" } });
+});
+
 // The real modules reach `window.glob`, which only the app's boot script defines, and the
 // Bootstrap tooltip needs real layout.
-vi.mock("@triliumnext/client/src/widgets/react/hooks.js", () => ({ useStaticTooltip: () => {} }));
+vi.mock("@triliumnext/client/src/widgets/react/hooks/tooltip.js", () => ({
+    useStaticTooltip: () => {}
+}));
 vi.mock("@triliumnext/client/src/services/i18n.js", () => ({ t: (key: string) => key }));
 vi.mock("@triliumnext/client/src/services/keyboard_shortcut_display.js", () => ({
     formatShortcut: (shortcut: string) => [ shortcut ],

@@ -1,41 +1,49 @@
-import "./ContentWidget.css";
-
+import { TypeWidgetProps } from "./type_widget";
 import { JSX } from "preact/jsx-runtime";
-
-import { t } from "../../services/i18n";
-import BackendLog from "./code/BackendLog";
-import AdvancedSettings from "./options/advanced";
 import AppearanceSettings from "./options/appearance";
-import BackupSettings from "./options/backup";
+import ShortcutSettings from "./options/shortcuts";
+import TextNoteSettings from "./options/text_notes";
 import CodeNoteSettings from "./options/code_notes";
+import HandwritingSettings from "./options/handwriting";
 import ActiveContentSettings from "./options/active_content";
-import DatabaseSettings from "./options/database";
-import DesktopSettings from "./options/desktop";
-import EtapiSettings from "./options/etapi";
-import InternationalizationOptions from "./options/i18n";
-import LlmSettings from "./options/llm";
 import MediaSettings from "./options/media";
-import OtherSettings from "./options/other";
+import SpellcheckSettings from "./options/spellcheck";
 import PasswordSettings from "./options/password";
 import PluginsSettings from "./options/plugins";
-import ResourcesSettings from "./options/resources";
-import SecuritySettings from "./options/security";
-import ShortcutSettings from "./options/shortcuts";
-import SpellcheckSettings from "./options/spellcheck";
+import EtapiSettings from "./options/etapi";
+import BackupSettings from "./options/backup";
+import DatabaseSettings from "./options/database";
 import SyncOptions from "./options/sync";
-import TextNoteSettings from "./options/text_notes";
+import DesktopSettings from "./options/desktop";
+import OtherSettings from "./options/other";
+import InternationalizationOptions from "./options/i18n";
+import AdvancedSettings from "./options/advanced";
+import SecuritySettings from "./options/security";
 import TranscriptionSettings from "./options/transcription";
+import ResourcesSettings from "./options/resources";
+import LlmSettings from "./options/llm";
+import NotificationSettings from "./options/notifications";
+import "./ContentWidget.css";
+import { t } from "../../services/i18n";
+import BackendLog from "./code/BackendLog";
+import ReminderList from "./reminder_list";
 import SpaceUsage from "./space_usage";
-import { TypeWidgetProps } from "./type_widget";
 
-export type OptionPages = "_optionsAppearance" | "_optionsShortcuts" | "_optionsTextNotes" | "_optionsCodeNotes" | "_optionsContentManager" | "_optionsMedia" | "_optionsSpellcheck" | "_optionsTranscription" | "_optionsPassword" | "_optionsEtapi" | "_optionsBackup" | "_optionsDatabase" | "_optionsResources" | "_optionsSync" | "_optionsDesktop" | "_optionsOther" | "_optionsLocalization" | "_optionsSecurity" | "_optionsAdvanced" | "_optionsLlm" | "_optionsPlugins";
+export type OptionPages = "_optionsAppearance" | "_optionsShortcuts" | "_optionsTextNotes" | "_optionsCodeNotes" | "_optionsHandwriting" | "_optionsContentManager" | "_optionsMedia" | "_optionsSpellcheck" | "_optionsTranscription" | "_optionsPassword" | "_optionsEtapi" | "_optionsBackup" | "_optionsDatabase" | "_optionsResources" | "_optionsSync" | "_optionsDesktop" | "_optionsOther" | "_optionsLocalization" | "_optionsSecurity" | "_optionsAdvanced" | "_optionsLlm"
+    | "_optionsNotifications" | "_optionsPlugins";
+
+/** The tool notes that a page of their own shows. */
+type ToolNotes = "_backendLog" | "_spaceUsage" | "_reminderList";
+
+type ContentPage = (props: TypeWidgetProps) => JSX.Element;
 
 /** The page behind each of these notes. Exported for the options search, which renders them all. */
-export const CONTENT_WIDGETS: Record<OptionPages | "_backendLog" | "_spaceUsage", (props: TypeWidgetProps) => JSX.Element> = {
+export const CONTENT_WIDGETS: Record<OptionPages | ToolNotes, ContentPage> = {
     _optionsAppearance: AppearanceSettings,
     _optionsShortcuts: ShortcutSettings,
     _optionsTextNotes: TextNoteSettings,
     _optionsCodeNotes: CodeNoteSettings,
+    _optionsHandwriting: HandwritingSettings,
     _optionsContentManager: ActiveContentSettings,
     _optionsMedia: MediaSettings,
     _optionsSpellcheck: SpellcheckSettings,
@@ -52,10 +60,12 @@ export const CONTENT_WIDGETS: Record<OptionPages | "_backendLog" | "_spaceUsage"
     _optionsSecurity: SecuritySettings,
     _optionsAdvanced: AdvancedSettings,
     _optionsLlm: LlmSettings,
+    _optionsNotifications: NotificationSettings,
     _optionsPlugins: PluginsSettings,
     _backendLog: BackendLog,
-    _spaceUsage: SpaceUsage
-};
+    _spaceUsage: SpaceUsage,
+    _reminderList: ReminderList
+}
 
 /**
  * Type widget that displays one or more widgets based on the type of note, generally used for options and other interactive notes such as the backend log.
@@ -71,5 +81,5 @@ export default function ContentWidget({ note, ...restProps }: TypeWidgetProps) {
                 ? <Content note={note} {...restProps} />
                 : (t("content_widget.unknown_widget", { id: note.noteId }))}
         </div>
-    );
+    )
 }

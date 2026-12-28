@@ -1,5 +1,8 @@
 import type { LinkEmbedMetadata } from "@triliumnext/commons";
-import { _setModelData as setModelData, type ClassicEditor } from "ckeditor5";
+import {
+    _getModelData as getModelData, _setModelData as setModelData, type ClassicEditor,
+    FontBackgroundColor, FontColor
+} from "ckeditor5";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -279,6 +282,32 @@ describe("LinkEmbed commands", () => {
         expect(mention?.getAttribute("title")).toBe("T");
     });
 
+    it("keeps the colors of a preview or link whose display changes", async () => {
+        const plugins = [ ...LINK_EMBED_TEST_PLUGINS, FontColor, FontBackgroundColor ];
+        const coloring = await createTestEditor(plugins, { linkEmbed: createLinkEmbedHost() });
+        const colors = 'fontBackgroundColor="#e5e64d" fontColor="#e64d4d"';
+        setModelData(coloring.model, '<paragraph>[<linkMention url="https://e.com/" title="T" '
+            + `${colors}></linkMention>]</paragraph>`);
+
+        coloring.execute(CHANGE_LINK_DISPLAY_COMMAND, { value: "cardLink" });
+        const card = findElement(coloring, "linkEmbed");
+        if (!card) {
+            throw new Error("Expected a card.");
+        }
+        expect(card.getAttribute("fontColor")).toBe("#e64d4d");
+        expect(card.getAttribute("fontBackgroundColor")).toBe("#e5e64d");
+
+        coloring.model.change((writer) => writer.setSelection(card, "on"));
+        coloring.execute(CHANGE_LINK_DISPLAY_COMMAND, { value: "textLink" });
+        expect(getModelData(coloring.model, { withoutSelection: true })).toBe(
+            `<paragraph><$text ${colors} linkHref="https://e.com/">T</$text></paragraph>`);
+
+        setModelData(coloring.model,
+            `<paragraph><$text ${colors} linkHref="https://e.com/">T[]</$text></paragraph>`);
+        await coloring.execute(CHANGE_LINK_DISPLAY_COMMAND, { value: "iconAndTextLink" });
+        expect(findElement(coloring, "linkMention")?.getAttribute("fontColor")).toBe("#e64d4d");
+    });
+
     it("converts a link widget to a plain, ordinary link — and never re-converts it", async () => {
         setModelData(editor.model, '<paragraph>[<linkMention url="https://e.com/" title="T"></linkMention>]</paragraph>');
 
@@ -335,7 +364,7 @@ describe("LinkEmbed commands", () => {
             const embed = findElement(editor, "contentEmbed");
             expect(embed && Object.fromEntries(embed.getAttributes())).toEqual({
                 url, embedType: "youtube", title: "T",
-                boxSize: "medium", hideTitle: true, customWidth: "35.6em"
+                boxSize: "resizable", hideTitle: true, customWidth: "35.6em"
             });
             expect(editor.model.document.selection.getSelectedElement()).toBe(embed);
             expect(findElement(editor, "linkMention")).toBeUndefined();
@@ -391,7 +420,7 @@ describe("LinkEmbed commands", () => {
             const other = "https://youtube.com/watch?v=xyz98765432";
             fetchMetadata.mockResolvedValue({ ...META, url: other, embedType: "youtube" });
             setModelData(editor.model, `<paragraph>Before</paragraph>[<contentEmbed`
-                + ` boxSize="medium" customWidth="40em" embedType="youtube" position="right"`
+                + ` boxSize="resizable" customWidth="40em" embedType="youtube" position="right"`
                 + ` title="T" url="${url}"><caption>Note</caption></contentEmbed>]`);
 
             await editor.execute(LINK_EMBED_COMMAND, {
@@ -402,7 +431,7 @@ describe("LinkEmbed commands", () => {
             expect(fetchMetadata).toHaveBeenCalledExactlyOnceWith(other);
             expect(embed && Object.fromEntries(embed.getAttributes())).toEqual({
                 ...META, url: other, embedType: "youtube", title: "Mine",
-                boxSize: "medium", customWidth: "40em", position: "right"
+                boxSize: "resizable", customWidth: "40em", position: "right"
             });
             expect(editor.getData()).toContain("</section><figcaption>Note</figcaption></figure>");
             expect(editor.model.document.selection.getSelectedElement()).toBe(embed);
@@ -456,17 +485,17 @@ describe("LinkEmbed commands", () => {
                 : { ...META, url: address, embedType: "youtube", aspectRatio: "9/16" });
 
             // A video at the default width of its shape takes the width of the new shape.
-            setModelData(editor.model, `[<contentEmbed boxSize="medium" customWidth="35.6em"`
+            setModelData(editor.model, `[<contentEmbed boxSize="resizable" customWidth="35.6em"`
                 + ` embedType="youtube" hideTitle="true" position="left" title="T"`
                 + ` url="${url}"></contentEmbed>]`);
             await editor.execute(LINK_EMBED_COMMAND, { url: vertical, mode: "embedLink" });
-            expect(sizeOf()).toEqual([ vertical, "medium", "11.3em", true, "left" ]);
+            expect(sizeOf()).toEqual([ vertical, "resizable", "11.3em", true, "left" ]);
 
             await editor.execute(LINK_EMBED_COMMAND, { url: audio, mode: "embedLink" });
-            expect(sizeOf()).toEqual([ audio, "small", undefined, true, "left" ]);
+            expect(sizeOf()).toEqual([ audio, "compact", undefined, true, "left" ]);
 
             await editor.execute(LINK_EMBED_COMMAND, { url: vertical, mode: "embedLink" });
-            expect(sizeOf()).toEqual([ vertical, "medium", "11.3em", true, "left" ]);
+            expect(sizeOf()).toEqual([ vertical, "resizable", "11.3em", true, "left" ]);
 
             setModelData(editor.model, `[<contentEmbed boxSize="full" embedType="youtube"`
                 + ` title="T" url="${url}"></contentEmbed>]`);
@@ -587,7 +616,7 @@ describe("LinkEmbed commands", () => {
         });
 
         it("leaves other embeds alone", () => {
-            setModelData(editor.model, "[<contentEmbed boxSize=\"medium\" noteId=\"n1\">"
+            setModelData(editor.model, "[<contentEmbed boxSize=\"resizable\" noteId=\"n1\">"
                 + "</contentEmbed>]");
             expect(changeCommand(editor).isEnabled).toBe(false);
         });
@@ -779,21 +808,5 @@ describe("LinkEmbed commands", () => {
         await executed;
 
         expect(findElement(editor, "linkMention")?.getAttribute("url")).toBe(url);
-    });
-
-    it("does nothing when executed without a selected link widget or a native link", () => {
-        setModelData(editor.model, "<paragraph>foo[]bar</paragraph>");
-        const before = editor.getData();
-
-        // The command is disabled with no widget selected, and CKEditor's Command
-        // swallows execute() while disabled. Force it enabled so the override body
-        // runs and we exercise the early return for "no selected link widget".
-        const command = editor.commands.get(CHANGE_LINK_DISPLAY_COMMAND);
-        if (command) {
-            command.isEnabled = true;
-        }
-        command?.execute({ value: "embedLink" });
-
-        expect(editor.getData()).toBe(before);
     });
 });

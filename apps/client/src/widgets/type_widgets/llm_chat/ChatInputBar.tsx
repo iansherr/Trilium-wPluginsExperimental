@@ -1,7 +1,11 @@
 import "./ChatInputBar.css";
 
-import type { AttributeEditor as CKEditorAttributeEditor, CKTextEditor, EditorConfig, MentionHostedFeed } from "@triliumnext/ckeditor5";
-import type { DISPLAYABLE_LOCALE_IDS, LlmPermissionMode, LlmReasoningEffort } from "@triliumnext/commons";
+import type {
+    AttributeEditor as CKEditorAttributeEditor, CKTextEditor, EditorConfig, MentionHostedFeed
+} from "@triliumnext/ckeditor5";
+import type {
+    DISPLAYABLE_LOCALE_IDS, LlmPermissionMode, LlmReasoningEffort
+} from "@triliumnext/commons";
 import { Fragment } from "preact";
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 
@@ -12,23 +16,30 @@ import { isMobile } from "../../../services/utils.js";
 import ActionButton from "../../react/ActionButton.js";
 import Button from "../../react/Button.js";
 import CKEditor, { type CKEditorApi } from "../../react/CKEditor.js";
+import { ComposerSubmitButton, getComposerToggleProps } from "../../react/Composer.js";
 import Dropdown from "../../react/Dropdown.js";
 import { FormListHeader, FormListItem } from "../../react/FormList.js";
-import { useTriliumOption } from "../../react/hooks.js";
+import { useTriliumOption } from "../../react/hooks/options.js";
 import Icon from "../../react/Icon.js";
 import LightboxLink from "../../react/LightboxLink.js";
 import AddProviderModal, { type LlmProviderConfig, type ProviderStep } from "../options/llm/AddProviderModal.js";
 import { providerIcon } from "../options/llm/provider_icons.js";
 import { createNoteMentionList } from "../text/mention_list_view.js";
 import { computeContextUsage } from "./chat_context_usage.js";
-import { insertNewBlock as insertNewBlockCommand, isSelectionInCodeBlock, outdentListItemAtStart } from "./chat_input_editing.js";
+import {
+    insertNewBlock as insertNewBlockCommand, isSelectionInCodeBlock, outdentListItemAtStart
+} from "./chat_input_editing.js";
 import { editorHtmlToMarkdown } from "./chat_input_markdown.js";
 import { shortModelName } from "./model_name.js";
 import ChatToolsDropdown, { useChatWebSearch } from "./ChatToolsDropdown.js";
 import ReasoningEffortDropdown from "./ReasoningEffortDropdown.js";
 import { SafeImage } from "./retry_image.js";
-import { getAttachmentLightbox, getUnreadableReasons, useChatAttachments } from "./useChatAttachments.js";
-import { type ModelOption, resolveSelectedModel, unreadableAttachments } from "../../../services/llm_providers.js";
+import {
+    getAttachmentLightbox, getUnreadableReasons, useChatAttachments
+} from "./useChatAttachments.js";
+import {
+    type ModelOption, resolveSelectedModel, unreadableAttachments
+} from "../../../services/llm_providers.js";
 import { type AttachmentBlock, type UseLlmChatReturn } from "./useLlmChat.js";
 
 const READ_ONLY_LOCK = "llm-chat-streaming";
@@ -252,7 +263,7 @@ export default function ChatInputBar({
     // Show setup prompt if no provider is configured
     if (!chat.isCheckingProvider && !chat.hasProvider) {
         return (
-            <div className="llm-chat-no-provider">
+            <div className="llm-chat-no-provider composer-card">
                 <div className="llm-chat-no-provider-content">
                     <span className="bx bx-bot llm-chat-no-provider-icon" />
                     <p>{t("llm_chat.no_provider_message")}</p>
@@ -277,7 +288,7 @@ export default function ChatInputBar({
     return (
         <>
             <form
-                className="llm-chat-input-form"
+                className="llm-chat-input-form composer-card"
                 onSubmit={handleSubmit}
                 onDrop={attachments.handleDrop}
                 onDragOver={attachments.handleDragOver}
@@ -394,21 +405,21 @@ export default function ChatInputBar({
                 <div className="llm-chat-options">
                     <div className="llm-chat-model-selector">
                         <Dropdown
-                            // The provider's mark stands in for the vendor word `shortModelName`
-                            // removes — the same information in a glyph's worth of width instead
-                            // of a word's, and the only provider signal the collapsed button has.
-                            text={currentModel
-                                ? <>
-                                    <Icon icon={providerIcon(currentModel.provider)} className="llm-chat-model-icon" />
-                                    <span className="llm-chat-model-select-name">{shortModelName(currentModel.name, currentModel.provider)}</span>
-                                </>
-                                : <span className="llm-chat-model-select-name llm-chat-model-placeholder">{t("llm_chat.no_model_selected")}</span>}
+                            // The provider's mark stands in for the vendor word `shortModelName()`
+                            // removes. The title keeps the full name reachable, as the selector is
+                            // the only item in the row that shrinks.
+                            {...getComposerToggleProps(currentModel
+                                ? {
+                                    icon: providerIcon(currentModel.provider),
+                                    iconClassName: "llm-chat-model-icon",
+                                    label: shortModelName(currentModel.name, currentModel.provider),
+                                    title: currentModel.name
+                                }
+                                : {
+                                    label: t("llm_chat.no_model_selected"),
+                                    labelClassName: "llm-chat-model-placeholder"
+                                })}
                             disabled={chat.isStreaming}
-                            // The selector is the only item in the row that shrinks, so a long
-                            // model name may ellipsize to very little — keep the full one reachable.
-                            title={currentModel?.name}
-                            titlePosition="top"
-                            buttonClassName="llm-chat-model-select"
                             className="llm-chat-model-dropdown"
                             mobileBottomSheet
                         >
@@ -505,8 +516,8 @@ export default function ChatInputBar({
                             disabled={chat.isStreaming || !chat.chatNoteId}
                             className="llm-chat-attach-btn"
                         />
-                        <ActionButton
-                            icon={chat.isStreaming ? "bx bx-stop" : "bx bx-up-arrow-alt"}
+                        <ComposerSubmitButton
+                            isStop={chat.isStreaming}
                             text={chat.isStreaming
                                 ? t("llm_chat.stop")
                                 : !currentModel ? t("llm_chat.no_model_selected")
@@ -514,7 +525,6 @@ export default function ChatInputBar({
                                         : t("llm_chat.send")}
                             onClick={chat.isStreaming ? chat.stopStreaming : handleSubmit}
                             disabled={!chat.isStreaming && (!currentModel || unreadableReasons.size > 0 || (!chat.hasInputText && chat.pendingAttachments.length === 0))}
-                            className={`llm-chat-send-btn ${chat.isStreaming ? "llm-chat-stop-btn" : ""}`}
                         />
                     </div>
                 </div>

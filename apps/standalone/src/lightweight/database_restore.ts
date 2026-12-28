@@ -12,6 +12,7 @@ import {
     type CandidateDatabase,
     type DatabaseValidation,
     looksLikeSqlite,
+    notifications,
     validateDatabase
 } from "@triliumnext/core";
 
@@ -50,6 +51,7 @@ export const DEFAULT_DATABASE_NAME = DATABASE_NAMES[0];
 
 /** Where a backup is written while it is being checked, which is wherever the live one is not. */
 function candidateNameFor(live: string): string {
+    /* v8 ignore next -- of two distinct names at least one differs from `live`, so `find()` always matches */
     return DATABASE_NAMES.find((name) => name !== live) ?? DATABASE_NAMES[1];
 }
 
@@ -119,6 +121,8 @@ export async function restoreDatabase(
         }
 
         report({ stage: "swapping" });
+        // The delivery record keeps forwarding paused until the user has looked at the restored state.
+        await notifications.getNotificationForwarder().pauseFor("restore");
         await swapIn(target, live, candidate);
 
         report({ stage: "done" });
@@ -219,6 +223,7 @@ function validate(pool: SAHPoolUtil, candidate: string): DatabaseValidation {
 /** The three questions the checks ask, answered by a database opened from the pool. */
 function candidateOf(db: InstanceType<SAHPoolUtil["OpfsSAHPoolDb"]>): CandidateDatabase {
     return {
+        /* v8 ignore next -- `validate()` passes `skipIntegrityCheck: true`, so the checks never call it */
         integrityCheck: () => String(db.selectValue("PRAGMA quick_check")),
         tableNames: () => db.selectValues("SELECT name FROM sqlite_master WHERE type = 'table'") as string[],
         option: (name) => db.selectValue("SELECT value FROM options WHERE name = ?", [ name ]) as string | undefined
@@ -433,9 +438,11 @@ export async function writeCurrentDatabaseName(dbName: string): Promise<void> {
 
     try {
         await writable.write(dbName);
-    } finally {
-        await writable.close();
+    } catch (e) {
+        await writable.abort();
+        throw e;
     }
+    await writable.close();
 }
 
 /**

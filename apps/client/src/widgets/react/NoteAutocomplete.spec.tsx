@@ -1,3 +1,6 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+
 import { createRef, render as preactRender } from "preact";
 import { act } from "preact/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -22,6 +25,7 @@ vi.mock("../../services/i18n", async (importOriginal) => ({
 
 import appContext from "../../components/app_context";
 import Component from "../../components/component";
+import froca from "../../services/froca";
 import type { NoteSuggestionOptions, Suggestion } from "../../services/note_autocomplete";
 import { collectShortcutHints } from "../../services/shortcut_hints";
 import { buildNote } from "../../test/easy-froca";
@@ -96,6 +100,14 @@ describe("NoteAutocomplete", () => {
         expect(input.dataset.notePath).toBe(note.noteId);
         const goTo = container.querySelector(".go-to-selected-note-button");
         expect(goTo?.getAttribute("href")).toBe(`#${note.noteId}`);
+    });
+
+    it("shows no title for a note that cannot be found", async () => {
+        const getNote = vi.spyOn(froca, "getNote").mockResolvedValue(null);
+        const { input } = await render({ noteId: "missing" });
+        getNote.mockRestore();
+        expect(input.dataset.notePath).toBe("missing");
+        expect(input.value).toBe("");
     });
 
     it("shows the text given, trimmed, with no note selected", async () => {
@@ -233,6 +245,47 @@ describe("NoteAutocomplete's suggestion list", () => {
         getNoteSuggestions.mockResolvedValue(notes);
         await type(input, "al");
         expect(document.querySelector(".note-autocomplete-menu .dropdown-header")).toBeNull();
+    });
+
+    it("names each group of recent notes by how long ago they were visited", async () => {
+        const today = new Date();
+        getNoteSuggestions.mockResolvedValue([ 0, 1, 3, 20, 100 ].map((days) => ({
+            ...notes[0], notePath: `root/${days}`,
+            utcDateVisited: new Date(
+                today.getFullYear(), today.getMonth(), today.getDate() - days, 0, 1
+            ).toISOString().replace("T", " ")
+        })));
+        await mount();
+        await act(async () => { button(".note-autocomplete-expand-button").click(); });
+        await settle();
+
+        const headings = [ ...document.querySelectorAll(
+            ".note-autocomplete-menu .dropdown-header") ].map((heading) => heading.textContent);
+        expect(headings).toEqual([ "today", "yesterday", "past_week", "past_month", "older" ]
+            .map((group) => `note_autocomplete.recent.${group}`));
+    });
+
+    it("says in the host's list too that it searches the content", async () => {
+        const host = document.createElement("div");
+        document.body.append(host);
+        const input = await mount({ container: { current: host } });
+        await type(input, "al");
+        let finish: (rows: Suggestion[]) => void = () => {};
+        getNoteSuggestions.mockImplementationOnce(
+            () => new Promise((resolve) => { finish = resolve; }));
+        const titles = () => [ ...host.querySelectorAll(".dropdown-item .search-result-title") ]
+            .map((title) => title.textContent);
+        const listed = titles();
+
+        await act(async () => host.querySelector<HTMLElement>(".dropdown-item .bx-search")?.click());
+        await settle();
+        expect(titles()).toHaveLength(1);
+        expect(listed).not.toContain(titles()[0]);
+
+        await act(async () => { finish([ notes[1] ]); });
+        await settle();
+        expect(titles()[0]).toBe("X / Beta");
+        host.remove();
     });
 
     it("reports the highlighted suggestion as the keys move, and none once the list closes", async () => {
@@ -1413,5 +1466,50 @@ describe("filterCommandEntries with aliases", () => {
         expect(ids("r")).toEqual([ "rule", "table", "code" ]);
         expect(ids("GRID")).toEqual([ "table" ]);
         expect(ids("tline")).toEqual([ "toc" ]);
+    });
+});
+
+describe("the slash command menu", () => {
+    beforeEach(() => {
+        document.head.innerHTML = [ "../../stylesheets/menus.css", "NoteAutocomplete.css" ]
+            .map((file) => `<style>${readFileSync(join(__dirname, file), "utf8")}</style>`)
+            .join("");
+        document.body.className = "desktop";
+    });
+
+    afterEach(() => {
+        document.head.innerHTML = "";
+        document.body.className = "";
+    });
+
+    it("is as wide as a menu when it opens as a submenu", () => {
+        const menu = `<div class="dropdown-menu slash-command-menu"></div>`;
+        document.body.innerHTML = `${menu}<div class="dropdown-submenu">${menu}</div>`;
+        const widths = (element: Element) => {
+            const { width, minWidth, maxWidth } = getComputedStyle(element);
+            return { width, minWidth, maxWidth };
+        };
+
+        const menus = document.querySelectorAll(".slash-command-menu");
+        const [ top, submenu ] = Array.from(menus, widths);
+        expect(top.width).toBe("350px");
+        expect(submenu).toEqual({ width: top.width, minWidth: "unset", maxWidth: top.maxWidth });
+    });
+
+    it("puts the icon of a row beside the first line of its title, in a submenu too", () => {
+        const row = "<li class=\"dropdown-item\"><span><span class=\"bx bx-table tn-icon\"></span>"
+            + "<span class=\"tn-menu-gap\"></span><div>Table<div class=\"description\">Grid</div>"
+            + "</div></span></li>";
+        const menu = `<div class="dropdown-menu slash-command-menu">${row}</div>`;
+        document.body.innerHTML = `${menu}<div class="dropdown-submenu">${menu}</div>`;
+
+        const rows = document.querySelectorAll(".dropdown-item > span");
+        expect(rows).toHaveLength(2);
+        for (const row of rows) {
+            const icon = row.querySelector(".tn-icon");
+            expect(icon).not.toBeNull();
+            expect(getComputedStyle(row).alignItems).toBe("flex-start");
+            expect(icon && getComputedStyle(icon).display).toBe("inline-flex");
+        }
     });
 });

@@ -27,9 +27,15 @@
     --bs-body-color: var(--main-text-color) !important;
     --bs-body-bg: var(--main-background-color) !important;
     --tn-modal-max-height: 90svh;
+}
 
+:where(:root) {
     --tree-item-light-theme-max-color-lightness: 50;
     --tree-item-dark-theme-min-color-lightness: 75;
+    --tree-reminder-scheduled-color: var(--admonition-tip-accent-color, #40c025);
+    --tree-reminder-due-color: var(--admonition-caution-accent-color, #ff2e2e);
+    --tree-reminder-snoozed-color: var(--admonition-warning-accent-color, #e2aa03);
+    --tree-reminder-dismissed-color: var(--muted-text-color);
 }
 
 body#trilium-app.motion-disabled *,
@@ -77,6 +83,8 @@ html {
     /* Chrome on Android sizes `vh` without its toolbar, which leaves the page that much to scroll. */
     height: 100dvh;
     overscroll-behavior: none;
+    /* On the root, so that `rem` units follow the interface font size too. */
+    font-size: var(--main-font-size);
 }
 
 /* iOS 26 gives a web app added to the home screen a dynamic viewport short by the status bar until
@@ -97,7 +105,6 @@ body {
     background-color: var(--main-background-color);
     color: var(--main-text-color);
     font-family: var(--main-font-family);
-    font-size: var(--main-font-size);
 
     --native-titlebar-foreground: var(--main-text-color);
     --native-titlebar-darwin-x-offset: 10;
@@ -163,7 +170,24 @@ body.desktop {
         #left-pane,
         #rest-pane {
             padding-top: var(--safe-area-inset-top, env(safe-area-inset-top));
+        }
+
+        #launcher-pane,
+        #left-pane.has-trailing-custom-widgets,
+        #rest-pane {
             padding-bottom: var(--safe-area-inset-bottom, env(safe-area-inset-bottom));
+        }
+
+        #left-pane:not(.has-trailing-custom-widgets) {
+            .tree::after {
+                content: "";
+                display: block;
+                height: var(--safe-area-inset-bottom, env(safe-area-inset-bottom));
+            }
+
+            .tree-actions {
+                bottom: var(--safe-area-inset-bottom, env(safe-area-inset-bottom));
+            }
         }
     }
 
@@ -425,12 +449,6 @@ input::placeholder,
     background-color: var(--modal-backdrop-color) !important;
 }
 
-body.mobile .modal .modal-dialog {
-    left: 50%;
-    transform: translateX(-50%);
-    width: 100%;
-}
-
 .component {
     contain: size;
 }
@@ -445,7 +463,7 @@ samp {
 /*
  * Programming ligatures: the bundled JetBrains Mono renders `!=` as `≠`, `->` as `→` and so on,
  * which reads as the characters having been silently replaced (see #2851). The `monospaceLigatures-
- * Enabled` option gates this; the class is applied by RootContainer.
+ * Enabled` option gates this; the class is applied by `applyAppearance()`.
  *
  * Scoped to the monospace surfaces rather than set on `body`: `font-variant-ligatures` is inherited,
  * so a blanket rule would also disable `fi`/`fl` in prose, which is a typographic regression in note
@@ -771,19 +789,28 @@ body[dir=rtl] .ck.ck-block-toolbar-button {
     transform: translateX(-10px);
 }
 
-pre:not(.hljs) {
-    color: var(--main-text-color) !important;
-    white-space: pre-wrap;
-    font-size: 100%;
-}
-
-:root pre {
+:root pre,
+:root .code-embed-content {
     --padding-size: 1em;
     --copy-button-margin-size: .35em;
     --copy-button-width: 37px;
 
     position: relative;
+}
+
+:root pre {
     padding: var(--padding-size);
+    color: var(--main-text-color) !important;
+    white-space: pre-wrap;
+    font-size: 100%;
+}
+
+:root pre.code-preview {
+    color: var(--code-preview-foreground) !important;
+}
+
+pre.code-preview > :is(.copy-button, .code-block-copy) {
+    color: inherit;
 }
 
 pre:has(> .cm-editor) {
@@ -791,7 +818,8 @@ pre:has(> .cm-editor) {
     margin: 0;
 }
 
-pre > button.copy-button {
+pre > button.copy-button,
+.code-embed-content > button.copy-button {
     position: absolute;
     top: var(--copy-button-margin-size);
     inset-inline-end: var(--copy-button-margin-size);
@@ -994,7 +1022,7 @@ table.promoted-attributes-in-tooltip th {
 }
 
 /* this is because bootstrap (?) sets code color to red for some reason */
-code {
+code:where(:not(.code-preview-content)) {
     color: inherit !important;
 }
 
@@ -1096,12 +1124,14 @@ svg.ck-icon.note-icon {
 }
 
 /*
- * Table borders in text notes. `ckeditor5-content.css` hardcodes a light grey, which glares on a
- * dark background. The default mixes the text color into transparency, which matches that grey
- * on a light theme. A border set through the table or cell properties is inline and still wins.
+ * Table colors in text notes. `ckeditor5-content.css` hardcodes a light grey border, which glares
+ * on a dark background. The default border mixes the text color into transparency, which matches
+ * that grey on a light theme. A color set through the table or cell properties is inline and still
+ * wins.
  */
 :where(:root) {
     --text-note-table-border-color: color-mix(in srgb, var(--main-text-color) 25%, transparent);
+    --text-note-table-header-background: var(--accented-background-color);
 }
 
 :root .ck-content .table table:not(.layout-table) {
@@ -1113,7 +1143,9 @@ svg.ck-icon.note-icon {
 }
 
 :root .ck-content .table table:not(.layout-table) th {
-    background-color: var(--accented-background-color);
+    /* The active header cell keeps its background. */
+    --ck-color-table-focused-cell-background: var(--text-note-table-header-background);
+    background-color: var(--text-note-table-header-background);
 }
 
 .ck-content .image > figcaption {
@@ -1292,31 +1324,33 @@ svg.ck-icon.note-icon {
     min-height: 0;
 }
 
-body.mobile .modal-content-with-sidebar {
-    flex-direction: column !important;
-}
+/* The breakpoint must match `STACKED_TREE_LAYOUT` in services/utils.ts. */
+@media (max-width: 743px), (max-device-width: 599px), (max-device-height: 599px) {
+    body.mobile .modal-content-with-sidebar {
+        flex-direction: column !important;
+    }
 
-body.mobile .modal-content-with-sidebar > .modal-sidebar {
-    border-right: none;
-    border-bottom: 1px solid var(--main-border-color);
-    height: 30vh;
-    flex-shrink: 0;
-    overflow: hidden;
-    order: 1;
-}
+    body.mobile .modal-content-with-sidebar > .modal-sidebar {
+        border-right: none;
+        border-bottom: 1px solid var(--main-border-color);
+        height: 30vh;
+        flex-shrink: 0;
+        overflow: hidden;
+        order: 1;
+    }
 
-body.mobile .modal-content-with-sidebar > .modal-main {
-    order: 0;
-}
+    body.mobile .modal-content-with-sidebar > .modal-main {
+        order: 0;
+    }
 
-body.mobile .modal-content-with-sidebar .modal-sidebar-header {
-    display: none;
-}
+    body.mobile .modal-content-with-sidebar .modal-sidebar-header {
+        display: none;
+    }
 
-body.mobile .modal-content-with-sidebar > .modal-main > .modal-header > .modal-title {
-    visibility: visible;
-    width: auto;
-}
+    body.mobile .modal-content-with-sidebar > .modal-main > .modal-header > .modal-title {
+        visibility: visible;
+        width: auto;
+    }}
 
 .side-checkbox {
     display: flex;
@@ -1365,11 +1399,14 @@ figure.captioned-content-embed {
 }
 
 /* Includes in a series share flush edges, as link previews and collapsible blocks do. */
-.include-note:not([data-position^="wrap-"]) + .include-note:not([data-position^="wrap-"]) {
+.include-note:not([data-position^="wrap-"], .extended-code-block)
+    + .include-note:not([data-position^="wrap-"], .extended-code-block) {
     --_include-note-top-border-radius: 0px;
 }
 
-.include-note:not([data-position^="wrap-"]):has(+ .include-note:not([data-position^="wrap-"])) {
+.include-note:not([data-position^="wrap-"], .extended-code-block):has(
+    + .include-note:not([data-position^="wrap-"], .extended-code-block)
+) {
     --_include-note-bottom-border-radius: 0px;
     margin-bottom: 3px;
 }
@@ -1390,7 +1427,7 @@ figure.captioned-content-embed {
     /* What the frame takes from `.include-note-box-height`, set by content that draws it. */
     --_include-note-frame-height: 0px;
 
-    &[data-hide-title="true"]:not([data-box-size="tiny"], [data-box-size="expandable"]) {
+    &[data-hide-title="true"]:not([data-box-size="expandable"]) {
         --_include-note-content-top-radius: var(--_include-note-top-border-radius, 8px);
         --_include-note-content-top-inset: var(--_include-note-content-inset);
     }
@@ -1410,46 +1447,74 @@ figure.captioned-content-embed {
     content: "" !important;
 }
 
-/* Using data- attribute to support both CKEditor and readonly view */
-.include-note[data-box-size="small"] .include-note-content {
-    max-height: var(--include-note-height, 10em);
-    overflow: auto;
-}
-
-/* PDFs and web views render in an (absolutely positioned) iframe, so they need an explicit
-   height per box size instead of an intrinsic, content-driven one. */
-.include-note[data-box-size="small"] .include-note-content.type-pdf,
-.include-note[data-box-size="small"] .include-note-content.type-webView {
-    height: var(--include-note-height, 10em);
-}
-
-/* The small box has room for the compact audio player's visualizer band (which carries a floor of its own) or
-   for its controls row and the file footer below it — not for all three. Drop the band, and release the floor
-   so the box shrinks to what is left instead of overflowing onto the Download / Open buttons. */
-.include-note[data-box-size="small"] .include-note-content.type-audio .audio-preview-visualization-wrapper {
-    display: none;
-}
-
-.include-note[data-box-size="small"] .include-note-content.type-audio .rendered-media {
-    min-height: 0;
-}
-
-.include-note[data-box-size="medium"] .include-note-content {
+/* Using data- attribute to support both CKEditor and readonly view. Each rule reaches the content
+   of its own box only, and `:where()` keeps it as specific as the rules of the content types that
+   override it in their own stylesheets. */
+.include-note[data-box-size="resizable"]
+    > :where(.include-note-wrapper) > :where(.include-note-body) > .include-note-content {
     max-height: var(--include-note-height, 20em);
     overflow: auto;
 }
 
-.include-note[data-box-size="medium"] .include-note-content.type-pdf .rendered-content,
-.include-note[data-box-size="medium"] .include-note-content.type-webView .rendered-content {
+.include-note .include-note {
+    --include-note-height: initial;
+    --include-note-width: initial;
+}
+
+/* PDFs and web views render in an iframe that fills its box, so they need an explicit height per
+   box size instead of an intrinsic, content-driven one. */
+.include-note[data-box-size="resizable"]
+    > :where(.include-note-wrapper) > :where(.include-note-body)
+    > .include-note-content:is(.type-pdf, .type-webView) .rendered-content {
     height: var(--include-note-height, 20em);
 }
 
-.include-note[data-box-size="full"] .include-note-content.type-pdf .rendered-content,
-.include-note[data-box-size="full"] .include-note-content.type-webView .rendered-content {
+/* Compact audio is the row of controls alone, which has padding of its own. */
+.include-note[data-box-size="compact"]
+    > :where(.include-note-wrapper) > :where(.include-note-body)
+    > .include-note-content:is(.type-audio, .type-mediaEmbed) {
+    padding: 0;
+
+    .audio-preview-visualization-wrapper {
+        display: none;
+    }
+
+    .rendered-media {
+        min-height: 0;
+    }
+}
+
+/* The visualizer band gives way first in a box too short for it, down to nothing. */
+.include-note[data-box-size="resizable"] > :where(.include-note-wrapper)
+    > :where(.include-note-body) > .include-note-content.type-audio > .rendered-content,
+.include-note[data-box-size="resizable"] > :where(.include-note-wrapper)
+    > :where(.include-note-body) > .include-note-content.type-audio .rendered-media {
+    height: 100%;
+    min-height: 0;
+}
+
+.include-note[data-box-size="resizable"] > :where(.include-note-wrapper)
+    > :where(.include-note-body) > .include-note-content.type-audio
+    .audio-preview-wrapper.media-compact {
+    .audio-preview-visualization-wrapper {
+        flex: 1 1 8rem;
+        min-height: 0;
+    }
+
+    .media-preview-controls {
+        flex-shrink: 0;
+    }
+}
+
+.include-note[data-box-size="full"]
+    > :where(.include-note-wrapper) > :where(.include-note-body)
+    > .include-note-content:is(.type-pdf, .type-webView) .rendered-content {
     height: 50em; /* an iframe can't take a percentage full height, so fall back to a large fixed one */
 }
 
-.include-note[data-box-size="expandable"] .include-note-content.type-webView .rendered-content {
+.include-note[data-box-size="expandable"]
+    > :where(.include-note-wrapper) > :where(.include-note-body)
+    > .include-note-content.type-webView .rendered-content {
     height: var(--include-note-height, 20em);
 }
 
@@ -1457,32 +1522,30 @@ figure.captioned-content-embed {
    scroll region with no intrinsic height, so — like PDFs and web views — they need an explicit
    height per box size. The inner widget fills it via its existing height:100% chain. List/grid
    collections are content-driven and keep the generic max-height above. */
-.include-note[data-box-size="small"] .include-note-content.type-book:has(.note-list-widget.full-height),
-.include-note[data-box-size="small"] .include-note-content.type-search:has(.note-list-widget.full-height) {
-    height: var(--include-note-height, 10em);
-}
-
-.include-note[data-box-size="medium"] .include-note-content.type-book:has(.note-list-widget.full-height),
-.include-note[data-box-size="medium"] .include-note-content.type-search:has(.note-list-widget.full-height) {
+.include-note[data-box-size="resizable"]
+    > :where(.include-note-wrapper) > :where(.include-note-body)
+    > .include-note-content:is(.type-book, .type-search):has(.note-list-widget.full-height) {
     height: var(--include-note-height, 20em);
 }
 
-.include-note[data-box-size="full"] .include-note-content.type-book:has(.note-list-widget.full-height),
-.include-note[data-box-size="full"] .include-note-content.type-search:has(.note-list-widget.full-height) {
+.include-note[data-box-size="full"]
+    > :where(.include-note-wrapper) > :where(.include-note-body)
+    > .include-note-content:is(.type-book, .type-search):has(.note-list-widget.full-height) {
     height: 50em; /* a full-height view can't take a percentage full height, so fall back to a large fixed one */
 }
 
-.include-note[data-box-size="expandable"] .include-note-content.type-book:has(.note-list-widget.full-height),
-.include-note[data-box-size="expandable"] .include-note-content.type-search:has(.note-list-widget.full-height) {
+.include-note[data-box-size="expandable"]
+    > :where(.include-note-wrapper) > :where(.include-note-body)
+    > .include-note-content:is(.type-book, .type-search):has(.note-list-widget.full-height) {
     height: var(--include-note-height, 20em);
 }
 
 /* Pictures, diagrams and players fit the box height, where text scrolls in it. */
-.include-note[data-box-size="small"] {
-    --include-note-media-max-height: var(--include-note-height, 10em);
+.include-note {
+    --include-note-media-max-height: initial;
 }
 
-.include-note[data-box-size="medium"] {
+.include-note[data-box-size="resizable"] {
     --include-note-media-max-height: var(--include-note-height, 20em);
 }
 
@@ -1500,41 +1563,40 @@ figure.captioned-content-embed {
     max-height: none;
 }
 
+.include-note {
+    --_include-note-box-height: var(--include-note-height, 20em);
+}
+
+.include-note[data-box-size="full"] {
+    --_include-note-box-height: 50em;
+}
+
 .include-note-box-height {
-    height: calc(var(--include-note-height, 20em) - var(--_include-note-frame-height, 0px));
-}
-
-.include-note[data-box-size="small"] .include-note-box-height {
-    height: calc(var(--include-note-height, 10em) - var(--_include-note-frame-height, 0px));
-}
-
-.include-note[data-box-size="full"] .include-note-box-height {
-    height: calc(50em - var(--_include-note-frame-height, 0px));
+    height: calc(var(--_include-note-box-height, var(--include-note-height, 20em))
+        - var(--_include-note-frame-height, 0px));
 }
 
 .include-note-content:fullscreen .include-note-box-height {
     height: 100%;
 }
 
-/* Tiny and Full fit their content: only these box sizes take a resized size. */
-.include-note:is([data-box-size="small"], [data-box-size="medium"], [data-box-size="expandable"]) {
+/* Compact and Full fit their content: only these box sizes take a resized height. */
+.include-note:is([data-box-size="resizable"], [data-box-size="expandable"]) {
     margin-inline: auto;
     max-width: 100%;
-    width: var(--include-note-width, auto);
 
-    .include-note-content {
+    > :where(.include-note-wrapper) > :where(.include-note-body) > .include-note-content {
         height: var(--include-note-height, auto);
         overflow: auto;
     }
+}
 
-    &.include-note_collapsed {
-        --ck-resize-corner-radius: var(--_include-note-bottom-border-radius, 8px);
+.include-note[data-box-size="resizable"] {
+    width: var(--include-note-width, auto);
+}
 
-        > .ck-widget__resize-handles
-            > .ck-widget__resize-handle:not(.ck-widget__resize-handle_width) {
-            display: none;
-        }
-    }
+.include-note[data-box-size="expandable"].include-note_collapsed > .ck-widget__resize-handles {
+    display: none;
 }
 
 .link-embed:where([data-embed-type="youtube"]) {
@@ -1546,7 +1608,15 @@ figure.captioned-content-embed {
 .include-note,
 .link-embed:where([data-embed-type="youtube"]) {
     clear: both;
+}
 
+.include-note.extended-code-block:not([data-position^="wrap-"]) {
+    clear: none;
+    min-width: min(100%, 200px);
+}
+
+.include-note[data-box-size="resizable"],
+.link-embed:where([data-embed-type="youtube"])[data-box-size="resizable"] {
     &[data-position="left"] {
         margin-right: auto;
         margin-left: 0;
@@ -1575,6 +1645,19 @@ figure.captioned-content-embed {
         float: right;
         margin-left: var(--_include-note-wrap-gap);
     }
+}
+
+/* An Expandable embed takes the full width: its position aligns the content inside the box. */
+.include-note[data-box-size="expandable"][data-position="left"]
+    > :where(.include-note-wrapper) > :where(.include-note-body)
+    > .include-note-content > .rendered-content {
+    text-align: left;
+}
+
+.include-note[data-box-size="expandable"][data-position="right"]
+    > :where(.include-note-wrapper) > :where(.include-note-body)
+    > .include-note-content > .rendered-content {
+    text-align: right;
 }
 
 body.mobile :is(.include-note, .link-embed)[data-position] {
@@ -1805,7 +1888,8 @@ body.mobile :is(.include-note, .link-embed)[data-position] {
 }
 
 pre.code-embed-editor.read-only,
-pre.code-embed-editor > .cm-editor:not(.cm-focused) {
+pre.code-embed-editor > .cm-editor:not(.cm-focused),
+.code-block-sample > .cm-editor:not(.cm-focused) {
     .cm-activeLine {
         background-color: transparent;
     }
@@ -1837,24 +1921,6 @@ pre.code-embed-editor > .cm-editor:not(.cm-focused) {
                    var(--_include-note-content-bottom-radius)
                    var(--_include-note-content-bottom-radius);
     overflow: hidden;
-
-    .cm-gutters {
-        padding-inline: 4px;
-    }
-
-    /* `.cm-line` adds 6px before each line. */
-    .cm-content {
-        padding-block: var(--padding-size, 1em);
-        padding-inline-start: calc(var(--padding-size, 1em) - 6px);
-    }
-
-    .cm-editor[data-theme-name="vs-code-light"] {
-        background-color: #f6f6f6;
-    }
-
-    .cm-editor[data-theme-name="vs-code-dark"] {
-        background-color: #1c1b1b;
-    }
 }
 
 .include-note-content.type-extendedCodeBlock {
@@ -1873,21 +1939,145 @@ pre.code-embed-editor > .cm-editor:not(.cm-focused) {
     }
 }
 
-.include-note-content.type-extendedCodeBlock .code-embed-content {
-    --_copy-button-size: 37px;
-    --_copy-button-inset: .35em;
+:where(:root) {
+    --code-block-background-vs-code-light: #f6f6f6;
+    --code-block-background-vs-code-dark: #1c1b1b;
 
-    position: relative;
+    --code-block-indent-marker-color-vs-code-light: #d3d3d3;
+    --code-block-indent-marker-active-color-vs-code-light: #bbbbbb;
 
-    > button.copy-button {
-        position: absolute;
-        top: var(--_copy-button-inset);
-        inset-inline-end: var(--_copy-button-inset);
+    /* The height of the badge, and the padding above and below the code. */
+    --code-language-badge-height: 19px;
+
+    /* As `--left-pane-text-color` of the light and the dark theme. */
+    --code-block-expander-color-light: #383838;
+    --code-block-expander-color-dark: #aaaaaa;
+}
+
+:root .type-extendedCodeBlock .code-embed-content,
+:root .code-block-sample,
+:root pre.code-preview.code-block-preview {
+    font-size: .875em;
+}
+
+.type-extendedCodeBlock .code-embed-content {
+    --vertical-padding-size: var(--code-language-badge-height);
+    --copy-button-margin-size: calc(.35em + 4px);
+}
+
+:root :is(.type-extendedCodeBlock, .code-block-sample) {
+    .cm-scroller,
+    .cm-content {
+        line-height: 1.5;
     }
 
-    &:has(> button.copy-button) .cm-content {
-        padding-inline-end: calc(var(--_copy-button-size) + var(--_copy-button-inset) * 2);
+    .cm-gutters {
+        padding-inline: 4px;
     }
+
+    .cm-gutter-lint {
+        order: 1;
+
+        .cm-gutterElement {
+            padding-block: .25em;
+        }
+    }
+
+    .cm-foldGutter {
+        width: 1em;
+        font-size: inherit;
+        line-height: inherit;
+    }
+
+    .cm-fold-marker {
+        display: block;
+        padding: 0;
+        text-align: center;
+
+        &::before {
+            margin-inline: -.5em;
+            font: 1.56em/0 "boxicons"; /* 24px, as in the note tree */
+            vertical-align: round(-.205em, 1px);
+            content: "\ea50"; /* bx-chevron-right */
+        }
+
+        &.expanded::before {
+            vertical-align: round(-.17em, 1px);
+            content: "\ea4a"; /* bx-chevron-down */
+        }
+    }
+
+    .cm-editor[data-theme-variant="light"] .cm-fold-marker {
+        color: var(--code-block-expander-color-light);
+    }
+
+    .cm-editor[data-theme-variant="dark"] .cm-fold-marker {
+        color: var(--code-block-expander-color-dark);
+    }
+
+    /* CodeMirror aligns the gutter with the code by the whole pixels of `padding-top`, and
+       `.cm-line` adds 6px before each line. */
+    .cm-content {
+        padding-block: var(--code-language-badge-height);
+        padding-inline-start: calc(var(--padding-size, 1em) - 6px);
+    }
+
+    .cm-no-line-numbers {
+        .cm-gutters {
+            padding: 0;
+        }
+
+        .cm-foldGutter {
+            width: calc(var(--padding-size, 1em) + .8em);
+        }
+
+        .cm-fold-marker {
+            margin-inline-start: 6px;
+        }
+
+        .cm-content {
+            padding-inline-start: 0;
+        }
+    }
+
+    .cm-editor[data-theme-name="vs-code-light"] {
+        --indent-marker-bg-color: var(--code-block-indent-marker-color-vs-code-light);
+        --indent-marker-active-bg-color: var(--code-block-indent-marker-active-color-vs-code-light);
+
+        &, .cm-gutters {
+            background-color: var(--code-block-background-vs-code-light);
+        }
+    }
+
+    .cm-editor[data-theme-name="vs-code-dark"] {
+        &, .cm-gutters {
+            background-color: var(--code-block-background-vs-code-dark);
+        }
+    }
+
+    .has-copy-button .cm-content {
+        padding-inline-end: calc(var(--copy-button-width) + var(--copy-button-margin-size) * 2);
+    }
+}
+
+pre.code-block-preview[data-code-theme-t="vs-code-light"],
+body:not(.dark-theme) pre.code-block-preview[data-code-theme-l="vs-code-light"] {
+    --code-preview-background: var(--code-block-background-vs-code-light);
+    --code-preview-gutter-background: var(--code-block-background-vs-code-light);
+}
+
+pre.code-block-preview[data-code-theme-t="vs-code-dark"],
+body.dark-theme pre.code-block-preview[data-code-theme-d="vs-code-dark"] {
+    --code-preview-background: var(--code-block-background-vs-code-dark);
+    --code-preview-gutter-background: var(--code-block-background-vs-code-dark);
+}
+
+/* As `.cm-lineWrapping` of CodeMirror. */
+:root :is(td, th) .type-extendedCodeBlock .cm-content {
+    flex-shrink: 1;
+    white-space: break-spaces;
+    overflow-wrap: anywhere;
+    word-break: break-word;
 }
 
 /* Takes the wheel and the touch gestures for the page until the content has the focus. */
@@ -1900,31 +2090,51 @@ pre.code-embed-editor > .cm-editor:not(.cm-focused) {
     outline: none;
 }
 
-/* Outlined as a selected widget in the editor. */
-.include-note:has(> .include-note-wrapper > .include-note-body.active) {
-    /* With the focus in its content, the widget is either selected in a blurred editor or not
-       selected at all. */
-    --ck-color-widget-blurred-border: var(--ck-color-focus-border);
-    --ck-color-widget-type-around-button-hover: var(--ck-color-focus-border);
-    --ck-color-widget-type-around-button-active: var(--ck-color-focus-border);
-    --ck-color-widget-type-around-button-blurred-editable: var(--ck-color-focus-border);
-    --ck-color-widget-type-around-button-icon: var(--main-background-color);
-
-    outline: var(--ck-widget-outline-thickness, 3px) solid var(--ck-color-focus-border);
+/* Chrome selects nothing in a non-editable widget that inherits `user-select: none` from `body`. */
+.include-note-content .ck-content {
+    user-select: text;
 }
 
-/* Hides what a larger box size drew, until the Tiny row replaces it. */
-.include-note[data-box-size="tiny"] > .include-note-wrapper > .include-note-body {
+.include-note.ck-widget_selected {
+    --_include-note-active-outline-color: var(--ck-color-focus-border);
+}
+
+/* The focus is in the content of the embed. */
+.include-note:has(> .include-note-wrapper > .include-note-body.active) {
+    /* The editor can be blurred, where CKEditor colors its selected widgets with these. */
+    --ck-color-widget-blurred-border: var(--ck-color-focus-border);
+    --ck-color-widget-type-around-button-blurred-editable: var(--ck-color-focus-border);
+
+    outline: var(--ck-widget-outline-thickness, 3px) solid
+             var(--_include-note-active-outline-color, var(--input-focus-outline-color));
+}
+
+/* A code block of a read-only text note. */
+:root .include-note.extended-code-block:not(.ck-widget) {
+    outline: none;
+
+    > .include-note-wrapper > .include-note-body.keyboard-focus {
+        outline: var(--ck-widget-outline-thickness, 3px) solid var(--input-focus-outline-color);
+        border-radius: var(--_include-note-content-top-radius)
+                       var(--_include-note-content-top-radius)
+                       var(--_include-note-content-bottom-radius)
+                       var(--_include-note-content-bottom-radius);
+    }
+}
+
+/* Hides what a larger box size drew, until the Compact row replaces it. */
+.include-note[data-box-size="compact"] > .include-note-wrapper
+    > .include-note-body:not(.compact-content) {
     display: none;
 }
 
-.include-note[data-box-size="tiny"] > .include-note-wrapper > .include-note-title-row {
+.include-note[data-box-size="compact"] > .include-note-wrapper > .include-note-title-row {
     user-select: none;
     -webkit-user-select: none;
 }
 
-.include-note[data-hide-title="true"]:not([data-box-size="tiny"], [data-box-size="expandable"]) {
-    > .include-note-wrapper > :is(.include-note-title-row, .include-note-title) {
+.include-note[data-hide-title="true"]:not([data-box-size="expandable"]) {
+    > .include-note-wrapper > :is(.include-note-title-row:not(.title-only), .include-note-title) {
         display: none;
     }
 
@@ -1968,7 +2178,11 @@ pre.code-embed-editor > .cm-editor:not(.cm-focused) {
     height: 100%;
 }
 
-.include-note-content.type-text:fullscreen > .rendered-content:not(.full-content-width) > * {
+.include-note-content.type-text:fullscreen > .rendered-content:not(.full-content-width) > *,
+.include-note-content.type-markdown:fullscreen > .rendered-content:not(.full-content-width)
+    > .markdown-embed > .markdown-embed-content > .note-detail-split
+    > .note-detail-split-preview-col > .note-detail-split-preview
+    > .editable-embed-preview > .markdown-preview > * {
     max-width: var(--preferred-max-content-width);
     margin-inline: auto;
 }
@@ -2024,7 +2238,7 @@ pre.code-embed-editor > .cm-editor:not(.cm-focused) {
 
 /* Keeps the style and layout of hidden tabs, so showing one again needs no full relayout. */
 @supports (content-visibility: hidden) {
-    #center-pane > .split-note-container-widget > .note-split.hidden-ext {
+    #center-pane > .note-splits-host > .split-note-container-widget > .note-split.hidden-ext {
         display: flex !important;
         flex: 0 0 100% !important;
         margin-inline: -100% 0;
@@ -2279,7 +2493,7 @@ pre.code-embed-editor > .cm-editor:not(.cm-focused) {
 }
 
 #launcher-pane .launcher-button {
-    font-size: 150%;
+    font-size: 24px;
     /* Matches the `line-height: 1` boxicons gives an icon-only launcher, so an icon in a child
        span, as in a dropdown launcher, centers the same way. */
     line-height: 1;
@@ -2322,236 +2536,13 @@ pre.code-embed-editor > .cm-editor:not(.cm-focused) {
     background-color: var(--left-pane-background-color);
 }
 
-/* Mobile, phone mode */
-
-#detail-container {
-    max-height: 100%;
-    position: relative;
-}
-
 @media (max-width: 991px) {
-    /* The launcher bar's menus stand in the page's body, in a wrapper with their dropdown's class,
-       outside the bar whose `--launcher-pane-size` the theme sets, so its horizontal size is read
-       where the theme defines it. */
-    body.mobile .tn-dropdown-portal:is(.global-menu, .right-dropdown-widget) > .dropdown-menu.show,
-    body.mobile .dropdown-menu.mobile-bottom-menu.show {
-        --dropdown-bottom: calc(var(--mobile-bottom-offset) + var(--launcher-pane-horiz-size, var(--launcher-pane-size)));
-        position: fixed !important;
-        bottom: var(--dropdown-bottom) !important;
-        top: unset !important;
-        inset-inline-start: 0 !important;
-        inset-inline-end: 0 !important;
-        transform: unset !important;
-        overflow-y: auto;
-        max-height: calc(var(--tn-modal-max-height) - var(--dropdown-bottom));
-    }
-
-    body.mobile .tn-dropdown-portal.right-dropdown-widget > .dropdown-menu.show {
-        border-bottom-left-radius: 0;
-        border-bottom-right-radius: 0;
-    }
-
-    body.mobile .dropdown-menu.mobile-bottom-menu.show {
-        --dropdown-bottom: 0px;
-        padding-bottom: calc(max(var(--menu-padding-size), var(--safe-area-inset-bottom, env(safe-area-inset-bottom)))) !important;
-    }
-
-    #mobile-rest-container {
-        overflow: clip;
-        position: relative;
-    }
-
-    #mobile-rest-container > #mobile-sidebar-wrapper {
-        position: absolute;
-        top: 0;
-        inset-inline-start: 0;
-        height: 100%;
-        width: 100%;
-        transition: transform 250ms ease-in-out;
-        background: var(--main-background-color);
-
-        &:not(.show, .dragging) {
-            visibility: hidden;
-            transition: transform 250ms ease-in-out, visibility 0s 250ms;
-        }
-    }
-
-    #detail-container {
-        position: relative;
-        width: 100%;
-        background: var(--main-background-color);
-        transition: transform 250ms ease-in-out;
-
-        &::before {
-            content: "";
-            position: absolute;
-            inset-block: 0;
-            inset-inline-end: 100%;
-            width: 24px;
-            background: linear-gradient(to left, rgba(0, 0, 0, 0.12), transparent);
-            pointer-events: none;
-            transition: opacity 250ms ease-in-out;
-        }
-    }
-
-    body.mobile-sidebar-open #detail-container::before {
-        opacity: 0;
-    }
-
-    #mobile-rest-container.instant-screen-change {
-        > #mobile-sidebar-wrapper,
-        > #detail-container,
-        > #detail-container::before {
-            transition: none !important;
-        }
-    }
-
-    body[dir="rtl"] #detail-container::before {
-        background: linear-gradient(to right, rgba(0, 0, 0, 0.12), transparent);
-    }
-
     .note-split.empty-note {
         --max-content-width: var(--preferred-max-content-width);
     }
 
     .note-detail-empty {
         margin: 15px;
-    }
-
-    body.mobile #launcher-container {
-        justify-content: space-evenly;
-    }
-
-    body.mobile .modal.show {
-        background-color: var(--mobile-modal-backdrop-color);
-    }
-
-    body.mobile .modal-backdrop {
-        background-color: transparent !important;
-    }
-
-    body.mobile > .tn-dropdown-portal > .tn-dropdown-backdrop,
-    body.mobile .tn-popover-backdrop {
-        background-color: var(--mobile-backdrop-color);
-        opacity: 1;
-    }
-
-    body.mobile .modal-dialog {
-        position: fixed;
-        bottom: 0;
-        inset-inline-start: 0;
-        inset-inline-end: 0;
-        margin: 0 !important;
-        max-height: 85vh;
-        display: flex;
-    }
-
-    body.mobile .modal-dialog.modal-dialog-full-page-on-mobile {
-        width: 100%;
-        height: 100%;
-        max-height: unset;
-        max-width: unset;
-
-        .modal-header {
-            margin-top: var(--safe-area-inset-top, env(safe-area-inset-top));
-        }
-
-        .modal-content {
-            border-radius: 0;
-            border: 0;
-
-            .modal-body {
-                overflow: scroll;
-            }
-        }
-    }
-
-    body.mobile .modal-content {
-        overflow-y: auto;
-        border-radius: var(--bs-modal-border-radius) var(--bs-modal-border-radius) 0 0;
-    }
-
-    body.mobile .modal:not(.options-dialog) .modal-content {
-        padding-left: var(--safe-area-inset-left, env(safe-area-inset-left));
-        padding-right: var(--safe-area-inset-right, env(safe-area-inset-right));
-    }
-
-    body.mobile .modal-footer {
-        padding-top: 12px;
-        padding-bottom: calc(max(var(--safe-area-inset-bottom, env(safe-area-inset-bottom)), 12px));
-    }
-
-    body.mobile .help-dialog kbd {
-        display: inline !important;
-    }
-
-    body.mobile .options-section-card table {
-        word-break: break-all;
-    }
-
-    body.mobile .modal-dialog .dropdown-menu {
-        position: static !important;
-        border: 0 !important;
-        border-radius: 0 !important;
-        font-size: 1rem !important;
-    }
-
-    body.mobile .modal-dialog.modal-dialog-scrollable {
-        height: unset;
-    }
-}
-
-/* Mobile, tablet mode */
-@media (min-width: 992px) {
-    body.mobile #root-widget {
-        flex-direction: column-reverse !important;
-        background-color: var(--launcher-pane-background-color);
-    }
-
-    /* `column-reverse` puts `#mobile-bottom-bar` at the top, so the panes clear the navigation bar
-       instead. The open keyboard covers the navigation bar, as in phone mode. */
-    body.mobile #mobile-bottom-bar {
-        padding-bottom: 0;
-    }
-
-    body.mobile #root-widget:not(.virtual-keyboard-opened) {
-        #mobile-rest-container > #mobile-sidebar-wrapper,
-        #detail-container {
-            padding-bottom: var(--mobile-bottom-offset);
-        }
-    }
-
-    #mobile-sidebar-wrapper {
-        --navigator-backdrop: var(--left-pane-background-color);
-        transform: none !important;
-        background-color: var(--navigator-backdrop) !important;
-    }
-
-    #mobile-rest-container > #mobile-sidebar-wrapper.left-pane-hidden {
-        display: none !important;
-    }
-
-    #mobile-rest-container > #mobile-sidebar-wrapper.left-pane-hidden ~ #detail-container {
-        width: 100%;
-    }
-
-    #mobile-rest-container {
-        background-color: var(--root-background);
-    }
-
-    #detail-container {
-        background: var(--main-background-color);
-    }
-
-    body.mobile {
-        .modal-dialog {
-            margin: var(--bs-modal-margin);
-            max-width: 80%;
-        }
-
-        .modal-content {
-            height: 100%;
-        }
     }
 }
 
@@ -2762,20 +2753,6 @@ body.electron:not(.platform-darwin) .tab-row-container {
     font-size: 18px;
 }
 
-.recent-changes-content li > span:first-child::after {
-    content: " - ";
-}
-
-.recent-changes-content li {
-    border: 1px solid transparent;
-}
-
-.recent-changes-content li:not(.deleted-note):hover {
-    border-color: var(--hover-item-border-color);
-    background: var(--hover-item-background-color);
-    color: var(--hover-item-text-color);
-}
-
 /* Content renderer */
 
 footer.file-footer,
@@ -2933,23 +2910,6 @@ footer.webview-footer button {
     0% { opacity: 0.3; }
     50% { opacity: 1; }
     100% { opacity: 0.3; }
-}
-
-/* Reset on every item, so the nested items of a checked item are not struck through. */
-.ck-content ul.todo-list li {
-    --todo-description-decoration: none;
-    --todo-description-opacity: 1;
-}
-
-.ck-content ul.todo-list li:has(> span.todo-list__label input[type="checkbox"]:checked) {
-    --todo-description-decoration: line-through;
-    --todo-description-opacity: 0.6;
-}
-
-.ck-content ul.todo-list li span.todo-list__label__description {
-    text-decoration: var(--todo-description-decoration);
-    opacity: var(--todo-description-opacity);
-    transition: opacity 200ms ease;
 }
 
 /*

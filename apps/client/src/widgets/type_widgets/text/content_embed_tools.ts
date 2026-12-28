@@ -1,7 +1,8 @@
 import type { EmbedEdge } from "@triliumnext/ckeditor5";
-import type { RefObject } from "preact";
+import { EMBED_HEIGHT_PROPERTY } from "@triliumnext/commons/src/lib/content_embeds.js";
+import { createContext, type RefObject } from "preact";
 import { flushSync } from "preact/compat";
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useContext, useEffect, useRef, useState } from "preact/hooks";
 
 import type { CommandNames } from "../../../components/app_context";
 import type { MenuItem } from "../../../menus/context_menu";
@@ -52,8 +53,18 @@ export interface ContentEmbedToolProvider {
     subscribe(callback: () => void): () => void;
     /** The items that the content adds to the menu of the embed, after Editable. */
     getMenuItems?(): MenuItem<CommandNames>[];
+    /**
+     * The name of the content, such as _Canvas_, that the formatting toolbar of the mobile layout
+     * shows ahead of the tools of the embed. _Embed_ when left out.
+     */
+    toolbarTitle?: string;
     /** The items of the embed toolbar to hide. The menu of the embed still offers them. */
     hiddenToolbarItems?: readonly ContentEmbedToolbarItem[];
+    /**
+     * The items of the embed toolbar to hide while the Editable toggle of the embed is on. The menu
+     * of the embed still offers them.
+     */
+    hiddenToolbarItemsWhileEditable?: readonly ContentEmbedToolbarItem[];
     /**
      * An SVG icon that the box size dropdown of the embed toolbar shows in place of the name of the
      * box size, which its tooltip then names.
@@ -84,6 +95,11 @@ export interface ContentEmbedToolProvider {
  */
 export type ContentEmbedEvent = "fullscreenChangeStart" | "enterFullscreen" | "leaveFullscreen";
 
+/** Whether `element` is in a content box that is shown fullscreen. */
+export function isInFullscreen(element: Element | null) {
+    return !!element && !!document.fullscreenElement?.contains(element);
+}
+
 /** The editor in an embed, as the caret of the text editor around the embed enters it. */
 export interface EmbedCaretTarget {
     /** Focuses the editor with the caret at `edge` of its content, and returns whether it did. */
@@ -94,7 +110,10 @@ const providers = new Map<HTMLElement, ContentEmbedToolProvider>();
 const watchers = new Set<{ container: HTMLElement; callback: () => void }>();
 const caretTargets = new Map<HTMLElement, EmbedCaretTarget>();
 const findTargets = new Map<HTMLElement, FindTarget>();
-const findWatchers = new Set<{ container: HTMLElement; callback: () => void }>();
+const findWatchers = new Set<{
+    container: HTMLElement;
+    callback: (reason: FindChangeReason) => void;
+}>();
 
 /** The event that `revealContentEmbed()` dispatches on the content box of an embed. */
 const FIND_REVEAL_EVENT = "contentEmbedFindReveal";
@@ -171,12 +190,12 @@ export function enterContentEmbed(embed: HTMLElement, edge: EmbedEdge) {
  */
 export function registerEmbedFindTarget(element: HTMLElement, target: FindTarget) {
     findTargets.set(element, target);
-    notifyFindWatchers(element);
-    const stopWatching = target.watchContent?.(() => notifyFindWatchers(element));
+    notifyFindWatchers(element, "targets");
+    const stopWatching = target.watchContent?.(() => notifyFindWatchers(element, "content"));
     return () => {
         stopWatching?.();
         findTargets.delete(element);
-        notifyFindWatchers(element);
+        notifyFindWatchers(element, "targets");
     };
 }
 
@@ -193,11 +212,18 @@ export function getEmbedFindTarget(embed: HTMLElement) {
 }
 
 /**
- * Calls `callback` when the targets that search the embeds inside `container` change, as when the
- * editor of an included note replaces its preview, or when the content they search changes.
- * Stops when the returned function is called.
+ * Why the matches in the embeds changed: a target was added, removed or swapped, as when the
+ * editor of an included note replaces its preview, or the content that a target searches changed.
  */
-export function watchEmbedFindTargets(container: HTMLElement, callback: () => void) {
+export type FindChangeReason = "targets" | "content";
+
+/**
+ * Calls `callback` with the reason when the targets that search the embeds inside `container`
+ * change, or the content they search. Stops when the returned function is called.
+ */
+export function watchEmbedFindTargets(
+    container: HTMLElement, callback: (reason: FindChangeReason) => void
+) {
     const watcher = { container, callback };
     findWatchers.add(watcher);
     return () => {
@@ -237,11 +263,11 @@ export function useContentEmbedFindReveal(contentRef: RefObject<HTMLElement | nu
     return [ isRevealed, setIsRevealed ] as const;
 }
 
-function notifyFindWatchers(element: HTMLElement) {
+function notifyFindWatchers(element: HTMLElement, reason: FindChangeReason) {
     for (const { container, callback } of findWatchers) {
         // An element that left the page can have been in any container.
         if (!element.isConnected || container.contains(element)) {
-            callback();
+            callback(reason);
         }
     }
 }
@@ -263,11 +289,11 @@ export function showContentEmbedFullscreen(element: Element | null) {
 
 /**
  * Whether `embed` can go fullscreen while it has no title row, which holds a button for it: a
- * Medium or Full box with its title hidden. Its content then offers the button.
+ * Resizable or Full box with its title hidden. Its content then offers the button.
  */
 export function needsFullscreenButton(embed: HTMLElement | null | undefined) {
     const { hideTitle, boxSize } = embed?.dataset ?? {};
-    return hideTitle === "true" && (boxSize === "medium" || boxSize === "full");
+    return hideTitle === "true" && (boxSize === "resizable" || boxSize === "full");
 }
 
 /**
@@ -297,6 +323,12 @@ export function useIsContentEmbedEditable(ref: RefObject<HTMLElement | null>) {
     });
 }
 
+/**
+ * The embed that content mounts in, while its box is in the page already. The content then has the
+ * state of the embed in its first render. `null` for content that mounts apart from its box.
+ */
+export const MountedEmbedContext = createContext<HTMLElement | null>(null);
+
 interface EmbedStateOptions<T> {
     /** The value until the content is in the page. */
     initial: T;
@@ -309,13 +341,15 @@ interface EmbedStateOptions<T> {
 
 /**
  * What `read` tells of the embed that contains `ref`, again whenever one of `attributes` changes.
- * Content rendered apart, such as inline source, finds its embed once it joins the page.
+ * Content rendered apart, such as inline source, finds its embed once it joins the page. The text
+ * editor puts the content of an embed that it moves into a new embed element, which is read next.
  */
 function useEmbedState<T>(
     ref: RefObject<HTMLElement | null>,
     { initial, outsideEmbed, attributes, read }: EmbedStateOptions<T>
 ) {
-    const [ value, setValue ] = useState(initial);
+    const mountedEmbed = useContext(MountedEmbedContext);
+    const [ value, setValue ] = useState(() => mountedEmbed ? read(mountedEmbed) : initial);
 
     useEffect(() => {
         const element = ref.current;
@@ -324,7 +358,8 @@ function useEmbedState<T>(
             return;
         }
 
-        let attributeObserver: MutationObserver | undefined;
+        let stopWaiting = () => {};
+        let observer: MutationObserver | undefined;
         const watch = () => {
             const embed = element.closest<HTMLElement>(".include-note");
             if (!embed) {
@@ -332,16 +367,25 @@ function useEmbedState<T>(
                 return;
             }
 
-            const update = () => setValue(read(embed));
-            attributeObserver = new MutationObserver(update);
-            attributeObserver.observe(embed, { attributes: true, attributeFilter: attributes });
+            const update = () => {
+                if (embed.contains(element)) {
+                    setValue(read(embed));
+                    return;
+                }
+                observer?.disconnect();
+                stopWaiting = whenInPage(element, watch);
+            };
+            observer = new MutationObserver(update);
+            observer.observe(embed, {
+                attributes: true, attributeFilter: attributes, childList: true
+            });
             update();
         };
 
-        const stopWaiting = whenInPage(element, watch);
+        stopWaiting = whenInPage(element, watch);
         return () => {
             stopWaiting();
-            attributeObserver?.disconnect();
+            observer?.disconnect();
         };
     }, [ ref ]);
 
@@ -362,6 +406,33 @@ export function useContentEmbedAttribute(
         outsideEmbed: initial,
         attributes: [ name ],
         read: (embed) => embed.getAttribute(name)
+    });
+}
+
+/**
+ * Whether the user is resizing the embed that contains `ref` with its handle: the editor's
+ * `ResizableWidgets` plugin marks the embed `ck-widget_resizing` for the drag.
+ */
+export function useContentEmbedResizing(ref: RefObject<HTMLElement | null>) {
+    return useEmbedState(ref, {
+        initial: false,
+        outsideEmbed: false,
+        attributes: [ "class" ],
+        read: (embed) => embed.classList.contains("ck-widget_resizing")
+    });
+}
+
+/**
+ * The width and the height that the embed that contains `ref` was resized to, as one string that
+ * follows their changes, such as an undo of a resize. `null` until the content is in the embed.
+ */
+export function useContentEmbedSize(ref: RefObject<HTMLElement | null>) {
+    return useEmbedState<string | null>(ref, {
+        initial: null,
+        outsideEmbed: null,
+        attributes: [ "style" ],
+        read: (embed) => [ "--include-note-width", EMBED_HEIGHT_PROPERTY ]
+            .map((name) => embed.style.getPropertyValue(name)).join(" ")
     });
 }
 
@@ -425,7 +496,7 @@ export function useContentEmbedEvent(
  * Calls `callback` once `element` is in the page: at once, or when it joins it. Stops waiting
  * when the returned function is called.
  */
-function whenInPage(element: HTMLElement, callback: () => void) {
+export function whenInPage(element: HTMLElement, callback: () => void) {
     if (element.isConnected) {
         callback();
         return () => {};

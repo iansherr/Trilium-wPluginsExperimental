@@ -1,7 +1,6 @@
 import {
     _getModelData as getModelData, _setModelData as setModelData, ButtonView, type ClassicEditor,
-    CodeBlock, ContextualBalloon, Essentials, LinkEditing, type ModelRootElement, type ModelWriter,
-    Paragraph
+    ContextualBalloon, Essentials, LinkEditing, type ModelRootElement, type ModelWriter, Paragraph
 } from "ckeditor5";
 import { beforeEach, describe, expect, it, type Mock, vi } from "vitest";
 
@@ -11,7 +10,7 @@ import {
 } from "../../test/link-embed-kit.js";
 import InsertMediaPlugin, { COMMAND_NAME, type InsertMediaRequest } from "./insert_media.js";
 
-const PLUGINS = [ Essentials, Paragraph, CodeBlock, LinkEditing, InsertMediaPlugin ];
+const PLUGINS = [ Essentials, Paragraph, LinkEditing, InsertMediaPlugin ];
 const VIDEO_URL = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
 
 describe("InsertMediaPlugin", () => {
@@ -92,7 +91,7 @@ describe("InsertMediaPlugin", () => {
         expect(linkEmbed.fetchMetadata).toHaveBeenCalledExactlyOnceWith(VIDEO_URL);
     });
 
-    it("inserts a video file Medium and an audio file Small, both untitled", async () => {
+    it("inserts a video file Resizable and an audio file Compact, both untitled", async () => {
         const insert = async (url: string, embedType: string) => {
             setModelData(editor.model, "<paragraph>[]</paragraph>");
             linkEmbed.fetchMetadata.mockResolvedValueOnce({ url, embedType, title: "file" });
@@ -103,9 +102,9 @@ describe("InsertMediaPlugin", () => {
 
         // The server reads the type of a file whose address names none.
         expect(await insert("https://example.com/watch/1", "video"))
-            .toEqual([ "video", "medium", true ]);
+            .toEqual([ "video", "resizable", true ]);
         expect(await insert("https://example.com/listen/1", "audio"))
-            .toEqual([ "audio", "small", true ]);
+            .toEqual([ "audio", "compact", true ]);
 
         // The title can still be shown.
         editor.execute("toggleContentEmbedTitle");
@@ -192,7 +191,8 @@ describe("InsertMediaPlugin", () => {
         const command = editor.commands.get(COMMAND_NAME);
         expect(command?.isEnabled).toBe(true);
 
-        setModelData(editor.model, "<codeBlock language=\"plaintext\">foo[]</codeBlock>");
+        setModelData(editor.model,
+            "<contentEmbed noteId=\"n1\"><caption>foo[]</caption></contentEmbed>");
         expect(command?.isEnabled).toBe(false);
     });
 

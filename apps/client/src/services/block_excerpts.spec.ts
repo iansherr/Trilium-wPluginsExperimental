@@ -6,6 +6,8 @@ import {
 } from "./block_excerpts.js";
 
 vi.mock("./i18n.js", () => ({ t: (key: string) => key }));
+// happy-dom's DOM makes DOMPurify drop headings, which a browser keeps.
+vi.mock("dompurify", () => ({ default: { sanitize: (html: string) => html, addHook: () => {} } }));
 
 const CONTENT = "<p data-trilium-block-id=\"a\">First   block\n text</p>"
     + "<ul><li><p data-trilium-block-id=\"b\">Second</p></li></ul>"
@@ -52,6 +54,25 @@ describe("loadBlockReferenceLabel", () => {
         expect(getBlob).toHaveBeenCalledTimes(2);
     });
 
+    it("keeps a newer version cached when the read of an older one fails", async () => {
+        const note = buildNote({ title: "Source", content: CONTENT });
+        const loadBlob = note.getBlob.bind(note);
+        let failOldRead: (error: Error) => void = () => {};
+        vi.spyOn(note, "getBlob")
+            .mockImplementationOnce(() => new Promise((_, reject) => {
+                failOldRead = reject;
+            }))
+            .mockImplementation(loadBlob);
+
+        const oldRead = loadBlockReferenceLabel(note, "a");
+        note.blobId = "newer";
+        expect(await loadBlockReferenceLabel(note, "a")).toEqual(FIRST_LABEL);
+        failOldRead(new Error("gone"));
+
+        expect(await oldRead).toBeNull();
+        expect(getCachedBlockReferenceLabel(note, "a")).toEqual(FIRST_LABEL);
+    });
+
     it("reads nothing of a note that is not text or whose content is protected", async () => {
         const code = buildNote({ title: "Code", type: "code", content: CONTENT });
         const locked = buildNote({ title: "Locked", content: CONTENT });
@@ -59,6 +80,30 @@ describe("loadBlockReferenceLabel", () => {
 
         expect(await loadBlockReferenceLabel(code, "a")).toBeNull();
         expect(await loadBlockReferenceLabel(locked, "a")).toBeNull();
+    });
+
+    it("labels the blocks of a Markdown note, read from the note as it renders", async () => {
+        const note = buildNote({
+            title: "Markdown",
+            type: "code",
+            mime: "text/x-markdown",
+            content: `## Setup <a data-trilium-block-id="h"></a>\n\n`
+                + "`<a data-trilium-block-id=\"x\"></a>` is a marker"
+        });
+
+        expect(await loadBlockReferenceLabel(note, "h"))
+            .toEqual({ text: "Setup", isBroken: false, isHeading: true });
+        expect(await loadBlockReferenceLabel(note, "x"))
+            .toEqual({ text: "block_reference.broken", isBroken: true, isHeading: false });
+    });
+
+    it("labels the blocks of a note without a blob as broken", async () => {
+        const note = buildNote({ title: "Source", content: CONTENT });
+        vi.spyOn(note, "getBlob").mockResolvedValueOnce(null);
+        const broken = { text: "block_reference.broken", isBroken: true, isHeading: false };
+
+        expect(await loadBlockReferenceLabel(note, "a")).toEqual(broken);
+        expect(getCachedBlockReferenceLabel(note, "a")).toEqual(broken);
     });
 
     it("tries again after the content failed to load", async () => {
