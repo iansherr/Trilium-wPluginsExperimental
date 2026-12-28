@@ -1,7 +1,7 @@
 import "../attribute_widgets/attribute_kind.css";
 import "./AttributeList.css";
 
-import { promotedAttributeDefinitionParser } from "@triliumnext/commons";
+import promotedAttributeDefinitionParser from "@triliumnext/commons/src/lib/promoted_attribute_definition_parser.js";
 import clsx from "clsx";
 import { ComponentChildren, createPortal, HTMLAttributes } from "preact";
 import { useContext, useEffect, useRef, useState } from "preact/hooks";
@@ -9,7 +9,10 @@ import { useContext, useEffect, useRef, useState } from "preact/hooks";
 import FAttribute from "../../entities/fattribute";
 import FNote from "../../entities/fnote";
 import contextMenu, { MenuItem } from "../../menus/context_menu";
-import { copyAttributesToClipboard, getHeldAttributes, holdAttributes, mergePastedAttributes, readAttributes, writeAttributes } from "../../services/attribute_clipboard";
+import {
+    copyAttributesToClipboard, getHeldAttributes, holdAttributes, mergePastedAttributes,
+    readAttributes, writeAttributes
+} from "../../services/attribute_clipboard";
 import type { Attribute } from "../../services/attribute_parser";
 import attributes, { isBuiltinAttribute } from "../../services/attributes";
 import dialog from "../../services/dialog";
@@ -19,7 +22,9 @@ import type { SidebarSectionId } from "../../services/in_app_help";
 import server from "../../services/server";
 import toast from "../../services/toast";
 import { getErrorMessage, isMobile } from "../../services/utils";
-import { AttributeDetail, AttributeDetailOpts, AttributeForm, AttrType, DEFINITION_TYPES, getAttrType } from "../attribute_widgets/attribute_detail";
+import {
+    AttributeDetail, AttributeDetailOpts, AttributeForm, AttrType, DEFINITION_TYPES, getAttrType
+} from "../attribute_widgets/attribute_detail";
 import { attributeKindIcon, RELATION_DEFINITION_TYPE } from "../attribute_widgets/attribute_types";
 import { ColorChip, renderLabelValue } from "../attribute_widgets/label_value_display";
 import ActionButton from "../react/ActionButton";
@@ -27,9 +32,12 @@ import SimpleBadge from "../react/Badge";
 import Dropdown from "../react/Dropdown";
 import FormCheckbox from "../react/FormCheckbox";
 import { FormDropdownDivider, FormListHeader, FormListItem } from "../react/FormList";
-import { useActiveNoteContext, useTriliumEvent } from "../react/hooks";
+import { useTriliumEvent } from "../react/hooks/events";
+import { useActiveNoteContext } from "../react/hooks/tree";
 import Icon from "../react/Icon";
-import { DetailPane, MasterPane, useMasterDetail, useMasterDetailPage } from "../react/master_detail";
+import {
+    DetailPane, MasterPane, useMasterDetail, useMasterDetailPage
+} from "../react/master_detail";
 import NoItems from "../react/NoItems";
 import NoteLink from "../react/NoteLink";
 import { ParentComponent } from "../react/react_utils";
@@ -930,10 +938,11 @@ interface AttributeSectionProps {
 }
 
 /**
- * One card: a collapsible {@link RightPanelWidget} on desktop, and an {@link OptionsSection} on a
- * phone, which matches the settings pages.
+ * One card: a collapsible {@link RightPanelWidget} in the right pane (desktop and tablet), and an
+ * {@link OptionsSection} in the phone's note panel, which matches the settings pages.
  */
 function AttributeSection({ id, title, count, children, buttons, grow }: AttributeSectionProps) {
+    const { isMasterDetail } = useMasterDetail();
     const heading = (
         <>
             {title}
@@ -941,7 +950,7 @@ function AttributeSection({ id, title, count, children, buttons, grow }: Attribu
         </>
     );
 
-    if (IS_MOBILE) {
+    if (isMasterDetail) {
         // On a phone the id is a class, since `OptionsSection` has no id.
         return (
             <OptionsSection className={id} title={heading} actions={buttons}>
@@ -1002,17 +1011,18 @@ interface AttributeRowListProps {
  */
 function AttributeRowList({ rows, note, activeAttribute, valueEditor, selection, selecting, readOnly, locked, alignValuesEnd, onOpen, onSelect, onShowMenu, onEditValue, onDelete }: AttributeRowListProps) {
     const canChange = !readOnly && !locked;
+    const { isMasterDetail } = useMasterDetail();
 
     function renderRows(group: AttributeEntry[]) {
         return (
-            // The rows are menu items on a phone (see AttributeRow), and the theme dresses a menu item
+            // The rows are menu items in the phone's note panel (see AttributeRow), and the theme dresses a menu item
             // through the menu around it — so the list stands in as that menu, the way the other lists
             // of menu items outside a dropdown do (`dropdown-menu static show`, as in the code-note
             // switcher). Static: it opens nowhere and is positioned by nothing.
             <ul class={clsx(
                 "attribute-rows",
                 alignValuesEnd && "align-values-end",
-                IS_MOBILE && "dropdown-menu tn-dropdown-menu static show"
+                isMasterDetail && "dropdown-menu tn-dropdown-menu static show"
             )}>
                 {group.map(({ attribute, isOwned, isSystem }, index) => (
                     <AttributeRow
@@ -1089,6 +1099,7 @@ interface AttributeRowProps {
 
 function AttributeRow({ attribute, note, active, valueEditor, isSystem, selected, selecting, showOwner, onOpen, onSelect, onShowMenu, onEditValue, onDelete }: AttributeRowProps) {
     const rowRef = useRef<HTMLLIElement>(null);
+    const { isMasterDetail } = useMasterDetail();
     // Set by a press held long enough to pick the row out, and read by the press's own release, which
     // would otherwise open the form behind the selection it just made.
     const heldDown = useRef(false);
@@ -1249,9 +1260,9 @@ function AttributeRow({ attribute, note, active, valueEditor, isSystem, selected
     return (
         <li
             ref={rowRef}
-            // On a phone the row is dressed as a menu item, as the rest of what the note's menu leads
-            // to is (see the note attributes modal).
-            class={clsx(rowClass, IS_MOBILE && "dropdown-item")}
+            // In the phone's note panel the row is dressed as a menu item, as the rest of what the
+            // note's menu leads to is.
+            class={clsx(rowClass, isMasterDetail && "dropdown-item")}
             onClickCapture={selectsWholeRow ? selectFromRow : undefined}
             onClick={open}
             // A phone raises `contextmenu` on a long press, which selects the row instead.

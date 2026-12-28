@@ -9,7 +9,7 @@ To create a link without a custom text:
     *   _Display as_ inserts the address as _Text_, or as one of the <a class="reference-link" href="../Link%20Previews.md">Link Previews</a>: _Icon & text_, _Card_ or, for a YouTube video or the address of an audio or video file, _Embed_.
     *   Press <kbd>Enter</kbd> or _Insert link_ to confirm.
 *   Alternatively, use <a class="reference-link" href="../Slash%20Commands.md">Slash Commands</a> and choose _Link to a web page_, which opens the same dialog. _Link to a web page (with icon)_ and _Link to a web page (as a card)_ open it with that display already picked.
-*   A simpler way is to paste the raw link and press space to turn it automatically into a link.
+*   A simpler way is to paste the raw link and press space or <kbd>Enter</kbd> to turn it automatically into a link. Besides web addresses, this works for links with any scheme Trilium allows, such as `gemini://`, `obsidian://`, `zotero://`, `mailto:` or `tel:`.
 *   The <span class="tn-icon cke cke-trilium"></span> button and <kbd>Ctrl</kbd>+<kbd>L</kbd> of <a class="reference-link" href="Internal%20(reference)%20links.md">Internal (reference) links</a> open the same dialog on _Note_. Select _Web page_ at the top of the dialog to create an external link from there.
 
 An address without a scheme, such as `example.com`, gets `https://`. The dialog does not insert an address that is not a valid URL, or a `javascript:`, `vbscript:` or `data:` link, since those can run code, and shows the reason under the address field. A URL pasted into the _Note_ field, or picked from its search, switches the dialog to _Web page_. The dialog also opens on _Web page_ when the selected text is a URL.
@@ -28,4 +28,4 @@ Once a link is inserted:
 *   The same menu has _Open link_, _Edit link_ and _Copy address (URL)_, and _Display as_, which turns the link into one of the <a class="reference-link" href="../Link%20Previews.md">Link Previews</a>, as does the _Display_ menu of the popup.
 *   Right-clicking a link opens the same menu.
 
-To follow an external link, double-click it, which opens it in a new tab or window, or right-click it in a note being edited and choose _Open link_.
+To follow an external link in a note being edited, <kbd>Ctrl</kbd>+click or double-click it, which opens it in a new tab or window, place the cursor in it and press <kbd>Alt</kbd>+<kbd>Enter</kbd>, or right-click it and choose _Open link_. On a touch device, touch and hold the link, then choose _Open link_. A link in an [included note](../Include%20Note.md) that is not _Editable_ opens on a click, as in a read-only note.

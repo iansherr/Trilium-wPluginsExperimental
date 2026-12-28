@@ -8,7 +8,7 @@ export default function buildHiddenSubtreeTemplates() {
         value: "false"
     };
 
-    const templates: HiddenSubtreeItem = {
+    const templates: HiddenSubtreeItem & { children: HiddenSubtreeItem[] } = {
         id: "_templates",
         title: t("hidden_subtree_templates.built-in-templates"),
         type: "book",
@@ -381,13 +381,38 @@ export default function buildHiddenSubtreeTemplates() {
                         type: "label"
                     }
                 ]
+            },
+            {
+                id: "_template_tasks",
+                type: "book",
+                title: t("hidden_subtree_templates.tasks"),
+                icon: "bx bx-task",
+                attributes: [
+                    {
+                        name: "template",
+                        type: "label"
+                    },
+                    {
+                        name: "collection",
+                        type: "label"
+                    },
+                    {
+                        name: "viewType",
+                        type: "label",
+                        value: "tasks"
+                    },
+                    {
+                        name: "beta",
+                        type: "label"
+                    }
+                ]
             }
         ]
     };
 
     // Enforce attributes.
     templates.enforceAttributes = true;
-    for (const template of templates.children ?? []) {
+    for (const template of templates.children) {
         template.enforceAttributes = true;
     }
 

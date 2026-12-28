@@ -1,18 +1,22 @@
 import {
     Alignment,
     BlockQuote,
+    Bookmark,
     BookmarkUI,
     type ClassicEditor,
     type Editor,
     Essentials,
     _getModelData as getModelData,
     Heading,
+    HorizontalLine,
     Image,
     ImageUpload,
     keyCodes,
+    List,
     MentionEditing,
     Paragraph,
-    _setModelData as setModelData
+    _setModelData as setModelData,
+    Table
 } from "ckeditor5";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -25,9 +29,6 @@ import InsertDateTimePlugin, { COMMAND_NAME as INSERT_DATE_TIME_COMMAND, DATE_TI
 import { COMMAND_NAME as INTERNAL_LINK_COMMAND } from "../internallink.js";
 import { COMMAND_NAME as MARKDOWN_IMPORT_COMMAND } from "../markdownimport.js";
 import MathUI from "../math/math_ui.js";
-import {
-    INSERT_EXTENDED_CODE_BLOCK_COMMAND
-} from "../content_embed/extended_code_block.js";
 import { INSERT_INLINE_EMBED_COMMAND } from "../content_embed/inline_source.js";
 import { BUTTON_ICON_SIZE, createLayoutFigure } from "../multicolumn/multicolumn_ui.js";
 import TriliumSnippets from "../snippets/snippets.js";
@@ -114,6 +115,18 @@ describe("matchSlashCommands", () => {
         expect(matchSlashCommands(definitions, "line").map((d) => d.id)).toEqual([ "toc" ]);
     });
 
+    it("ranks an exact title or alias match above every prefix match", () => {
+        const entries: SlashCommandDefinition[] = [
+            { id: "layout", title: "2 columns layout", icon: "" },
+            { id: "heading", title: "Heading 2", icon: "", aliases: [ "2" ] },
+            { id: "code", title: "Code", icon: "" },
+            { id: "codeBlock", title: "Code block", icon: "" }
+        ];
+
+        expect(matchSlashCommands(entries, "2").map((d) => d.id)).toEqual([ "heading", "layout" ]);
+        expect(matchSlashCommands(entries.slice().reverse(), "code").map((d) => d.id)).toEqual([ "code", "codeBlock" ]);
+    });
+
     it("matches case-insensitively and ignores surrounding whitespace", () => {
         expect(matchSlashCommands(definitions, "  BLOCK ").map((d) => d.id)).toEqual([ "quote", "codeBlock" ]);
     });
@@ -185,7 +198,7 @@ describe("TriliumSlashCommands", () => {
     });
 
     it("registers no feed for a host that gives it no list", async () => {
-        editor = await createTestEditor([ Essentials, Paragraph, MentionEditing, TriliumMentionUI, TriliumSlashCommands ]);
+        editor = await createTestEditor([ Essentials, Paragraph, BlockQuote, MentionEditing, TriliumMentionUI, TriliumSlashCommands ]);
         expect(slashFeed()).toBeUndefined();
         // The catalog is still there to be searched.
         expect(paletteIds("")).not.toEqual([]);
@@ -198,6 +211,16 @@ describe("TriliumSlashCommands", () => {
             // Trilium reserves heading1 for the note title, so it is absent from the options.
             expect(defaults.slice(0, 3)).toEqual([ "paragraph", "heading2", "heading3" ]);
             expect(defaults).not.toContain("heading1");
+        });
+
+        it("offers the heading for a bare level number, ahead of the layout with that many columns", () => {
+            const entries = [ ...buildDefaultSlashCommands(editor), ...buildTriliumSlashCommands(editor) ];
+
+            for (const level of [ "2", "3" ]) {
+                const ids = matchSlashCommands(entries, level).map((definition) => definition.id);
+                expect(ids[0]).toBe(`heading${level}`);
+                expect(ids).toContain(`multicolumn-layout-${level}`);
+            }
         });
 
         // The configured titles are English message ids, and CKEditor's own catalogs translate them
@@ -234,8 +257,9 @@ describe("TriliumSlashCommands", () => {
             expect(ids).not.toContain("codeBlock");
             expect(ids.filter((id) => id.startsWith("heading"))).toEqual([]);
 
-            // Trilium's own execute-only entries have no command to gate them, so they stay.
-            expect(ids).toContain("align-left");
+            // Trilium's own entries are gated on what they run as well: no alignment, admonition,
+            // math or anchor without its plugin.
+            expect(ids).toEqual([ "blockQuote" ]);
         });
 
         it("uses a generic icon for a heading level outside h1-h6", async () => {
@@ -294,12 +318,41 @@ describe("TriliumSlashCommands", () => {
             expect(isSlashCommandEnabled(editor, definition)).toBe(true);
         });
 
+        it("marks each entry by whether it inserts, wraps or transforms content", () => {
+            const entries = [ ...buildDefaultSlashCommands(editor), ...buildTriliumSlashCommands(editor) ];
+            const flagged = (flag: "willInsert" | "willWrap" | "willTransform") =>
+                entries.filter((definition) => definition[flag]).map((definition) => definition.id);
+
+            expect(flagged("willWrap")).toEqual([
+                "heading2", "heading3", "blockQuote", "codeBlock",
+                "bulletedList", "numberedList", "todoList",
+                "note", "tip", "important", "caution", "warning",
+                "collapsible", "tabs", "multicolumn-layout-2", "multicolumn-layout-3",
+                "multicolumn-layout-4", "aside"
+            ]);
+            expect(flagged("willTransform")).toEqual([
+                "paragraph", "indent", "outdent",
+                "align-left", "align-center", "align-right", "align-justify", "ai-assistant"
+            ]);
+            expect(flagged("willInsert")).toEqual(expect.arrayContaining([
+                "insertTable", "ai-assistant", "collapsible", "tabs", "multicolumn-layout-2"
+            ]));
+            expect(entries.filter((definition) =>
+                !definition.willInsert && !definition.willWrap && !definition.willTransform
+            )).toEqual([]);
+        });
+
         it("orders the catalog as CKEditor's own entries, then Trilium's, then the snippets", async () => {
+            // The editor loads alignment and bookmarks, which Trilium's entries need to be offered.
+            await editor.destroy();
+            editor = await createTestEditor(
+                [ Essentials, Paragraph, Heading, BlockQuote, Alignment, Bookmark, MentionEditing, TriliumMentionUI, TriliumSlashCommands ],
+                { heading: { options: HEADING_OPTIONS }, slashCommand: { list: createStubList } }
+            );
+            setModelData(editor.model, "<paragraph>[]</paragraph>");
             const ids = paletteIds("");
 
-            // The heading entries lead the defaults; Trilium's own group follows them. Only
-            // execute-only entries are compared, since anything naming a command whose plugin this
-            // editor does not load is filtered out before ordering matters.
+            // The heading entries lead the defaults; Trilium's own group follows them.
             expect(ids[0]).toBe("paragraph");
             expect(ids.indexOf("blockQuote")).toBeLessThan(ids.indexOf("align-left"));
             expect(ids.indexOf("align-left")).toBeLessThan(ids.indexOf("anchor"));
@@ -422,6 +475,8 @@ describe("TriliumSlashCommands", () => {
 
             const ids = paletteIds("");
             expect(ids.slice(-2)).toEqual([ "snippet-0", "snippet-1" ]);
+            const snippets = editor.plugins.get(TriliumSlashCommands).search("").slice(-2);
+            expect(snippets.map((definition) => definition.willInsert)).toEqual([ true, true ]);
 
             expect(paletteTitles("greet")).toEqual([ "Greeting" ]);
 
@@ -522,6 +577,24 @@ describe("TriliumSlashCommands", () => {
             expect(getModelData(editor.model, { withoutSelection: true })).toContain("<heading2>");
         });
 
+        it("runs an entry picked outside the palette, unless it does not apply there", () => {
+            const palette = editor.plugins.get(TriliumSlashCommands);
+            const blockQuote = palette.search("quote")
+                .find((definition) => definition.id === "blockQuote");
+            if (!blockQuote) {
+                throw new Error("the palette should offer the block quote entry");
+            }
+
+            editor.commands.get("blockQuote")?.forceDisabled("spec");
+            palette.run(blockQuote);
+            expect(getModelData(editor.model)).toBe("<paragraph>[]</paragraph>");
+
+            editor.commands.get("blockQuote")?.clearForceDisabled("spec");
+            palette.run(blockQuote);
+            expect(getModelData(editor.model))
+                .toBe("<blockQuote><paragraph>[]</paragraph></blockQuote>");
+        });
+
         it("keeps the trigger text when the selected command goes disabled before Enter", async () => {
             type("/quo");
             await settle();
@@ -541,6 +614,97 @@ describe("TriliumSlashCommands", () => {
             const data = getModelData(editor.model, { withoutSelection: true });
             expect(data).not.toContain("<blockQuote>");
             expect(data).toContain("quo");
+        });
+    });
+
+    describe("inserting beside a block", () => {
+        const WITH_LINE_SELECTED = "<paragraph>a</paragraph>[<horizontalLine></horizontalLine>]";
+
+        beforeEach(async () => {
+            editor = await createTestEditor([
+                Essentials, Paragraph, Heading, BlockQuote, HorizontalLine, List, Table,
+                MentionEditing, TriliumMentionUI, TriliumSlashCommands
+            ], { heading: { options: HEADING_OPTIONS }, slashCommand: { list: createStubList } });
+        });
+
+        /** The palette's entry `id`, wherever the selection is. */
+        function entry(id: string) {
+            const definition = editor.plugins.get(TriliumSlashCommands).listAll()
+                .find((candidate) => candidate.id === id);
+            if (!definition) {
+                throw new Error(`the palette should have the ${id} entry`);
+            }
+            return definition;
+        }
+
+        /** The element at `path` from the root. */
+        function elementAt(...path: number[]) {
+            const node = editor.model.document.getRoot()?.getNodeByPath(path);
+            if (!node?.is("element")) {
+                throw new Error(`the root should have an element at ${path.join(",")}`);
+            }
+            return node;
+        }
+
+        it("lists the entries disabled at the selection, but none without a command", () => {
+            setModelData(editor.model, "<paragraph>[]a</paragraph>");
+            editor.commands.get("blockQuote")?.forceDisabled("spec");
+            const ids = editor.plugins.get(TriliumSlashCommands).listAll()
+                .map((definition) => definition.id);
+
+            expect(paletteIds("")).not.toContain("blockQuote");
+            expect(ids).toEqual(expect.arrayContaining([ "blockQuote", "horizontalLine" ]));
+            expect(ids).not.toContain("codeBlock");
+            expect(ids).not.toContain("math");
+        });
+
+        it("runs an entry in a new paragraph before or after a block, undone in one step", () => {
+            setModelData(editor.model, WITH_LINE_SELECTED);
+            const palette = editor.plugins.get(TriliumSlashCommands);
+            const scroll = vi.spyOn(editor.editing.view, "scrollToTheSelection");
+
+            palette.runBeside(entry("heading2"), elementAt(1), "after");
+            expect(getModelData(editor.model)).toBe(
+                "<paragraph>a</paragraph><horizontalLine></horizontalLine><heading2>[]</heading2>");
+            expect(scroll).toHaveBeenCalledOnce();
+
+            editor.execute("undo");
+            expect(getModelData(editor.model, { withoutSelection: true }))
+                .toBe("<paragraph>a</paragraph><horizontalLine></horizontalLine>");
+
+            palette.runBeside(entry("blockQuote"), elementAt(0), "before");
+            expect(getModelData(editor.model))
+                .toBe("<blockQuote><paragraph>[]</paragraph></blockQuote><paragraph>a</paragraph>"
+                    + "<horizontalLine></horizontalLine>");
+        });
+
+        it("inserts nothing beside a list item, or where the schema allows no paragraph", () => {
+            const data = "<paragraph listIndent=\"0\" listItemId=\"a\" listType=\"bulleted\">"
+                + "[]a</paragraph><table><tableRow><tableCell><paragraph>b</paragraph></tableCell>"
+                + "</tableRow></table>";
+            setModelData(editor.model, data);
+            const palette = editor.plugins.get(TriliumSlashCommands);
+            const listItem = elementAt(0);
+            const cell = elementAt(1, 0, 0);
+
+            expect(palette.canInsertBeside(listItem, "before")).toBe(false);
+            expect(palette.canInsertBeside(cell, "after")).toBe(false);
+            expect(palette.canInsertBeside(elementAt(1), "after")).toBe(true);
+            palette.runBeside(entry("heading2"), listItem, "after");
+            palette.runBeside(entry("heading2"), cell, "after");
+            expect(getModelData(editor.model)).toBe(data);
+        });
+
+        it("runs nothing where the model allows no edit", () => {
+            setModelData(editor.model, "<paragraph>[]a</paragraph>");
+            editor.model.on("canEditAt", (evt) => {
+                evt.return = false;
+                evt.stop();
+            }, { priority: "highest" });
+
+            const palette = editor.plugins.get(TriliumSlashCommands);
+            palette.runBeside(entry("heading2"), elementAt(0), "after");
+            expect(getModelData(editor.model)).toBe("<paragraph>[]a</paragraph>");
         });
     });
 
@@ -585,9 +749,19 @@ describe("buildTriliumSlashCommands", () => {
         return found;
     }
 
+    it("offers the page break first for /page, and a child note for a new page", () => {
+        const catalog = buildTriliumSlashCommands(editor);
+        const ids = (query: string) => matchSlashCommands(catalog, query).map((entry) => entry.id);
+        expect(ids("page")[0]).toBe("page-break");
+        expect(ids("page")).toContain("child-note");
+        expect(ids("new page")[0]).toBe("child-note");
+        expect(ids("subpage")[0]).toBe("child-note");
+    });
+
     // One case per entry rather than a test each: the shape is identical, only the data differs.
     it.each([
         [ "collapsible", "Collapsible block", "collapsible" ],
+        [ "aside", "Aside", "insertAside" ],
         [ "footnote", "Footnote", "InsertFootnote" ],
         [ "web-link", "Link to a web page", INTERNAL_LINK_COMMAND ],
         [ "web-link-icon", "Link to a web page (with icon)", INTERNAL_LINK_COMMAND ],
@@ -606,8 +780,7 @@ describe("buildTriliumSlashCommands", () => {
         [ "bulletedList", "Bulleted list", "bulletedList" ],
         [ "numberedList", "Numbered list", "numberedList" ],
         [ "todoList", "To-do list", "todoList" ],
-        [ "mermaid", "Mermaid diagram", INSERT_INLINE_EMBED_COMMAND ],
-        [ "extended-code-block", "Extended code block", INSERT_EXTENDED_CODE_BLOCK_COMMAND ]
+        [ "mermaid", "Mermaid diagram", INSERT_INLINE_EMBED_COMMAND ]
     ])("defines %s, running its command with an icon and a description", (id, title, commandName) => {
         const entry = definition(id);
 
@@ -656,22 +829,12 @@ describe("buildTriliumSlashCommands", () => {
                 name: "Canvas.excalidraw", type: "application/vnd.excalidraw+json"
             }) ],
             asEmbed: true,
-            boxSize: "medium",
+            boxSize: "resizable",
             hideTitle: true,
             editable: true,
             quiet: true,
             focusEmbed: true
         });
-        expect(focus).toHaveBeenCalled();
-    });
-
-    it("inserts an extended code block as its button does, and returns the focus", () => {
-        const execute = vi.spyOn(editor, "execute").mockReturnValue(undefined);
-        const focus = vi.spyOn(editor.editing.view, "focus");
-
-        definition("extended-code-block").execute?.(editor);
-
-        expect(execute).toHaveBeenCalledExactlyOnceWith(INSERT_EXTENDED_CODE_BLOCK_COMMAND);
         expect(focus).toHaveBeenCalled();
     });
 
@@ -733,6 +896,7 @@ describe("buildTriliumSlashCommands", () => {
             expect(entry.description).toBe("2026-09-25 10:30");
             expect(entry.commandName).toBe(INSERT_DATE_TIME_COMMAND);
             expect(entry.icon).toContain("<svg");
+            expect(entry.willInsert).toBe(true);
         });
 
         it("offers each preset titled with its output, inserting in that format", () => {
@@ -745,6 +909,7 @@ describe("buildTriliumSlashCommands", () => {
 
             for (const [ index, entry ] of presets.entries()) {
                 expect(entry.commandName).toBe(INSERT_DATE_TIME_COMMAND);
+                expect(entry.willInsert).toBe(true);
                 entry.execute?.(fake);
                 expect(executeSpy).toHaveBeenLastCalledWith(INSERT_DATE_TIME_COMMAND, { format: DATE_TIME_PRESETS[index].format });
             }
@@ -834,6 +999,15 @@ describe("buildTriliumSlashCommands", () => {
         expect(matchSlashCommands(definitions, "3")[0]?.id).toBe("multicolumn-layout-3");
     });
 
+    it("finds the aside first by the names of a box beside the text", () => {
+        const definitions = buildTriliumSlashCommands(editor);
+
+        const queries = [ "aside", "sidebar", "side note", "margin note", "text box", "float" ];
+        for (const query of queries) {
+            expect(matchSlashCommands(definitions, query)[0]?.id, query).toBe("aside");
+        }
+    });
+
     it("lists the link entries first for /link, and finds each by the words people type", () => {
         const definitions = buildTriliumSlashCommands(editor);
         const ids = (query: string) => matchSlashCommands(definitions, query)
@@ -917,6 +1091,7 @@ describe("buildTriliumSlashCommands", () => {
         expect(sample.title).toBe("Mermaid diagram: Flowchart");
         expect(sample.description).toBe("Insert a \"Flowchart\" Mermaid diagram template");
         expect(sample.aliases).toContain("Flowchart");
+        expect(sample.willInsert).toBe(true);
 
         sample.execute?.(editor);
         expect(execute).toHaveBeenCalledWith(
@@ -989,6 +1164,7 @@ describe("buildTriliumSlashCommands", () => {
                 { id: "ai-makeShorter", title: "AI: Make shorter", description: "Applies to the current paragraph." },
                 { id: "ai-german", title: "AI: Translate to German", description: "Applies to the current paragraph." }
             ]);
+            expect(aiEntries().map((entry) => entry.willTransform)).toEqual([ true, true, true ]);
         });
 
         it("answers to /ai through the prefix, and to its group's name through an alias", () => {

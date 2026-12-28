@@ -1,19 +1,21 @@
+import { encodeBlockParameter } from "@triliumnext/commons/src/lib/block_reference.js";
+
 import appContext from "../components/app_context.js";
 import type FAttachment from "../entities/fattachment.js";
 import type FNote from "../entities/fnote.js";
-import attributeRenderer from "./attribute_renderer.js";
-import { revealHighlightedBlocks } from "./block_reference.js";
-import contentRenderer from "./content_renderer.js";
+import { onContextMenuShow } from "../menus/context_menu.js";
+import { loadBootstrap } from "../widgets/react/hooks/tooltip.js";
 import froca from "./froca.js";
 import { t } from "./i18n.js";
-import linkService from "./link.js";
-import { sanitizeNoteContentHtml } from "./sanitize_content.js";
+import linkService, { type BlockJump } from "./link.js";
 import treeService from "./tree.js";
 import utils from "./utils.js";
 
 // Track all elements that open tooltips
 let openTooltipElements: JQuery<HTMLElement>[] = [];
 let dismissTimer: ReturnType<typeof setTimeout>;
+
+onContextMenuShow(dismissAllTooltips);
 
 function setupGlobalTooltip() {
     $(document).on("pointerenter", "a:not(.no-tooltip-preview)", mouseEnterHandler);
@@ -102,6 +104,9 @@ export async function mouseEnterHandler<T>(this: HTMLElement, e: JQuery.Triggere
 
     let renderPromise;
     let note: FNote | null = null;
+    const blockJump = viewScope?.block
+        ? linkService.getBlockJump($link, noteId, viewScope.block)
+        : null;
     // In-page anchors and footnotes are always bare `#fragment` references; a `?` means this is a
     // note link carrying view params (e.g. the calendar's `#<noteId>?popup`), which must render a
     // note tooltip rather than being fed into a jQuery selector (the `?` is an invalid selector).
@@ -123,11 +128,15 @@ export async function mouseEnterHandler<T>(this: HTMLElement, e: JQuery.Triggere
         // Default route: a live note. A missing note (deleted/erased) renders the "note has been
         // deleted" placeholder — content previews of deleted notes are opt-in via `data-note-deleted`.
         note = await froca.getNote(noteId);
-        renderPromise = renderTooltip(note, detail, viewScope?.block);
+        renderPromise = renderTooltip(note, detail, viewScope?.block, blockJump);
     }
 
-    const [content] = await Promise.all([
+    const [ content, { sanitizeNoteContentHtml }, blockReference ] = await Promise.all([
         renderPromise,
+        import("./sanitize_content.js"),
+        viewScope?.block ? import("./block_reference.js") : undefined,
+        // The preview is a tooltip of Bootstrap's jQuery plugin, which Bootstrap installs as it loads.
+        loadBootstrap(),
         // to reduce flicker due to accidental mouseover, cursor must stay for a bit over the link for tooltip to appear
         new Promise((res) => setTimeout(res, 500))
     ]);
@@ -176,9 +185,16 @@ export async function mouseEnterHandler<T>(this: HTMLElement, e: JQuery.Triggere
         openTooltipElements.push($link);
 
         const tooltipContent = $(`.${linkId} .note-tooltip-content`).get(0);
-        if (viewScope?.block && tooltipContent) {
-            revealHighlightedBlocks(tooltipContent);
+        if (blockReference && tooltipContent) {
+            blockReference.revealHighlightedBlocks(tooltipContent);
         }
+
+        $(`.${linkId} .jump-to-blocks-button`).on("click", (e) => {
+            // Stopped, as `goToLink()` would also open the note at the blocks.
+            e.preventDefault();
+            e.stopPropagation();
+            blockJump?.show();
+        });
 
         // Dismiss the tooltip immediately if a link was clicked inside the tooltip.
         $(`.${tooltipClass} a`).on("click", (e) => {
@@ -211,11 +227,14 @@ export async function mouseEnterHandler<T>(this: HTMLElement, e: JQuery.Triggere
  *               attribute), shown under the title. Absent on the vast majority of links, which say
  *               nothing beyond the note itself.
  * @param block the blocks of the note to highlight, a `block` link parameter.
+ * @param jump the jump to `block` when the link is in the note it points to, which the button of
+ *             the tooltip makes in place of opening the note in a popup.
  */
 export async function renderTooltip(
     entity: FNote | FAttachment | null,
     detail?: string,
-    block?: string
+    block?: string,
+    jump?: BlockJump | null
 ) {
     const attachment = entity && "attachmentId" in entity ? entity : null;
     const note = attachment ? attachment.getNote() : entity as FNote | null;
@@ -242,8 +261,10 @@ export async function renderTooltip(
     // An attachment has no attributes, and those of its note describe the note.
     const $renderedAttributes = attachment
         ? null
-        : (await attributeRenderer.renderNormalAttributes(note)).$renderedAttributes;
+        : (await (await import("./attribute_renderer.js")).default.renderNormalAttributes(note)).$renderedAttributes;
 
+    // Loaded with the first tooltip: the content renderer imports the renderers of every note type.
+    const { default: contentRenderer } = await import("./content_renderer.js");
     const { $renderedContent } = await contentRenderer.getRenderedContent(entity, {
         tooltip: true,
         trim: true,
@@ -260,7 +281,9 @@ export async function renderTooltip(
     if (isDeleted) {
         // Plain, unlinked title — there is no live note to navigate to.
         content = `<h5 class="${titleClasses.join(" ")}">${utils.escapeHtml(note.title)}</h5>`;
+    /* v8 ignore start -- a note that is not deleted has a path, or the guard above returned */
     } else if (bestNotePath) {
+    /* v8 ignore stop */
         const noteTitleWithPathAsSuffix = await treeService.getNoteTitleWithPathAsSuffix(
             bestNotePath,
             attachment?.title
@@ -289,8 +312,16 @@ export async function renderTooltip(
         content += $renderedContent[0].outerHTML;
     }
 
-    // The quick-edit (popup) button opens the live editor, which doesn't apply to a deleted note.
-    if (!isDeleted) {
+    if (jump && block) {
+        const title = t(jump.isHeading
+            ? "note_tooltip.jump-to-heading"
+            : "note_tooltip.jump-to-block");
+        content += `<a class="open-popup-button jump-to-blocks-button" title="${title}"`
+            + ` href="${href}?block=${encodeBlockParameter(block)}">`
+            + `<span class="bx bx-up-arrow" /></a>`;
+    } else if (!isDeleted) {
+        // The quick-edit (popup) button opens the live editor, which doesn't apply to a deleted
+        // note.
         const popupHref = attachment ? `${href}&popup` : `${href}?popup`;
         const quickEdit = t("note_tooltip.quick-edit");
         content += `<a class="open-popup-button" title="${quickEdit}" href="${popupHref}">`

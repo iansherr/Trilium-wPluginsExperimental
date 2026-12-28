@@ -20,7 +20,7 @@ import Dropdown from "../../react/Dropdown";
 import FormSelect from "../../react/FormSelect";
 import FormTextBox from "../../react/FormTextBox";
 import { FormListItem } from "../../react/FormList";
-import { useTriliumEvent } from "../../react/hooks";
+import { useTriliumEvent } from "../../react/hooks/events";
 import NoItems from "../../react/NoItems";
 import OptionsPageHeader from "./components/OptionsPageHeader";
 import OptionsRow, { OptionsRowWithButton, OptionsRowWithToggle } from "./components/OptionsRow";

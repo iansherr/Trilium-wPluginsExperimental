@@ -29,6 +29,7 @@ import "@triliumnext/ckeditor5/src/theme/ck-content.css";
 import "@triliumnext/ckeditor5/src/theme/scrollable_bar.css";
 import "@triliumnext/ckeditor5/src/theme/tabs.css";
 import "@triliumnext/ckeditor5/src/theme/multicolumn.css";
+import "@triliumnext/ckeditor5/src/theme/aside.css";
 import "@triliumnext/ckeditor5/src/theme/collapsible_blocks.css";
 import "@triliumnext/ckeditor5/src/theme/table_scroll.css";
 import "@triliumnext/ckeditor5/src/theme/table_sticky_header.css";
@@ -86,6 +87,7 @@ function setupTextNote() {
     $try(setupInPageLinks);
     $try(() => enhanceLinkPreviews(document.body));
     $try(setupTableScroll);
+    $try(setupDrawingPictures);
     $try(setupStickyTableHeaders);
     $try(setupListItemAlignment);
     $try(setupTabs);
@@ -120,6 +122,20 @@ function setupTableScroll() {
     }
 }
 
+/**
+ * Keeps the picture of each drawing canvas centered in its box, which `content.css` sizes by the
+ * width the page writes on it and which crops the picture where the page is narrower.
+ */
+function setupDrawingPictures() {
+    for (const box of document.querySelectorAll<HTMLElement>("#content .canvas-drawing-box")) {
+        const center = () => {
+            box.scrollLeft = (box.scrollWidth - box.clientWidth) / 2;
+        };
+        center();
+        new ResizeObserver(center).observe(box);
+    }
+}
+
 function setupStickyTableHeaders() {
     const content = document.getElementById("content");
     if (content) {
@@ -144,8 +160,15 @@ function setupTabs() {
         });
     }
 
-    // The browser does not scroll to a fragment inside a hidden panel.
-    const showFragment = () => revealFragment(location.hash)?.scrollIntoView();
+    // The browser does not scroll to a fragment inside a hidden panel or a closed `<details>`.
+    const showFragment = () => {
+        const target = revealFragment(location.hash);
+        for (let details = target?.closest("details"); details;
+            details = details.parentElement?.closest("details")) {
+            details.open = true;
+        }
+        target?.scrollIntoView();
+    };
     showFragment();
     window.addEventListener("hashchange", showFragment);
 }

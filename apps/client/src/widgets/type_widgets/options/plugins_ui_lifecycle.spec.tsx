@@ -86,8 +86,8 @@ vi.mock("../../../services/i18n", () => ({
     }
 }));
 
-vi.mock("../../react/hooks", async (importOriginal) => ({
-    ...(await importOriginal<typeof import("../../react/hooks")>()),
+vi.mock("../../react/hooks/events", async (importOriginal) => ({
+    ...(await importOriginal<typeof import("../../react/hooks/events")>()),
     useNoteContext: () => ({ note: undefined })
 }));
 
