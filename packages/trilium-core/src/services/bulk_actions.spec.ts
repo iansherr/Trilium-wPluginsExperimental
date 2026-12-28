@@ -1,5 +1,5 @@
 import type { BulkAction } from "@triliumnext/commons";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import becca from "../becca/becca.js";
 import type BBranch from "../becca/entities/bbranch.js";
@@ -8,7 +8,9 @@ import bulkActionService from "./bulk_actions.js";
 import cloningService from "./cloning.js";
 import config from "./config.js";
 import { getContext } from "./context.js";
+import { getLog } from "./log.js";
 import noteService from "./notes.js";
+import { parseReminderState, writeState } from "./reminders/state.js";
 import { getSql } from "./sql/index.js";
 
 let counter = 0;
@@ -119,6 +121,32 @@ describe("bulk_actions service (real DB)", () => {
             );
             expect(note.note.hasOwnedLabel("shade")).toBe(false);
         });
+
+        it("skip the labels of the reminder service", () => {
+            const { note } = createNote("root");
+            const state = parseReminderState("k3Jd82LmQp0x 2026-12-14 dismissed "
+                + "2026-12-13T07:00:00.000Z 2026-12-13T07:20:04.512Z");
+            if (!state) {
+                throw new Error("The state of the spec does not parse.");
+            }
+            getContext().init(() => {
+                writeState(note.noteId, state);
+                note.addLabel("plain", "x");
+            });
+            const rowsOf = () => getSql().getRows(/*sql*/`SELECT attributeId, name, value
+                FROM attributes WHERE noteId = ? AND isDeleted = 0 ORDER BY name`, [ note.noteId ]);
+            const before = rowsOf();
+
+            getContext().init(() => bulkActionService.executeActions([
+                { name: "addLabel", labelName: "reminder:mark", labelValue: "x" },
+                { name: "updateLabelValue", labelName: "reminder:state", labelValue: "x" },
+                { name: "renameLabel", oldLabelName: "reminder:state", newLabelName: "renamed" },
+                { name: "renameLabel", oldLabelName: "plain", newLabelName: "child:reminder:mark" },
+                { name: "deleteLabel", labelName: "reminder:state" }
+            ], [ note.noteId ]));
+
+            expect(rowsOf()).toEqual(before);
+        });
     });
 
     describe("relation actions", () => {
@@ -157,6 +185,24 @@ describe("bulk_actions service (real DB)", () => {
             );
             expect(note.note.getOwnedRelations("ref").length).toBe(0);
         });
+    });
+
+    it("renameLabel / renameRelation keep inheritable attributes inheritable", () => {
+        const note = createNote("root");
+        getContext().init(() => {
+            note.note.addLabel("color", "red", true);
+            note.note.addRelation("link", "root", true);
+            bulkActionService.executeActions(
+                [
+                    { name: "renameLabel", oldLabelName: "color", newLabelName: "shade" },
+                    { name: "renameRelation", oldRelationName: "link", newRelationName: "ref" }
+                ],
+                [note.note.noteId]
+            );
+        });
+
+        expect(note.note.getOwnedLabel("shade")).toMatchObject({ value: "red", isInheritable: true });
+        expect(note.note.getOwnedRelation("ref")).toMatchObject({ value: "root", isInheritable: true });
     });
 
     describe("renameNote", () => {
@@ -271,6 +317,17 @@ describe("bulk_actions service (real DB)", () => {
             expect(revisions.length).toBe(1);
             expect(revisions[0].description).toBe("");
         });
+
+        it("skips a note whose content is not available", () => {
+            const note = createNote("root");
+            vi.spyOn(note.note, "isContentAvailable").mockReturnValue(false);
+
+            getContext().init(() =>
+                bulkActionService.executeActions([ { name: "saveRevision" } ], [ note.note.noteId ])
+            );
+
+            expect(note.note.getRevisions().length).toBe(0);
+        });
     });
 
     describe("deleteRevisions", () => {
@@ -325,6 +382,44 @@ describe("bulk_actions service (real DB)", () => {
             // A clone is created under the target while the originals remain.
             expect(becca.getBranchFromChildAndParent(note.note.noteId, target.note.noteId)).not.toBeNull();
             expect(becca.getBranchFromChildAndParent(note.note.noteId, "root")).not.toBeNull();
+        });
+
+        it("logs a refused move of a single-parent note", () => {
+            const note = createNote("root");
+            const info = vi.spyOn(getLog(), "info");
+
+            try {
+                getContext().init(() =>
+                    bulkActionService.executeActions(
+                        [ { name: "moveNote", targetParentNoteId: note.note.noteId } ],
+                        [ note.note.noteId ]
+                    )
+                );
+
+                expect(info).toHaveBeenCalledWith(expect.stringContaining(
+                    `Moving/cloning note ${note.note.noteId} to ${note.note.noteId} failed`));
+                expect(becca.getBranchFromChildAndParent(note.note.noteId, "root")).not.toBeNull();
+            } finally {
+                info.mockRestore();
+            }
+        });
+
+        it("leaves the note in place when the clone is refused", () => {
+            const note = createNote("root");
+            const secondParent = createNote("root");
+            getContext().init(() =>
+                cloningService.cloneNoteToParentNote(note.note.noteId, secondParent.note.noteId)
+            );
+
+            getContext().init(() =>
+                bulkActionService.executeActions(
+                    [ { name: "moveNote", targetParentNoteId: note.note.noteId } ],
+                    [ note.note.noteId ]
+                )
+            );
+
+            expect(note.note.getParentNotes().map((parent) => parent.noteId).sort())
+                .toStrictEqual([ "root", secondParent.note.noteId ].sort());
         });
 
         it("is a no-op when the target parent does not exist", () => {

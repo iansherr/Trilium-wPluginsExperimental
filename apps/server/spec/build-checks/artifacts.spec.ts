@@ -38,7 +38,9 @@ describe("Check artifacts are present", () => {
     it("includes necessary assets", async () => {
         const paths = [
             "assets",
-            "share-theme"
+            "share-theme",
+            "ckeditor5-multicolumn.css",
+            "ckeditor5-aside.css"
         ];
 
         ensurePathsExist(paths);

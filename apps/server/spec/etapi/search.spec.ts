@@ -1,4 +1,4 @@
-import { search as searchService } from "@triliumnext/core";
+import { becca, cls, search as searchService } from "@triliumnext/core";
 import { Application } from "express";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import supertest from "supertest";
@@ -39,6 +39,23 @@ describe("etapi/search", () => {
         expect(response.body.results).toHaveLength(0);
     });
 
+    it("attribute = uses strict equality, not word/phrase matching", async () => {
+        // Regression for #9422: "#capital=Vienna" must match the note whose label
+        // value equals "Vienna" exactly, and must NOT match one whose value merely
+        // contains the word "Vienna" (e.g. "Vienna Austria").
+        const exactNoteId = await createNoteWithLabel(app, token, "capital", "Vienna");
+        await createNoteWithLabel(app, token, "capital", "Vienna Austria");
+
+        const query = encodeURIComponent("#capital=Vienna");
+        const response = await supertest(app)
+            .get(`/etapi/notes?search=${query}`)
+            .auth(USER, token, { "type": "basic"})
+            .expect(200);
+
+        const resultIds = response.body.results.map((r: { noteId: string }) => r.noteId);
+        expect(resultIds).toStrictEqual([exactNoteId]);
+    });
+
     describe("query parameter handling", () => {
         afterEach(() => {
             vi.restoreAllMocks();
@@ -57,6 +74,25 @@ describe("etapi/search", () => {
                 .get("/etapi/notes?search=root&ancestorNoteId=root&orderBy=title&orderDirection=asc&limit=5&includeArchivedNotes=true")
                 .auth(USER, token, { "type": "basic"})
                 .expect(200);
+        });
+
+        it("orders notes by title according to orderDirection", async () => {
+            const marker = randomUUID();
+            const earlier = `AAA ${marker}`;
+            const later = `ZZZ ${marker}`;
+            await createTitledNote(app, token, earlier, marker);
+            await createTitledNote(app, token, later, marker);
+
+            const titles = async (direction: string) => {
+                const response = await supertest(app)
+                    .get(`/etapi/notes?search=${marker}&orderBy=title&orderDirection=${direction}`)
+                    .auth(USER, token, { "type": "basic"})
+                    .expect(200);
+                return response.body.results.map((note: { title: string }) => note.title);
+            };
+
+            expect(await titles("asc")).toEqual([earlier, later]);
+            expect(await titles("desc")).toEqual([later, earlier]);
         });
 
         it("rejects a non-boolean flag", async () => {
@@ -94,4 +130,61 @@ describe("etapi/search", () => {
             expect(response.body.code).toStrictEqual("GENERIC");
         });
     });
+
+    it("finds no note for a query with a search function that reports an error", async () => {
+        const scoped = await createNoteWithLabel(app, token, "reminderScope", "");
+        const outside = await createNote(app, token, randomUUID());
+        const now = new Date();
+        const today = [ now.getFullYear(), now.getMonth() + 1, now.getDate() ]
+            .map((part) => String(part).padStart(2, "0")).join("-");
+        cls.init(() => becca.getNoteOrThrow(outside).setLabel("reminder", `${today} 23:59`));
+
+        const find = async (query: string) => {
+            const response = await supertest(app)
+                .get(`/etapi/notes?search=${encodeURIComponent(query)}`)
+                .auth(USER, token, { "type": "basic" })
+                .expect(200);
+            return response.body.results.map((result: { noteId: string }) => result.noteId);
+        };
+        expect(await find("#reminderScope")).toStrictEqual([ scoped ]);
+        expect(await find("note.hasReminderFor(TODAY)")).toContain(outside);
+        expect(await find("note.isEditedOn(TODAY)")).toContain(outside);
+
+        for (const query of [
+            "#reminderScope and not(note.hasReminderFor(2026-02-30))",
+            "#reminderScope and not(note.hasReminderFor(TODAY)",
+            "#reminderScope and not(note.isEditedOn(2026-02-30))",
+            "#reminderScope or note.isEditedOn(TODAY, TODAY)"
+        ]) {
+            expect(await find(query), query).toStrictEqual([]);
+        }
+    });
 });
+
+async function createTitledNote(app: Application, token: string, title: string, content: string) {
+    const response = await supertest(app)
+        .post("/etapi/create-note")
+        .auth(USER, token, { "type": "basic" })
+        .send({
+            parentNoteId: "root",
+            title,
+            type: "text",
+            content
+        })
+        .expect(201);
+
+    return response.body.note.noteId as string;
+}
+
+async function createNoteWithLabel(app: Application, token: string, name: string, value: string) {
+    const noteId = await createNote(app, token, randomUUID());
+    const attributeId = `label${randomUUID().replace(/-/g, "")}`.substring(0, 32);
+
+    await supertest(app)
+        .post("/etapi/attributes")
+        .auth(USER, token, { "type": "basic" })
+        .send({ attributeId, noteId, type: "label", name, value })
+        .expect(201);
+
+    return noteId;
+}

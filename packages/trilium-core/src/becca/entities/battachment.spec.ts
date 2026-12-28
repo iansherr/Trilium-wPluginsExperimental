@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import type { AttachmentRow } from "@triliumnext/commons";
+import { type AttachmentRow, CANVAS_ATTACHMENT_MIME } from "@triliumnext/commons";
 
 import { getContext } from "../../services/context.js";
 import noteService from "../../services/notes.js";
@@ -98,6 +98,14 @@ describe("BAttachment (real DB)", () => {
             expect(clone.title).toBe("orig");
             // The clone is a brand-new entity without its own id yet.
             expect(clone.attachmentId).toBeUndefined();
+        });
+
+        it("places a new attachment after the others of its owner", () => {
+            const note = createNote();
+            const [ first, second ] = getContext().init(() => [ "first", "second" ].map((title) =>
+                note.saveAttachment({ role: "file", mime: "text/plain", title, content: title })
+            ));
+            expect([ first.position, second.position ]).toEqual([ 10, 20 ]);
         });
 
         it("getNote resolves the owning note through becca", () => {
@@ -319,6 +327,64 @@ describe("BAttachment (real DB)", () => {
             expect(attachmentId ? becca.getAttachment(attachmentId) : null).toBeFalsy();
             // Parent content is unchanged (no image-url rewrite for a 'file' role).
             expect(unwrapStringOrBuffer(note.getContent())).toBe(parentContent);
+        });
+
+        it("leaves the content of a non-text owner untouched", () => {
+            const codeContent = "const ref = 'attachmentId=';";
+            const { note } = getContext().init(() => noteService.createNewNote({
+                parentNoteId: "root", title: "battachment-code-owner", content: codeContent, type: "code", mime: "application/javascript"
+            }));
+            const att = getContext().init(() =>
+                note.saveAttachment({ role: "file", mime: "text/plain", title: "code-att", content: "x" })
+            );
+            const setContent = vi.spyOn(note, "setContent");
+
+            const { note: created } = getContext().init(() => att.convertToNote());
+
+            expect(created.type).toBe("file");
+            expect(setContent).not.toHaveBeenCalled();
+            expect(note.getContent()).toBe(codeContent);
+        });
+
+        it("puts in a converted canvas drawing the images that it refers to", () => {
+            const note = createNote();
+            const drawing = getContext().init(() => {
+                note.saveAttachment({
+                    role: "image", mime: "image/png", title: "f1.png", content: "abc"
+                });
+                return note.saveAttachment({
+                    role: "file",
+                    mime: CANVAS_ATTACHMENT_MIME,
+                    title: "Canvas.excalidraw",
+                    content: JSON.stringify({ elements: [ { type: "image", fileId: "f1.png" } ] })
+                });
+            });
+
+            const { note: created } = getContext().init(() => drawing.convertToNote());
+
+            const scene = JSON.parse(unwrapStringOrBuffer(created.getContent()));
+            expect(scene.files?.["f1.png"]?.dataURL).toBe("data:image/png;base64,YWJj");
+        });
+
+        it("turns an embed of the attachment into an include of the new note", () => {
+            const note = createNote({ content: "<p>placeholder</p>" });
+            const att = getContext().init(() =>
+                note.saveAttachment({
+                    role: "file",
+                    mime: "text/plain",
+                    title: "embedconv-" + counter,
+                    content: "file body"
+                })
+            );
+            const section = (attribute: string) =>
+                `<section class="include-note" ${attribute}></section>`;
+            const embed = section(`data-attachment-id="${att.attachmentId}"`);
+            getContext().init(() => note.setContent(embed));
+
+            const { note: created } = getContext().init(() => att.convertToNote());
+
+            expect(unwrapStringOrBuffer(note.getContent()))
+                .toBe(section(`data-note-id="${created.noteId}"`));
         });
 
         it("converts an 'image' attachment and rewrites the embedded attachment URL in the parent", () => {

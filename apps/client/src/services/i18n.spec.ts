@@ -1,28 +1,29 @@
 import { MESSAGE_KEY_PREFIX, MESSAGE_OVERRIDES, slugify } from "@triliumnext/ckeditor5";
-import { dayjs, findDuplicateJsonKeys, findPluralKeyConflicts, LOCALES } from "@triliumnext/commons";
+import { LOCALES } from "@triliumnext/commons/src/lib/i18n.js";
+import {
+    findDuplicateJsonKeys, findMalformedPluralGroups, findPluralKeyConflicts
+} from "@triliumnext/commons/src/lib/test-utils.js";
 import { readdirSync, readFileSync } from "fs";
+import i18next from "i18next";
 import { join } from "path";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
-// Mock the http backend so i18next.init() never hits the network. The real
-// backend would try to fetch translation JSON over HTTP and the awaited init()
-// would hang until the connection fails. Our fake backend resolves read()
-// synchronously with an empty resource bundle.
-vi.mock("i18next-http-backend", () => {
-    class FakeBackend {
-        static type = "backend" as const;
-        type = "backend" as const;
-        init() {
-            // No configuration needed.
-        }
-        read(_language: string, _namespace: string, callback: (err: unknown, data: unknown) => void) {
-            callback(null, {});
-        }
+// The catalogues are read through `takeCatalogue()`, which here answers with an empty catalogue
+// instead of fetching one.
+const backendReads = vi.hoisted(() => [] as string[]);
+vi.mock("./catalogue_requests", async (importOriginal) => ({
+    ...await importOriginal<typeof import("./catalogue_requests")>(),
+    takeCatalogue: async (lng: string, ns: string) => {
+        backendReads.push(`${lng}/${ns}`);
+        if (lng === "xx") throw new Error("No catalogue");
+        return {};
     }
-    return { default: FakeBackend };
-});
+}));
 
-const { getAvailableLocales, getCurrentLanguage, getLocaleById, initLocale, translationsInitializedPromise } = await import("./i18n");
+const {
+    getAvailableLocales, getCurrentLanguage, getEnglishAnnotation, getLocaleById, initLocale,
+    translationsInitializedPromise
+} = await import("./i18n");
 
 /** Resolve a dotted i18next key against a parsed catalog. */
 function resolveKey(translations: unknown, key: string): unknown {
@@ -61,6 +62,54 @@ describe("i18n", () => {
                     pluralConflicts.map((c) => `  - "${c.path}" (plural form '_${c.suffix}')`).join("\n")}`
             ).toEqual([]);
         }
+    });
+
+    // A `_one`/`_many`/… suffix is not part of a key: it is a plural form of the key before it,
+    // to both i18next and Weblate. A key that merely reads that way — `open_all_too_many` for
+    // "too many notes to open" — silently becomes one form of a plural whose other forms nobody
+    // wrote, which Weblate counts as untranslated in the *source* language and then propagates,
+    // empty, to every locale it manages.
+    //
+    // Only the English catalogs are checked, since they are the source Weblate imports: a
+    // translation is free to leave a form empty until someone writes it, and several do.
+    it("declares the plural forms English uses, and no others", () => {
+        // Everything the setup wizard and login page need is in a catalog of its own, and the
+        // server catalog is the one every non-browser runtime reads — Weblate imports all three.
+        const catalogs = [
+            join(__dirname, "..", "translations", "en", "translation.json"),
+            join(__dirname, "..", "translations", "en", "entry.json"),
+            join(__dirname, "..", "..", "..", "..", "apps", "server", "src", "assets", "translations", "en", "server.json")
+        ];
+        const categories = new Intl.PluralRules("en").resolvedOptions().pluralCategories;
+
+        for (const catalogPath of catalogs) {
+            const malformed = findMalformedPluralGroups(
+                JSON.parse(readFileSync(catalogPath, { encoding: "utf-8" })), categories);
+
+            expect(
+                malformed,
+                `Plural groups in "${catalogPath}" that do not match English's ${categories.join("/")} forms — a key that is not a plural must not end in one of those:\n${
+                    malformed.map((g) => `  - "${g.path}" declares ${g.present.map((f) => `_${f}`).join(", ")}${
+                        g.missing.length ? `, missing ${g.missing.map((f) => `_${f}`).join(", ")}` : ""}${
+                        g.unexpected.length ? `, unexpected ${g.unexpected.map((f) => `_${f}`).join(", ")}` : ""}`).join("\n")}`
+            ).toEqual([]);
+        }
+    });
+
+    // i18next HTML-escapes interpolated values by default, so a value carrying a slash, an
+    // apostrophe or a quote reaches the user as `blobs&#x2F;9`. Almost everything we interpolate is
+    // rendered as text — a Preact child, a toast message, a `title` attribute — where that escaping
+    // only produces gibberish, so `initLocale()` turns it off for every key and locale at once, and
+    // the sinks that render a translated string as markup guard themselves instead.
+    it("interpolates values without HTML-escaping them", async () => {
+        (window as any).glob = { ...(window as any).glob, assetPath: "/assets" };
+        await initLocale("en");
+        i18next.addResourceBundle("en", "translation", {
+            escaping: { probe: "{{value}}" }
+        }, true, true);
+
+        expect(i18next.t("escaping.probe", { value: `blobs/9 "New note" it's <b>` }))
+            .toBe(`blobs/9 "New note" it's <b>`);
     });
 
     // The text editor localizes by passing the English text itself to the editor's translation
@@ -222,8 +271,100 @@ describe("i18n", () => {
     });
 
     describe("getAvailableLocales", () => {
+        function setDevBuild(isDev: boolean) {
+            (window as unknown as { glob: { isDev: boolean } }).glob.isDev = isDev;
+        }
+
+        /**
+         * Stands in for the name table `Intl` brings, so the answers it can give for a tag it cannot
+         * name — a throw, or nothing at all — can be had from the locales we actually ship. No entry
+         * in `LOCALES` draws either today: `en_rtl`, the one malformed tag among them, is turned away
+         * by the English check before `Intl` ever sees it.
+         */
+        function stubDisplayNames(of: () => string | undefined) {
+            vi.spyOn(Intl, "DisplayNames").mockImplementation(
+                // A plain function rather than an arrow: this stands in for a constructor, and is
+                // reached through `new`. Returning an object from one is what makes it the result.
+                function () {
+                    return { of };
+                } as unknown as typeof Intl.DisplayNames
+            );
+        }
+
+        afterEach(() => {
+            setDevBuild(false);
+            vi.restoreAllMocks();
+        });
+
         it("returns the full LOCALES list", () => {
             expect(getAvailableLocales()).toBe(LOCALES);
+        });
+
+        it("annotates the names with their English equivalent in a development build", () => {
+            setDevBuild(true);
+            const names = Object.fromEntries(getAvailableLocales().map((l) => [ l.id, l.name ]));
+
+            expect(names).toMatchObject({
+                de: "Deutsch (German)",
+                ko: "한국어 (Korean)",
+                pt_br: "Português (Brasil) (Brazilian Portuguese)",
+                // Resolved through `zh-Hans`/`zh-Hant`, so the script — the thing that separates the
+                // two entries — is what the annotation states.
+                cn: "简体中文 (Simplified Chinese)",
+                tw: "繁體中文 (Traditional Chinese)"
+            });
+        });
+
+        it("leaves the English entries alone, including the malformed dev-only tag", () => {
+            setDevBuild(true);
+            const names = Object.fromEntries(getAvailableLocales().map((l) => [ l.id, l.name ]));
+
+            expect(names).toMatchObject({
+                en: "English (United States)",
+                "en-GB": "English (United Kingdom)",
+                en_rtl: "English RTL"
+            });
+        });
+
+        it("shows the native name alone for a tag Intl refuses", () => {
+            // A tag `Intl` cannot parse is a RangeError rather than an empty answer, and a locale
+            // added later with an id like `en_rtl`'s would be one. The list has to survive it.
+            setDevBuild(true);
+            stubDisplayNames(() => { throw new RangeError("malformed tag"); });
+
+            const names = Object.fromEntries(getAvailableLocales().map((l) => [ l.id, l.name ]));
+
+            expect(names.de).toBe("Deutsch");
+            expect(names.ko).toBe("한국어");
+        });
+
+        it("shows the native name alone where Intl has no name to give", () => {
+            setDevBuild(true);
+            stubDisplayNames(() => undefined);
+
+            const names = Object.fromEntries(getAvailableLocales().map((l) => [ l.id, l.name ]));
+
+            expect(names.de).toBe("Deutsch");
+        });
+
+        it("does not mutate the shared LOCALES entries", () => {
+            const before = LOCALES.map((l) => l.name);
+            setDevBuild(true);
+            getAvailableLocales();
+
+            expect(LOCALES.map((l) => l.name)).toEqual(before);
+        });
+
+        it("gives the English name apart from the native one, in a development build only", () => {
+            const annotationOf = (id: string) => {
+                const locale = getLocaleById(id);
+                return locale ? getEnglishAnnotation(locale) : undefined;
+            };
+            expect(annotationOf("de")).toBeNull();
+
+            setDevBuild(true);
+            expect(annotationOf("de")).toBe("German");
+            expect(annotationOf("en")).toBeNull();
         });
     });
 
@@ -246,18 +387,35 @@ describe("i18n", () => {
     });
 
     describe("initLocale", () => {
-        it("initializes i18next with an explicit locale, sets dayjs and resolves the deferred", async () => {
+        it("initializes i18next with an explicit locale and resolves the deferred", async () => {
             (window as any).glob = { ...(window as any).glob, assetPath: "/assets" };
 
             await initLocale("de");
 
             expect(getCurrentLanguage()).toBe("de");
-            // The second responsibility of initLocale is `await setDayjsLocale(locale)`, which
-            // switches the global dayjs locale. Assert the observable side effect so removing or
-            // mis-passing the locale to setDayjsLocale would be caught.
-            expect(dayjs.locale()).toBe("de");
             // The deferred resolves once translations are ready.
             await expect(translationsInitializedPromise).resolves.toBeUndefined();
+        });
+
+        it("loads only the catalogues of the locale, which the build completes from English", async () => {
+            backendReads.length = 0;
+            await initLocale("pt_br");
+            expect(backendReads.sort()).toEqual([ "pt_br/entry", "pt_br/translation" ]);
+        });
+
+        it("reads the catalogue of a language picked once it is running, as the setup wizard does", async () => {
+            await initLocale("en", "entry");
+            backendReads.length = 0;
+
+            await i18next.changeLanguage("de");
+
+            expect(backendReads).toEqual([ "de/entry" ]);
+        });
+
+        it("still initializes when a catalogue cannot be read", async () => {
+            await initLocale("xx" as never);
+            expect(getCurrentLanguage()).toBe("xx");
+            expect(i18next.hasResourceBundle("xx", "translation")).toBe(false);
         });
 
         it("uses the default 'en' locale when called without arguments", async () => {

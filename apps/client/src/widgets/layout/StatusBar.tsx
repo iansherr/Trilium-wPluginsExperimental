@@ -1,75 +1,119 @@
 import "./StatusBar.css";
 
-import { Locale, NOTE_TYPE_ICONS, NoteType } from "@triliumnext/commons";
-import { Dropdown as BootstrapDropdown } from "bootstrap";
+import type { Tooltip } from "bootstrap";
 import clsx from "clsx";
-import { type ComponentChildren, RefObject } from "preact";
-import { createPortal } from "preact/compat";
-import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { createPortal } from "preact";
+import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 
-import appContext, { CommandNames } from "../../components/app_context";
-import NoteContext from "../../components/note_context";
-import FNote from "../../entities/fnote";
+import type { CommandNames } from "../../components/app_context";
+import Component from "../../components/component";
+import type NoteContext from "../../components/note_context";
+import type FNote from "../../entities/fnote";
+import { partitionAttachmentsByGroup } from "../../services/attachment_groups";
 import attributes from "../../services/attributes";
 import { t } from "../../services/i18n";
-import { ATTRIBUTE_HELP_PAGE } from "../../services/in_app_help";
-import { ViewScope } from "../../services/link";
-import { NOTE_TYPES } from "../../services/note_types";
-import server from "../../services/server";
+import type { ViewScope } from "../../services/link";
 import { openInAppHelpFromUrl } from "../../services/utils";
-import { formatDateTime } from "../../utils/formatters";
-import { useBacklinkCount } from "../FloatingButtonsDefinitions";
-import Dropdown, { DropdownProps } from "../react/Dropdown";
-import { FormDropdownDivider, FormListHeader, FormListItem } from "../react/FormList";
-import HelpDropdown from "../react/HelpDropdown";
-import { useActiveNoteContext, useLegacyImperativeHandlers, useNoteLabel, useNoteLabelInt, useNoteLabelOptionalBool, useNoteProperty, useStaticTooltip, useTriliumEvent, useTriliumEvents, useTriliumOptionBool, useTriliumOptionInt } from "../react/hooks";
+import Dropdown, { type DropdownHandle, DropdownPanel, type DropdownPanelProps } from "../react/Dropdown";
+import { FormDropdownDivider, FormListItem } from "../react/FormList";
+import { useBodyClass } from "../react/hooks/dom";
+import { useTriliumEvent, useTriliumEvents } from "../react/hooks/events";
+import { useAttachments, useBacklinkCount, useNoteProperty, useSortedNotePaths } from "../react/hooks/note";
+import { useGetContextDataFrom } from "../react/hooks/note_context";
+import { useTriliumOptionBool } from "../react/hooks/options";
+import { useStaticTooltip } from "../react/hooks/tooltip";
+import { useActiveNoteContext } from "../react/hooks/tree";
 import Icon from "../react/Icon";
-import LinkButton from "../react/LinkButton";
+import { preloadLazyModule, WithLazyModule } from "../react/LazyComponent";
 import { ParentComponent } from "../react/react_utils";
-import { ContentLanguagesModal, NoteTypeCodeNoteList, NoteTypeOptionsModal, useLanguageSwitcher, useMimeTypes } from "../ribbon/BasicPropertiesTab";
-import AttributeEditor, { AttributeEditorImperativeHandlers } from "../ribbon/components/AttributeEditor";
-import AttributeHelp from "../ribbon/components/AttributeHelp";
-import InheritedAttributesTab from "../ribbon/InheritedAttributesTab";
-import { NoteSizeWidget, useNoteMetadata } from "../ribbon/NoteInfoTab";
-import { useSortedNotePaths } from "../ribbon/NotePathsTab";
-import { useAttachments } from "../type_widgets/Attachment";
 import { useProcessedLocales } from "../type_widgets/options/components/LocaleSelector";
 import Breadcrumb from "./Breadcrumb";
-import { convertIndentation } from "./reindentation";
+import { getLocaleName, useLanguageSwitcher } from "./language_switcher";
+import {
+    useVimStatus, VimCommandLineSlot, VimHintStrip, VimMessagePanel, VimModeBadge, VimStatusLine
+} from "./VimStatus";
 
-interface StatusBarContext {
+export interface StatusBarContext {
     note: FNote;
     noteContext: NoteContext;
     viewScope?: ViewScope;
     hoistedNoteId?: string;
+    notePath?: string | null;
 }
 
+const loadPanels = () => import("./StatusBarPanels");
+const loadAttributesPane = () => import("./StatusBarAttributes");
+const loadCodeItems = () => import("./StatusBarCode");
+const loadContentLanguages = () => import("../dialogs/content_languages");
+const loadBacklinks = () => import("../sidebar/Backlinks");
+const loadNotePaths = () => import("../sidebar/NotePaths");
+
 export default function StatusBar() {
-    const { note, noteContext, viewScope, hoistedNoteId } = useActiveNoteContext();
-    // The attributes are the one thing the status bar still shows in a panel of its own; the rest of
-    // what it stands for is shown in the sidebar (see useConnectionsToggle).
-    const [ attributesShown, setAttributesShown ] = useState(false);
-    const context: StatusBarContext | undefined | null = note && noteContext && { note, noteContext, viewScope, hoistedNoteId };
-    const attributesContext: AttributesProps | undefined | null = context && { ...context, attributesShown, setAttributesShown };
+    const { note, noteContext, viewScope, hoistedNoteId, notePath } = useActiveNoteContext();
+    // What the status bar shows in a panel rather than a dropdown is what wants the width of the
+    // window: the attributes, which are edited rather than read, and the similar notes, which are set
+    // as a cloud. One at a time — two of them stacked would take the note's place rather than sit
+    // under it.
+    const [ activePane, setActivePane ] = useState<"attributes" | "similar-notes" | false>(false);
+    const context: StatusBarContext | undefined | null = note && noteContext && { note, noteContext, viewScope, hoistedNoteId, notePath };
+    const attributesContext: AttributesProps | undefined | null = context && {
+        ...context,
+        attributesShown: activePane === "attributes",
+        setAttributesShown: (shown) => setActivePane(shown && "attributes")
+    };
+    const noteInfoContext: NoteInfoContext | undefined | null = context && {
+        ...context,
+        similarNotesShown: activePane === "similar-notes",
+        setSimilarNotesShown: (shown) => setActivePane(shown && "similar-notes")
+    };
+    const noteType = useNoteProperty(note, "type");
     const isHiddenNote = note?.isHiddenCompletely();
+    const canEditAttributes = note?.isContentWritable !== false;
+    const vimStatus = useVimStatus(noteContext);
+    const shownVim = useGetContextDataFrom(noteContext, "vimMode");
+    const [ isVimModeOptionOn ] = useTriliumOptionBool("textNoteVimModeEnabled");
+    const isVimBadgeShown = !!shownVim && isVimModeOptionOn;
+    const vimMessage = vimStatus?.message;
+    const vimHints = vimStatus?.hints;
+
+    // The note split comes before the bar in the DOM, so its corner rule keys on a body class.
+    useBodyClass("status-bar-panel-open", !!activePane);
+    // Zen mode keeps the bar for Vim mode, and for its badge while the note has Vim mode off.
+    useBodyClass("vim-status-shown", !!vimStatus || isVimBadgeShown);
 
     return (
-        <div className={clsx("status-bar", {"status-bar-panel-open": attributesShown})}>
-            {attributesContext && <AttributesPane {...attributesContext} />}
+        <div className={clsx("status-bar", vimStatus?.commandLine && "vim-command-line-open",
+            vimHints && "vim-hints-shown")}>
+            {attributesContext && canEditAttributes && <AttributesPane {...attributesContext} />}
+            {noteInfoContext?.similarNotesShown && (
+                <WithLazyModule load={loadPanels}>
+                    {({ SimilarNotesPane }) => <SimilarNotesPane {...noteInfoContext} />}
+                </WithLazyModule>
+            )}
+            {vimMessage?.isLong && <VimMessagePanel text={vimMessage.text} />}
 
             <div className="status-bar-main-row">
-                {context && attributesContext && <>
+                {context && attributesContext && noteInfoContext && <>
                     <Breadcrumb />
+                    {vimStatus && <VimCommandLineSlot />}
+                    {vimHints && <VimHintStrip hints={vimHints} />}
 
                     <div className="actions-row">
-                        <CodeNoteSwitcher {...context} />
-                        <TabWidthSwitcher {...context} />
+                        {isVimBadgeShown && (
+                            <VimModeBadge note={context.note} ntxId={context.noteContext.ntxId} />
+                        )}
+                        {vimStatus && <VimStatusLine status={vimStatus} vim={shownVim} />}
+                        {noteType === "code" && !context.note.isHandwriting() && (
+                            <WithLazyModule load={loadCodeItems}>
+                                {({ default: CodeItems }) => <CodeItems {...context} />}
+                            </WithLazyModule>
+                        )}
                         <LanguageSwitcher {...context} />
                         {!isHiddenNote && <NotePaths {...context} />}
-                        <AttributesButton {...attributesContext} />
+                        {canEditAttributes && <AttributesButton {...attributesContext} />}
                         <AttachmentCount {...context} />
                         <BacklinksBadge {...context} />
-                        <NoteInfoBadge {...context} />
+                        <NoteInfoBadge {...noteInfoContext} />
                     </div>
                 </>}
             </div>
@@ -77,13 +121,19 @@ export default function StatusBar() {
     );
 }
 
-function StatusBarDropdown({ children, icon, text, buttonClassName, titleOptions, dropdownOptions, ...dropdownProps }: Omit<DropdownProps, "hideToggleArrow" | "title" | "titlePosition"> & {
+export function StatusBarDropdown({ children, icon, text, buttonClassName, dropdownContainerClassName, titleOptions, panel, preload, ...dropdownProps }: Omit<DropdownPanelProps,"hideToggleArrow" | "title" | "titlePosition"> & {
     title: string;
     icon?: string;
+    /** Opens a {@link DropdownPanel} rather than a menu, for content other than `FormList` rows. */
+    panel?: boolean;
+    /** Starts loading what the dropdown shows, as the pointer or the focus reaches its button. */
+    preload?: () => void;
 }) {
+    const Component = panel ? DropdownPanel : Dropdown;
     return (
-        <Dropdown
+        <Component
             buttonClassName={clsx("status-bar-dropdown-button", buttonClassName)}
+            dropdownContainerClassName={clsx("status-bar-dropdown-menu", dropdownContainerClassName)}
             titlePosition="top"
             titleOptions={{
                 popperConfig: {
@@ -93,21 +143,16 @@ function StatusBarDropdown({ children, icon, text, buttonClassName, titleOptions
                 animation: false,
                 ...titleOptions
             }}
-            dropdownOptions={{
-                popperConfig: {
-                    strategy: "fixed",
-                    placement: "top"
-                },
-                ...dropdownOptions
-            }}
+            placement="top"
             text={<>
                 {icon && (<><Icon icon={icon} />&nbsp;</>)}
                 <span className="text">{text}</span>
             </>}
+            buttonProps={preload && { onPointerEnter: preload, onFocus: preload }}
             {...dropdownProps}
         >
             {children}
-        </Dropdown>
+        </Component>
     );
 }
 
@@ -118,27 +163,33 @@ interface StatusBarButtonBaseProps {
     text: string | number;
     disabled?: boolean;
     active?: boolean;
+    /** Starts loading what the button opens, as the pointer or the focus reaches it. */
+    preload?: () => void;
 }
 
 type StatusBarButtonWithCommand = StatusBarButtonBaseProps & { triggerCommand: CommandNames; };
 type StatusBarButtonWithClick = StatusBarButtonBaseProps & { onClick: () => void; };
 
-function StatusBarButton({ className, icon, text, title, active, ...restProps }: StatusBarButtonWithCommand | StatusBarButtonWithClick) {
+/** The tooltip options of the status bar items, which open above the bar. */
+export const TOOLTIP_OPTIONS: Partial<Tooltip.Options> = {
+    placement: "top",
+    fallbackPlacements: [ "top" ],
+    popperConfig: { strategy: "fixed" },
+    animation: false
+};
+
+function StatusBarButton({ className, icon, text, title, active, preload, ...restProps }: StatusBarButtonWithCommand | StatusBarButtonWithClick) {
     const parentComponent = useContext(ParentComponent);
     const buttonRef = useRef<HTMLButtonElement>(null);
-    useStaticTooltip(buttonRef, {
-        placement: "top",
-        fallbackPlacements: [ "top" ],
-        popperConfig: { strategy: "fixed" },
-        animation: false,
-        title
-    });
+    useStaticTooltip(buttonRef, { ...TOOLTIP_OPTIONS, title });
 
     return (
         <button
             ref={buttonRef}
             className={clsx("btn select-button focus-outline", className, active && "active")}
             type="button"
+            onPointerEnter={preload}
+            onFocus={preload}
             onClick={() => {
                 if ("triggerCommand" in restProps) {
                     parentComponent?.triggerCommand(restProps.triggerCommand);
@@ -152,37 +203,21 @@ function StatusBarButton({ className, icon, text, title, active, ...restProps }:
     );
 }
 
-/**
- * Opens the sidebar's connections tab at one of its widgets, and closes it again on a second press —
- * what the badges standing for a connection of the note offer instead of a popup copy of the list.
- *
- * A pane the user keeps closed is peeked rather than docked: the status bar is no place to reflow the
- * content from. Buttons wired to this carry `right-pane-peek-source`, which is what keeps their press
- * from dismissing the very peek it is toggling (see RightPanelContainer's peek dismissal).
- */
-function useConnectionsToggle(expandWidgetId: string) {
-    return useCallback(() => {
-        void appContext.triggerEvent("selectRightPaneTab", {
-            tabId: "connections",
-            peek: true,
-            expandWidgetId
-        });
-    }, [ expandWidgetId ]);
-}
-
 //#region Language Switcher
 function LanguageSwitcher({ note }: StatusBarContext) {
     const [ modalShown, setModalShown ] = useState(false);
+    // The modal stays mounted once opened, so that it can animate its closing.
+    const [ isModalMounted, setModalMounted ] = useState(false);
     const noteType = useNoteProperty(note, "type");
-    const { locales, DEFAULT_LOCALE, currentNoteLanguage, setCurrentNoteLanguage } = useLanguageSwitcher(note);
-    const { activeLocale, processedLocales } = useProcessedLocales(locales, DEFAULT_LOCALE, currentNoteLanguage ?? DEFAULT_LOCALE.id);
+    const { locales, DEFAULT_LOCALE, effectiveLocale, currentNoteLanguage, setCurrentNoteLanguage } = useLanguageSwitcher(note);
+    const { processedLocales } = useProcessedLocales(locales, DEFAULT_LOCALE, currentNoteLanguage ?? DEFAULT_LOCALE.id);
 
     return (
         <>
             {noteType === "text" && <StatusBarDropdown
                 icon="bx bx-globe"
                 title={t("status_bar.language_title")}
-                text={<span dir={activeLocale?.rtl ? "rtl" : "ltr"}>{getLocaleName(activeLocale)}</span>}
+                text={<span dir={effectiveLocale?.rtl ? "rtl" : "ltr"}>{getLocaleName(effectiveLocale)}</span>}
             >
                 {processedLocales.map((locale, index) =>
                     (typeof locale === "object") ? (
@@ -202,123 +237,101 @@ function LanguageSwitcher({ note }: StatusBarContext) {
                     icon="bx bx-help-circle"
                 >{t("note_language.help-on-languages")}</FormListItem>
                 <FormListItem
-                    onClick={() => setModalShown(true)}
+                    onClick={() => {
+                        setModalMounted(true);
+                        setModalShown(true);
+                    }}
                     icon="bx bx-cog"
                 >{t("note_language.configure-languages")}</FormListItem>
             </StatusBarDropdown>}
-            {createPortal(
-                <ContentLanguagesModal modalShown={modalShown} setModalShown={setModalShown} />,
+            {isModalMounted && createPortal(
+                <WithLazyModule load={loadContentLanguages}>
+                    {({ ContentLanguagesModal }) => (
+                        <ContentLanguagesModal modalShown={modalShown} setModalShown={setModalShown} />
+                    )}
+                </WithLazyModule>,
                 document.body
             )}
         </>
     );
 }
-
-export function getLocaleName(locale: Locale | null | undefined) {
-    if (!locale) return "";
-    if (!locale.id) return "-";
-    if (locale.name.length <= 4 || locale.rtl) return locale.name;    // Some locales like Japanese and Chinese look better than their ID.
-    return locale.id
-        .replace("_", "-")
-        .toLocaleUpperCase();
-}
 //#endregion
 
-//#region Note info
-export function NoteInfoBadge(context: StatusBarContext) {
-    const dropdownRef = useRef<BootstrapDropdown>(null);
+//#region Note info & Similar
+interface NoteInfoContext extends StatusBarContext {
+    similarNotesShown?: boolean;
+    setSimilarNotesShown?: (value: boolean) => void;
+}
+
+const preloadPanels = () => preloadLazyModule(loadPanels);
+
+export function NoteInfoBadge(context: NoteInfoContext) {
+    const dropdownRef = useRef<DropdownHandle>(null);
     const [ dropdownShown, setDropdownShown ] = useState(false);
-    const { note } = context;
+    const { note, similarNotesShown, setSimilarNotesShown } = context;
     const noteType = useNoteProperty(note, "type");
     const enabled = note && noteType;
-    // What the note resembles is listed in the sidebar's connections tab, alongside the rest of what
-    // ties it to other notes, rather than in a panel of the status bar's own.
-    const showSimilarNotes = useConnectionsToggle("similarNotes");
 
     // Keyboard shortcuts.
     useTriliumEvent("toggleRibbonTabNoteInfo", () => enabled && dropdownRef.current?.show());
-    useTriliumEvent("toggleRibbonTabSimilarNotes", showSimilarNotes);
+    useTriliumEvent("toggleRibbonTabSimilarNotes", () => setSimilarNotesShown?.(!similarNotesShown));
 
     return (enabled &&
         <StatusBarDropdown
+            panel
             icon="bx bx-info-circle"
             title={t("status_bar.note_info_title")}
             dropdownRef={dropdownRef}
             dropdownContainerClassName="dropdown-note-info"
-            dropdownOptions={{autoClose: "outside" }}
+            autoClose="outside"
+            preload={preloadPanels}
             onShown={() => setDropdownShown(true)}
             onHidden={() => setDropdownShown(false)}
         >
-            {dropdownShown && <NoteInfoContent {...context} dropdownRef={dropdownRef} noteType={noteType} showSimilarNotes={showSimilarNotes} />}
+            {dropdownShown && (
+                <WithLazyModule load={loadPanels}>
+                    {({ NoteInfoContent }) => (
+                        <NoteInfoContent {...context} dropdownRef={dropdownRef} noteType={noteType} />
+                    )}
+                </WithLazyModule>
+            )}
         </StatusBarDropdown>
-    );
-}
-
-export function NoteInfoContent({ note, noteType, dropdownRef, showSimilarNotes }: Pick<StatusBarContext, "note"> & {
-    dropdownRef?: RefObject<BootstrapDropdown>;
-    noteType: NoteType;
-    /** Left out where there is no sidebar to show them in — the mobile note menu carries its own list. */
-    showSimilarNotes?: () => void;
-}) {
-    const { metadata, ...sizeProps } = useNoteMetadata(note);
-    const [ originalFileName ] = useNoteLabel(note, "originalFileName");
-    const noteTypeMapping = useMemo(() => NOTE_TYPES.find(t => t.type === noteType), [ noteType ]);
-
-    return (
-        <div className="note-info-content">
-            <ul>
-                {originalFileName && <NoteInfoValue text={t("file_properties.original_file_name")} value={originalFileName} />}
-                <NoteInfoValue text={t("note_info_widget.created")} value={formatDateTime(metadata?.dateCreated)} />
-                <NoteInfoValue text={t("note_info_widget.modified")} value={formatDateTime(metadata?.dateModified)} />
-                {noteTypeMapping && <NoteInfoValue text={t("note_info_widget.type")} value={<><Icon icon={`bx ${noteTypeMapping.icon ?? NOTE_TYPE_ICONS[noteType]}`}/>{" "}{noteTypeMapping?.title}</>} />}
-                {note.mime && <NoteInfoValue text={t("note_info_widget.mime")} value={note.mime} />}
-                <NoteInfoValue text={t("note_info_widget.note_id")} value={<code>{note.noteId}</code>} />
-                <NoteInfoValue text={t("note_info_widget.note_size")} title={t("note_info_widget.note_size_info")} value={<NoteSizeWidget {...sizeProps} />} />
-            </ul>
-
-            {showSimilarNotes && <LinkButton
-                text={t("note_info_widget.show_similar_notes")}
-                onClick={() => {
-                    dropdownRef?.current?.hide();
-                    showSimilarNotes();
-                }}
-            />}
-        </div>
-    );
-}
-
-function NoteInfoValue({ text, title, value }: { text: string; title?: string, value: ComponentChildren }) {
-    return (
-        <li>
-            <strong title={title}>{text}{": "}</strong>
-            <span>{value}</span>
-        </li>
     );
 }
 //#endregion
 
 //#region Backlinks
-/** What points at the note is listed in the sidebar's connections tab, which the badge is the way to. */
+const preloadBacklinks = () => preloadLazyModule(loadBacklinks);
+
+/**
+ * What points at the note, in a dropdown of the badge naming them — the same list the sidebar's
+ * connections tab holds, which stays the place to keep it open beside the note.
+ */
 function BacklinksBadge({ note, viewScope }: StatusBarContext) {
     const count = useBacklinkCount(note, viewScope?.viewMode === "default");
-    const toggleBacklinks = useConnectionsToggle("backlinks");
 
     return (note && count > 0 &&
-        <StatusBarButton
-            className="backlinks-badge right-pane-peek-source"
+        <StatusBarDropdown
+            panel
+            className="backlinks-badge"
             icon="bx bx-link"
             text={t("status_bar.backlinks", { count })}
             title={t("status_bar.backlinks_title", { count })}
-            onClick={toggleBacklinks}
-        />
+            dropdownContainerClassName="dropdown-backlinks"
+            scrollable
+            preload={preloadBacklinks}
+        >
+            <WithLazyModule load={loadBacklinks}>
+                {({ BacklinksWidget }) => <BacklinksWidget note={note} />}
+            </WithLazyModule>
+        </StatusBarDropdown>
     );
 }
 //#endregion
 
 //#region Attachment count
 function AttachmentCount({ note }: StatusBarContext) {
-    const attachments = useAttachments(note);
-    const count = attachments.length;
+    const count = useUserAttachmentCount(note);
 
     return (note && count > 0 &&
         <StatusBarButton
@@ -330,6 +343,14 @@ function AttachmentCount({ note }: StatusBarContext) {
         />
     );
 }
+
+/** The number of attachments placed on the note, leaving out the ones Trilium generates. */
+export function useUserAttachmentCount(note: FNote) {
+    const attachments = useAttachments(note);
+    return useMemo(
+        () => partitionAttachmentsByGroup(attachments, note.type).user.length,
+        [ attachments, note.type ]);
+}
 //#endregion
 
 //#region Attributes
@@ -338,24 +359,10 @@ interface AttributesProps extends StatusBarContext {
     setAttributesShown: (shown: boolean) => void;
 }
 
+const preloadAttributesPane = () => preloadLazyModule(loadAttributesPane);
+
 function AttributesButton({ note, attributesShown, setAttributesShown }: AttributesProps) {
-    const [ count, setCount ] = useState(note.attributes.length);
-
-    const getAttributeCount = useCallback((note: FNote) => {
-        return note.getAttributes().filter(a => !a.isAutoLink).length;
-    }, []);
-
-    // React to note changes.
-    useEffect(() => {
-        setCount(getAttributeCount(note));
-    }, [ note, getAttributeCount ]);
-
-    // React to changes in count.
-    useTriliumEvent("entitiesReloaded", (({loadResults}) => {
-        if (loadResults.getAttributeRows().some(attr => attributes.isAffecting(attr, note))) {
-            setCount(getAttributeCount(note));
-        }
-    }));
+    const count = useAttributeCount(note);
 
     return (
         <StatusBarButton
@@ -364,245 +371,113 @@ function AttributesButton({ note, attributesShown, setAttributesShown }: Attribu
             title={t("status_bar.attributes_title")}
             text={t("status_bar.attributes", { count })}
             active={attributesShown}
+            preload={preloadAttributesPane}
             onClick={() => setAttributesShown(!attributesShown)}
         />
     );
 }
 
+/** The number of attributes of the note, owned and inherited, leaving out the links its content makes. */
+export function useAttributeCount(note: FNote) {
+    const [ count, setCount ] = useState(() => getAttributeCount(note));
+
+    useEffect(() => setCount(getAttributeCount(note)), [ note ]);
+    useTriliumEvent("entitiesReloaded", ({ loadResults }) => {
+        if (loadResults.getAttributeRows().some(attr => attributes.isAffecting(attr, note))) {
+            setCount(getAttributeCount(note));
+        }
+    });
+
+    return count;
+}
+
+function getAttributeCount(note: FNote) {
+    return note.getAttributes().filter(a => !a.isAutoLink).length;
+}
+
+/**
+ * Loads the attributes panel the first time it opens, and keeps it mounted afterwards so that the
+ * imperative handlers of its editor keep working.
+ *
+ * The panel's own `Component` holds the editor's command handlers, since the bar's parent can be
+ * `appContext`, whose `triggerCommand()` does not look at its own methods.
+ */
 function AttributesPane({ note, noteContext, attributesShown, setAttributesShown }: AttributesProps) {
     const parentComponent = useContext(ParentComponent);
-    const api = useRef<AttributeEditorImperativeHandlers>(null);
+    const [ host ] = useState(() => new Component());
+    useLayoutEffect(() => {
+        if (!parentComponent) return;
+        parentComponent.child(host);
+        return () => parentComponent.removeChild(host);
+    }, [ parentComponent, host ]);
 
-    // The attribute editor pulls in CKEditor, so it is only mounted once the panel has been
-    // opened (and stays mounted afterwards so the imperative handlers keep working).
-    const [ editorMounted, setEditorMounted ] = useState(false);
+    const [ isMounted, setMounted ] = useState(false);
     useEffect(() => {
         if (attributesShown) {
-            setEditorMounted(true);
+            setMounted(true);
         }
     }, [ attributesShown ]);
 
-    const context = parentComponent && {
-        componentId: parentComponent.componentId,
-        note,
-        hidden: !note
-    };
-
-    // Show on keyboard shortcuts.
-    useTriliumEvents([ "addNewLabel", "addNewRelation" ], () => setAttributesShown(true));
+    // Show on keyboard shortcuts. The editor is not listening until it mounts, so it is handed the first one.
+    const [ initialCommand, setInitialCommand ] = useState<"addNewLabel" | "addNewRelation">();
+    useTriliumEvents([ "addNewLabel", "addNewRelation" ], (_, eventName) => {
+        if (!isMounted) {
+            setInitialCommand(eventName);
+        }
+        setAttributesShown(true);
+    });
     useTriliumEvents([ "toggleRibbonTabOwnedAttributes", "toggleRibbonTabInheritedAttributes" ], () => setAttributesShown(!attributesShown));
 
-    // Auto-focus the owned attributes.
-    useEffect(() => api.current?.focus(), [ attributesShown ]);
-
-    // Interaction with the attribute editor.
-    useLegacyImperativeHandlers(useMemo(() => ({
-        saveAttributesCommand: () => api.current?.save(),
-        reloadAttributesCommand: () => api.current?.refresh(),
-        updateAttributeListCommand: ({ attributes }) => api.current?.renderOwnedAttributes(attributes)
-    }), [ api ]));
-
-    return (context &&
-        <BottomPanel title={t("attributes_panel.title")}
-            className="attribute-list"
-            visible={attributesShown}
-            setVisible={setAttributesShown}
-            helpPage={ATTRIBUTE_HELP_PAGE}
-            helpContent={<AttributeHelp />}>
-
-            <span class="attributes-panel-label">{t("inherited_attribute_list.title")}</span>
-            <InheritedAttributesTab {...context} emptyListString="inherited_attribute_list.none" />
-
-            {editorMounted && <AttributeEditor
-                {...context}
-                api={api}
-                ntxId={noteContext.ntxId}
-                // The panel's title bar already carries the same help.
-                hideHelpButton
-            />}
-        </BottomPanel>
+    return (isMounted &&
+        <WithLazyModule load={loadAttributesPane}>
+            {({ default: Pane }) => (
+                <ParentComponent.Provider value={host}>
+                    <Pane
+                        note={note}
+                        noteContext={noteContext}
+                        attributesShown={attributesShown}
+                        setAttributesShown={setAttributesShown}
+                        initialCommand={initialCommand}
+                    />
+                </ParentComponent.Provider>
+            )}
+        </WithLazyModule>
     );
 }
 //#endregion
 
 //#region Note paths
-/** Where the note sits in the tree is listed in the sidebar's connections tab, which the badge is the way to. */
-function NotePaths({ note, hoistedNoteId }: StatusBarContext) {
+const preloadNotePaths = () => preloadLazyModule(loadNotePaths);
+
+/**
+ * Where the note sits in the tree, in a dropdown of the badge counting the places — the same list the
+ * sidebar's connections tab holds, which stays the place to keep it open beside the note.
+ */
+function NotePaths({ note, hoistedNoteId, notePath }: StatusBarContext) {
+    const dropdownRef = useRef<DropdownHandle>(null);
     const sortedNotePaths = useSortedNotePaths(note, hoistedNoteId);
     const count = sortedNotePaths?.length ?? 0;
-    const toggleNotePaths = useConnectionsToggle("notePaths");
 
     // Keyboard shortcut.
-    useTriliumEvent("toggleRibbonTabNotePaths", toggleNotePaths);
+    useTriliumEvent("toggleRibbonTabNotePaths", () => dropdownRef.current?.show());
 
     return (
-        <StatusBarButton
-            className="note-paths-button right-pane-peek-source"
+        <StatusBarDropdown
+            panel
+            className="note-paths-button"
             icon="bx bx-directions"
             title={t("status_bar.note_paths_title")}
             text={t("status_bar.note_paths", { count })}
-            onClick={toggleNotePaths}
-        />
-    );
-}
-//#endregion
-
-//#region Tab width switcher
-const TAB_WIDTH_OPTIONS = [1, 2, 3, 4, 6, 8] as const;
-
-function TabWidthSwitcher({ note, noteContext }: StatusBarContext) {
-    const noteType = useNoteProperty(note, "type");
-    const [ globalTabWidth ] = useTriliumOptionInt("codeNoteTabWidth");
-    const [ globalUseTabs ] = useTriliumOptionBool("codeNoteIndentWithTabs");
-    const [ noteTabWidth, setNoteTabWidth ] = useNoteLabelInt(note, "tabWidth");
-    const [ noteUseTabs, setNoteUseTabs ] = useNoteLabelOptionalBool(note, "indentWithTabs");
-    const effectiveTabWidth = noteTabWidth ?? globalTabWidth ?? 4;
-    const effectiveUseTabs = noteUseTabs ?? globalUseTabs;
-    const hasWidthOverride = noteTabWidth != null;
-    const hasStyleOverride = noteUseTabs != null;
-
-    const reindentTo = async (targetUseTabs: boolean, targetWidth: number) => {
-        const editor = await noteContext.getCodeEditor();
-        if (!editor) return;
-        const converted = convertIndentation(
-            editor.getText(),
-            { useTabs: effectiveUseTabs, width: effectiveTabWidth },
-            { useTabs: targetUseTabs, width: targetWidth }
-        );
-        if (converted !== editor.getText()) {
-            editor.setText(converted);
-        }
-        setNoteTabWidth(targetWidth);
-        setNoteUseTabs(targetUseTabs);
-    };
-
-    const statusText = effectiveUseTabs
-        ? t("status_bar.tab_width_tabs", { width: effectiveTabWidth })
-        : t("status_bar.tab_width_spaces_short", { width: effectiveTabWidth });
-
-    return (noteType === "code" &&
-        <StatusBarDropdown
-            icon="bx bx-right-indent"
-            text={statusText}
-            title={t("status_bar.tab_width_title")}
+            dropdownRef={dropdownRef}
+            dropdownContainerClassName="dropdown-note-paths"
+            preload={preloadNotePaths}
         >
-            <FormListHeader text={t("status_bar.tab_width_style_header")} />
-            <FormListItem
-                checked={!effectiveUseTabs}
-                onClick={() => setNoteUseTabs(false)}
-            >
-                {t("status_bar.tab_width_style_spaces")}
-            </FormListItem>
-            <FormListItem
-                checked={effectiveUseTabs}
-                onClick={() => setNoteUseTabs(true)}
-            >
-                {t("status_bar.tab_width_style_tabs")}
-            </FormListItem>
-            {hasStyleOverride &&
-                <FormListItem icon="bx bx-x" onClick={() => setNoteUseTabs(null)}>
-                    {t("status_bar.tab_width_use_default_style", {
-                        style: globalUseTabs ? t("status_bar.tab_width_style_tabs") : t("status_bar.tab_width_style_spaces")
-                    })}
-                </FormListItem>
-            }
-
-            <FormListHeader text={t("status_bar.tab_width_display_header")} />
-            {TAB_WIDTH_OPTIONS.map(size => (
-                <FormListItem
-                    key={`display-${size}`}
-                    checked={effectiveTabWidth === size}
-                    onClick={() => setNoteTabWidth(size)}
-                >
-                    {t("status_bar.tab_width_spaces", { count: size })}
-                </FormListItem>
-            ))}
-            {hasWidthOverride &&
-                <FormListItem icon="bx bx-x" onClick={() => setNoteTabWidth(null)}>
-                    {t("status_bar.tab_width_use_default", { width: globalTabWidth })}
-                </FormListItem>
-            }
-
-            <FormListHeader text={t("status_bar.tab_width_reindent_header")} />
-            {TAB_WIDTH_OPTIONS.map(size => (
-                <FormListItem
-                    key={`reindent-spaces-${size}`}
-                    disabled={!effectiveUseTabs && effectiveTabWidth === size}
-                    onClick={() => reindentTo(false, size)}
-                >
-                    {t("status_bar.tab_width_spaces", { count: size })}
-                </FormListItem>
-            ))}
-            <FormListItem
-                disabled={effectiveUseTabs}
-                onClick={() => reindentTo(true, effectiveTabWidth)}
-            >
-                {t("status_bar.tab_width_style_tabs")}
-            </FormListItem>
+            <WithLazyModule load={loadNotePaths}>
+                {({ NotePathsWidget }) => (
+                    <NotePathsWidget sortedNotePaths={sortedNotePaths} currentNotePath={notePath} />
+                )}
+            </WithLazyModule>
         </StatusBarDropdown>
     );
-}
-//#endregion
-
-//#region Code note switcher
-function CodeNoteSwitcher({ note }: StatusBarContext) {
-    const [ modalShown, setModalShown ] = useState(false);
-    const noteType = useNoteProperty(note, "type");
-    const currentNoteMime = useNoteProperty(note, "mime");
-    const { enabledMimeTypes, allMimeTypes } = useMimeTypes();
-    const correspondingMimeType = useMemo(() => (
-        allMimeTypes.find(m => m.mime === currentNoteMime)
-    ), [ allMimeTypes, currentNoteMime ]);
-
-    return (noteType === "code" &&
-        <>
-            <StatusBarDropdown
-                icon={correspondingMimeType?.icon ?? "bx bx-code-curly"}
-                text={correspondingMimeType?.title}
-                title={t("status_bar.code_note_switcher")}
-                dropdownContainerClassName="dropdown-code-note-switcher tn-dropdown-menu-scrollable"
-            >
-                <NoteTypeCodeNoteList
-                    currentMimeType={currentNoteMime}
-                    mimeTypes={enabledMimeTypes}
-                    changeNoteType={(type, mime) => server.put(`notes/${note.noteId}/type`, { type, mime })}
-                    setModalShown={() => setModalShown(true)}
-                />
-            </StatusBarDropdown>
-            {createPortal(
-                <NoteTypeOptionsModal modalShown={modalShown} setModalShown={setModalShown} />,
-                document.body
-            )}
-        </>
-    );
-}
-//#endregion
-
-//#region Bottom panel
-
-interface BottomPanelParams {
-    children: ComponentChildren;
-    title: string;
-    visible: boolean;
-    setVisible?: (visible: boolean) => void;
-    className?: string;
-    helpPage?: string;
-    /** Inline help shown by the title bar's `?`; without it the `?` opens {@link helpPage} directly. */
-    helpContent?: ComponentChildren;
-}
-
-function BottomPanel({ children, title, visible, setVisible, className, helpPage, helpContent }: BottomPanelParams) {
-    return <div className={clsx("bottom-panel", className, {"hidden-ext": !visible})}>
-        <div className="bottom-panel-title-bar">
-            <span className="bottom-panel-title-bar-caption">{title}</span>
-            {helpContent
-                ? <HelpDropdown helpPage={helpPage}>{helpContent}</HelpDropdown>
-                : helpPage && <button class="icon-action bx bx-help-circle" onClick={() => openInAppHelpFromUrl(helpPage)} title={t("open-help-page")} />}
-            <button class="icon-action bx bx-x" onClick={() => setVisible?.(false)} />
-        </div>
-        <div class={clsx("bottom-panel-content")}>
-            {children}
-        </div>
-    </div>;
 }
 //#endregion

@@ -2,31 +2,31 @@ import { render } from "preact";
 import { act } from "preact/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-// The real box is an Algolia autocomplete bound to jQuery, which is not loaded here; the mock hands
-// the test the props instead, `noteIdChanged` being the one the field's behaviour hangs off. The ref
-// is forwarded to the box it builds, as the real field forwards it to the box the plugin builds.
-const autocomplete = vi.hoisted(() => ({ current: null as Record<string, unknown> | null }));
+// The mock hands the test the props of the box, `noteIdChanged` being the one the field's behavior
+// hangs off, and the field a handle whose `clear` it can watch.
+const { autocomplete, clear } = vi.hoisted(() => ({
+    autocomplete: { current: null as Record<string, unknown> | null },
+    clear: vi.fn()
+}));
 vi.mock("../react/NoteAutocomplete", async () => {
     const { h } = await import("preact");
     return {
         default: (props: Record<string, unknown>) => {
             autocomplete.current = props;
-            return h("input", { id: props.id as string | undefined, ref: props.inputRef });
+            const handleRef = props.handleRef as { current: unknown } | undefined;
+            if (handleRef) handleRef.current = { clear };
+            return h("input", {
+                id: props.id as string | undefined,
+                tabIndex: props.tabIndex as number | undefined
+            });
         }
     };
 });
 
-import $ from "jquery";
-
+import type FNote from "../../entities/fnote";
+import froca from "../../services/froca";
 import { buildNote } from "../../test/easy-froca";
 import RelationValuesInput, { RelationValueChips } from "./relation_values_input";
-
-// Taking a pick clears the box through the plugin, which holds text of its own; the plugin is not
-// loaded here, so its two calls are stubbed where jQuery keeps them.
-const setSelectedNotePath = vi.fn();
-type PluggedIn = { autocomplete(...args: unknown[]): PluggedIn; setSelectedNotePath(path: string): void };
-($.fn as unknown as PluggedIn).autocomplete = function (this: PluggedIn) { return this; };
-($.fn as unknown as PluggedIn).setSelectedNotePath = setSelectedNotePath;
 
 describe("RelationValuesInput", () => {
     let container: HTMLElement;
@@ -46,7 +46,7 @@ describe("RelationValuesInput", () => {
         return container;
     }
 
-    it("shows the targets as chips naming their notes, and drops the one pressed", async () => {
+    it("shows the targets as chips linking to their notes, and drops the one pressed", async () => {
         const alpha = buildNote({ title: "Alpha" });
         const beta = buildNote({ title: "Beta" });
         const onCommit = vi.fn();
@@ -55,8 +55,32 @@ describe("RelationValuesInput", () => {
         const chips = [ ...container.querySelectorAll(".tn-chip") ];
         expect(chips.map((chip) => chip.textContent?.trim())).toEqual([ "Alpha", "Beta" ]);
 
+        // The title is the only way from the field to a target already held, so it opens the note:
+        // an anchor, which is what the global handler navigates on. The icon stays outside it, so
+        // the hover underline does not run across the gap between the two.
+        const links = chips.map((chip) => chip.querySelector("a.tn-link"));
+        expect(links.map((link) => link?.getAttribute("href")))
+            .toEqual([ `#root/${alpha.noteId}`, `#root/${beta.noteId}` ]);
+        expect(links[0]?.textContent).toBe("Alpha");
+        expect(links[0]?.querySelector(".tn-icon")).toBeNull();
+
         await act(async () => chips[0]?.querySelector<HTMLElement>(".tn-chip-remove")?.click());
         expect(onCommit).toHaveBeenCalledWith([ beta.noteId ]);
+    });
+
+    it("titles a target once it is fetched, and leaves one that is gone untitled", async () => {
+        const late = buildNote({ title: "Late" });
+        const answers: ((notes: FNote[]) => void)[] = [];
+        vi.spyOn(froca, "getNoteFromCache").mockReturnValue(undefined);
+        vi.spyOn(froca, "getNotes")
+            .mockImplementation(() => new Promise((resolve) => answers.push(resolve)));
+        const titles = () => [ ...container.querySelectorAll(".tn-chip") ]
+            .map((chip) => chip.textContent?.trim());
+
+        await mount({ values: [ late.noteId, "deleted" ], onCommit: vi.fn() });
+        await act(async () => answers[0]([ late ]));
+        expect(titles()).toEqual([ "Late", "" ]);
+        vi.restoreAllMocks();
     });
 
     it("takes a picked note once, refusing a second of the same and a pick of nothing", async () => {
@@ -69,9 +93,8 @@ describe("RelationValuesInput", () => {
 
         await act(async () => pick(gamma.noteId));
         expect(onCommit).toHaveBeenCalledWith([ alpha.noteId, gamma.noteId ]);
-        // What was in the box is spent on the choice made: the plugin is told to let its text go,
-        // or it would write the picked title right back over the cleared box.
-        expect(setSelectedNotePath).toHaveBeenCalledWith("");
+        // What was in the box is spent on the choice made.
+        expect(clear).toHaveBeenCalled();
 
         // A target already held would come out as a second chip there is no telling apart — and
         // clearing the box reports an empty pick, which is not a target at all.
@@ -85,7 +108,6 @@ describe("RelationValuesInput", () => {
         await mount({ values: [], onCommit: vi.fn(), inputId: "field-id", tabIndex: 205 });
         const input = container.querySelector("input");
         expect(input?.id).toBe("field-id");
-        // Set onto the box by hand: the field does not carry the attribute through to it.
         expect(input?.getAttribute("tabindex")).toBe("205");
     });
 });

@@ -1,4 +1,5 @@
 import ExcelJS from "exceljs";
+import JSZip from "jszip";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -10,9 +11,11 @@ import {
     parseXlsxToWorkbook,
     toArrayBuffer
 } from "./parse_from_xlsx.js";
+import { renderSpreadsheetToXlsx } from "./render_to_xlsx.js";
 import {
     BorderStyle,
     CellValueType,
+    CustomRangeType,
     type DataValidationRule,
     HorizontalAlign,
     type ICellData,
@@ -780,6 +783,23 @@ describe("parseXlsxToWorkbook data validation", () => {
         return parsed[workbook.sheetOrder[sheetIndex]] ?? null;
     }
 
+    /**
+     * Writes a sheet with one list validation, then rewrites its `sqref` to `sqref`: the exceljs
+     * writer emits a single cell, while Excel writes the space-separated ranges a template carries.
+     */
+    async function withSqref(sqref: string, build: (ws: ExcelJS.Worksheet) => void): Promise<ArrayBuffer> {
+        const wb = new ExcelJS.Workbook();
+        const ws = wb.addWorksheet("S");
+        build(ws);
+        ws.getCell("B2").dataValidation = { type: "list", formulae: [ '"a,b"' ] };
+        const zip = await JSZip.loadAsync(await wb.xlsx.writeBuffer());
+        const sheetPath = "xl/worksheets/sheet1.xml";
+        const xml = await zip.file(sheetPath)?.async("string");
+        if (!xml?.includes('sqref="B2"')) throw new Error("validation fixture missing");
+        zip.file(sheetPath, xml.replace('sqref="B2"', `sqref="${sqref}"`));
+        return zip.generateAsync({ type: "arraybuffer" });
+    }
+
     it("imports an inline dropdown list, coalescing the cell range and JSON-encoding the options", async () => {
         // Mirrors the real file: a single sqref rectangle that exceljs expands to individual cells.
         const wb = new ExcelJS.Workbook();
@@ -884,6 +904,33 @@ describe("parseXlsxToWorkbook data validation", () => {
         expect(rule?.operator).toBeUndefined();
     });
 
+    it("keeps a validation range as one range instead of one entry per cell (#11228)", async () => {
+        // Import templates put a dropdown on whole columns down to row 65538; exceljs used to expand
+        // every such range into one model entry per cell, millions of them for a 39 KB file.
+        const buffer = await withSqref("A3:A65538 C3:D65538", (ws) => {
+            ws.getCell("A1").value = "header";
+        });
+
+        const wb = new ExcelJS.Workbook();
+        await wb.xlsx.load(buffer);
+        expect(Object.keys(wb.worksheets[0].dataValidations.model)).toEqual([ "A3:A65538", "C3:D65538" ]);
+
+        const { workbook } = await parseXlsxToWorkbook(buffer);
+        expect(validationsOf(workbook)?.[0]?.ranges).toEqual([
+            { startRow: 2, endRow: 65537, startColumn: 0, endColumn: 0 },
+            { startRow: 2, endRow: 65537, startColumn: 2, endColumn: 3 }
+        ]);
+    });
+
+    it("skips the empty token a padded sqref leaves, and coalesces its single cells", async () => {
+        const buffer = await withSqref(" A1 A2 B1 B2", () => {});
+
+        const { workbook } = await parseXlsxToWorkbook(buffer);
+        expect(validationsOf(workbook)?.[0]?.ranges).toEqual([
+            { startRow: 0, endRow: 1, startColumn: 0, endColumn: 1 }
+        ]);
+    });
+
     it("drops a list validation that carries no options", async () => {
         const wb = new ExcelJS.Workbook();
         const ws = wb.addWorksheet("S");
@@ -968,5 +1015,74 @@ describe("parseRange", () => {
         expect(parseRange("zzz")).toBeNull();
         // A malformed end endpoint yields null too (covers the `!end` half of the guard).
         expect(parseRange("A1:zz")).toBeNull();
+        expect(parseRange("$A$1: $XFD$1048576")).toEqual({ startRow: 0, endRow: 1048575, startColumn: 0, endColumn: 16383 });
+    });
+});
+
+describe("hyperlinks", () => {
+    it("carries the link into the document Univer stores it in", async () => {
+        const sheet = await roundTrip((wb) => {
+            const ws = wb.addWorksheet("Sheet1");
+            ws.getCell("A1").value = { text: "Supplier", hyperlink: "https://example.com/pen" };
+        });
+
+        const cell = cellA1(sheet);
+        expect(cell?.v).toBe("Supplier");
+        expect(cell?.t).toBe(CellValueType.STRING);
+        expect(cell?.p?.body).toEqual({
+            dataStream: "Supplier\r\n",
+            textRuns: [{ ts: {}, st: 0, ed: 8 }],
+            paragraphs: [{ startIndex: 8 }],
+            sectionBreaks: [{ startIndex: 9 }],
+            customRanges: [{
+                rangeId: "link-A1",
+                rangeType: CustomRangeType.HYPERLINK,
+                startIndex: 0,
+                endIndex: 7,
+                properties: { url: "https://example.com/pen", refId: "link-A1" }
+            }]
+        });
+    });
+
+    it("keeps the display text alone when the target is unsafe", async () => {
+        const sheet = await roundTrip((wb) => {
+            const ws = wb.addWorksheet("Sheet1");
+            ws.getCell("A1").value = { text: "Supplier", hyperlink: "javascript:alert(1)" };
+        });
+
+        expect(cellA1(sheet)?.v).toBe("Supplier");
+        expect(cellA1(sheet)?.p).toBeUndefined();
+    });
+
+    it("survives an export and re-import of the same workbook", async () => {
+        const exported = await renderSpreadsheetToXlsx(JSON.stringify({
+            version: 1,
+            workbook: {
+                sheetOrder: ["s1"],
+                styles: {},
+                sheets: {
+                    s1: {
+                        id: "s1", name: "Sheet1", hidden: 0, mergeData: [], rowData: {}, columnData: {},
+                        cellData: {
+                            "0": {
+                                "0": {
+                                    p: {
+                                        body: {
+                                            dataStream: "Pen\r\n",
+                                            customRanges: [{ startIndex: 0, endIndex: 2, properties: { url: "https://example.com/pen" } }]
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }));
+
+        const { workbook } = await parseXlsxToWorkbook(exported as ArrayBuffer);
+        const cell = cellA1(workbook.sheets[workbook.sheetOrder[0]]);
+        expect(cell?.v).toBe("Pen");
+        expect(cell?.p?.body?.customRanges?.[0]?.properties?.url).toBe("https://example.com/pen");
     });
 });

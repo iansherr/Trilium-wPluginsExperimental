@@ -7,6 +7,9 @@
       "path": "./packages/commons"
     },
     {
+      "path": "./packages/plugin-sdk"
+    },
+    {
       "path": "./packages/turndown-plugin-gfm"
     },
     {
@@ -25,6 +28,9 @@
       "path": "./apps/desktop"
     },
     {
+      "path": "./apps/standalone"
+    },
+    {
       "path": "./apps/website"
     },
     {
@@ -35,9 +41,6 @@
     },
     {
       "path": "./apps/edit-docs"
-    },
-    {
-      "path": "./packages/express-partial-content"
     },
     {
       "path": "./apps/db-compare"
@@ -59,6 +62,9 @@
     },
     {
       "path": "./scripts"
+    },
+    {
+      "path": "./apps/showcase"
     },
     {
       "path": "./apps/script-deployer"

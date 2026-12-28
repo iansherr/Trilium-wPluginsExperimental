@@ -3,7 +3,7 @@ import { cls, options as optionService } from "@triliumnext/core";
 import { parse } from "node-html-parser";
 import { beforeAll, describe, expect, it } from "vitest";
 
-import converter from "./converter.js";
+import converter, { parseColor } from "./converter.js";
 
 beforeAll(() => {
     // The shared fixture DB predates `<u>` being allowlisted; align the sanitizer's allowed tags with
@@ -141,8 +141,8 @@ const TAGS_SAMPLE = `<html lang="en-US">
 </html>`;
 
 // Real OneNote source (web-OneNote Graph export): the decorative (non-checkbox) note tags. Each is a
-// paragraph carrying a `data-tag` that OneNote renders as an icon — we render it as an emoji prefix.
-const EMOJI_TAGS_SAMPLE = `<html lang="en-US">
+// paragraph carrying a `data-tag` that OneNote renders as an icon — we render it as an icon prefix.
+const DECORATIVE_TAGS_SAMPLE = `<html lang="en-US">
     <body data-absolute-enabled="true" style="font-family:Calibri;font-size:11pt">
         <div style="position:absolute;left:48px;top:115px;width:624px">
             <p data-tag="important" style="margin-top:0pt;margin-bottom:0pt">Important</p>
@@ -150,6 +150,17 @@ const EMOJI_TAGS_SAMPLE = `<html lang="en-US">
             <p data-tag="idea" style="margin-top:0pt;margin-bottom:0pt">Idea</p>
             <p data-tag="password" style="margin-top:0pt;margin-bottom:0pt">Password</p>
             <p data-tag="phone-number" style="margin-top:0pt;margin-bottom:0pt">Phone number</p>
+        </div>
+    </body>
+</html>`;
+
+// Constructed from the same shapes: the Project A/B tags, whose glyph is a character Boxicons has no
+// icon for.
+const CHARACTER_TAGS_SAMPLE = `<html lang="en-US">
+    <body data-absolute-enabled="true" style="font-family:Calibri;font-size:11pt">
+        <div style="position:absolute;left:48px;top:115px;width:624px">
+            <p data-tag="project-a" style="margin-top:0pt;margin-bottom:0pt">First project</p>
+            <p data-tag="project-b" style="margin-top:0pt;margin-bottom:0pt">Second project</p>
         </div>
     </body>
 </html>`;
@@ -369,6 +380,43 @@ describe("convertPageHtml", () => {
         expect(paragraphs).toEqual(["unplaced", "left", "right"]);
     });
 
+    it("places an image that lies on the page by itself between the outlines above and below it", () => {
+        const sample = `<body>
+            <div style="position:absolute;left:48px;top:115px;width:576px"><p>above</p></div>
+            <img width="638" height="391" src="https://graph.microsoft.com/v1.0/me/onenote/resources/img/$value" style="position:absolute;left:576px;top:475px" />
+            <div style="position:absolute;left:96px;top:907px;width:624px"><p>below</p></div>
+        </body>`;
+        const root = parse(converter.convertPageHtml(sample));
+        const order = root.querySelectorAll("p, img").map((el) => el.tagName === "IMG" ? "image" : el.textContent.trim());
+        expect(order).toEqual(["above", "image", "below"]);
+    });
+
+    it("turns an embedded YouTube video into the link preview that plays it, keeping its link and shape", () => {
+        const sample = `<body><div style="position:absolute;left:48px;top:115px;width:576px">
+            <p><a href="https://youtu.be/zGQjc5dXV4A?t=211">Video</a></p>
+            <br />
+            <iframe width="480" height="270" data-original-src="https://youtu.be/zGQjc5dXV4A?t=211" src="https://www.youtube.com/embed/zGQjc5dXV4A?start=211&feature=oembed&autoplay=true" />
+            <iframe width="480" height="270" src="https://example.com/player" />
+            <iframe data-original-src="https://youtu.be/bbbbbbbbbbb" />
+            <iframe />
+        </div></body>`;
+        const root = parse(converter.convertPageHtml(sample));
+        const embed = root.querySelector("section.link-embed");
+        expect(embed?.attributes).toMatchObject({
+            "data-url": "https://youtu.be/zGQjc5dXV4A?t=211",
+            "data-embed-type": "youtube",
+            "data-aspect-ratio": "480/270"
+        });
+        // A player without a size plays in the default shape, and one without an address goes away.
+        const [ , unsized ] = root.querySelectorAll("section");
+        expect(unsized?.attributes).toMatchObject({ "data-url": "https://youtu.be/bbbbbbbbbbb", "data-embed-type": "youtube" });
+        expect(unsized?.getAttribute("data-aspect-ratio")).toBeUndefined();
+        expect(root.querySelectorAll("section")).toHaveLength(2);
+        expect(root.querySelectorAll("iframe")).toHaveLength(0);
+        // Another player keeps its address as a link.
+        expect(root.querySelector('a[href="https://example.com/player"]')).not.toBeNull();
+    });
+
     it("moves OneNote list marker types from <li> onto the list, mapping alpha to latin", () => {
         const out = converter.convertPageHtml(LISTS_SAMPLE);
         const root = parse(out);
@@ -529,42 +577,55 @@ describe("convertPageHtml", () => {
         expect(root.querySelectorAll(`input[type="checkbox"]`)).toHaveLength(4);
         // Only the schedule-meeting:completed item is checked.
         expect(root.querySelectorAll("input[checked]")).toHaveLength(1);
-        // Each meaningful checkbox tag keeps an inner emoji alongside the checkbox.
+        // Each meaningful checkbox tag keeps an inner glyph alongside the checkbox — an icon, or the
+        // emoji for the priorities, whose glyph is a numeral.
         expect(out).toContain("1️⃣ Priority 1");
-        expect(out).toContain("📅 Schedule meeting");
-        expect(out).toContain("🗣️ Discuss with Manager");
-        expect(out).toContain("📋 Client Request");
+        expect(out).toContain(`${icon("bx-calendar")} Schedule meeting`);
+        expect(out).toContain(`${icon("bx-conversation")} Discuss with Manager`);
+        expect(out).toContain(`${icon("bx-clipboard")} Client Request`);
         // The raw data-tag attribute is consumed, not left on the output.
         expect(out).not.toContain("data-tag");
     });
 
-    it("renders decorative tags as an emoji prefix, leaving the paragraph in place", () => {
-        const out = converter.convertPageHtml(EMOJI_TAGS_SAMPLE);
+    it("renders decorative tags as an icon prefix, leaving the paragraph in place", () => {
+        const out = converter.convertPageHtml(DECORATIVE_TAGS_SAMPLE);
         const root = parse(out);
 
         // No checkbox tags here, so nothing becomes a task list.
         expect(root.querySelectorAll("ul.todo-list")).toHaveLength(0);
         expect(root.querySelectorAll("p")).toHaveLength(5);
-        expect(out).toContain("⭐ Important");
-        expect(out).toContain("❓ Question");
-        expect(out).toContain("💡 Idea");
-        expect(out).toContain("🔑 Password");
-        expect(out).toContain("📞 Phone number");
+        expect(out).toContain(`${icon("bx-star")} Important`);
+        expect(out).toContain(`${icon("bx-help-circle")} Question`);
+        expect(out).toContain(`${icon("bx-bulb")} Idea`);
+        expect(out).toContain(`${icon("bx-key")} Password`);
+        expect(out).toContain(`${icon("bx-phone")} Phone number`);
         expect(out).not.toContain("data-tag");
+
+        // The sanitizer keeps the empty span and its classes, which is the whole of an icon.
+        expect(root.querySelectorAll("span.tn-icon")).toHaveLength(5);
+    });
+
+    it("keeps an emoji for the tags whose glyph is a character", () => {
+        const out = converter.convertPageHtml(CHARACTER_TAGS_SAMPLE);
+
+        // Boxicons has no alphabet, so Project A/B stay the boxed letters OneNote draws.
+        expect(out).toContain("🅰️ First project");
+        expect(out).toContain("🅱️ Second project");
+        expect(out).not.toContain("tn-icon");
     });
 
     it("supports multiple comma-separated tags on one paragraph", () => {
         const out = converter.convertPageHtml(MULTI_TAGS_SAMPLE);
         const root = parse(out);
 
-        // The checkbox tag turns its paragraph into a task item, prefixed with the decorative emoji.
+        // The checkbox tag turns its paragraph into a task item, prefixed with the decorative icons.
         expect(root.querySelectorAll("ul.todo-list")).toHaveLength(1);
         expect(root.querySelectorAll(`input[type="checkbox"]`)).toHaveLength(1);
         expect(root.querySelectorAll("input[checked]")).toHaveLength(0);
-        expect(out).toContain("⭐❓ Todo plus star plus question");
+        expect(out).toContain(`${icon("bx-star")}${icon("bx-help-circle")} Todo plus star plus question`);
 
-        // The decorative-only paragraph stays a <p>, prefixed with both emoji.
-        expect(out).toContain("🎬📚 Movie and book");
+        // The decorative-only paragraph stays a <p>, prefixed with both icons.
+        expect(out).toContain(`${icon("bx-movie")}${icon("bx-book")} Movie and book`);
     });
 
     it("normalizes OneNote resource references so the importer can rewrite them", () => {
@@ -633,6 +694,18 @@ describe("convertPageHtml", () => {
         expect(figure).toBeTruthy();
         expect(figure?.querySelector("figcaption")).toBeFalsy();
         expect(figure?.querySelector("img")?.getAttribute("style")).toContain("aspect-ratio:480/441");
+    });
+
+    it("adds no aspect ratio to a floating image without usable dimensions or with one already set", () => {
+        const src = "https://graph.microsoft.com/v1.0/users('me')/onenote/resources/0-x!1-y!sz/$value";
+        const out = converter.convertPageHtml(`<body><div>`
+            + `<img src="${src}" /><br />`
+            + `<img width="auto" height="10" src="${src}" /><br />`
+            + `<img width="40" height="20" style="aspect-ratio:4/3" src="${src}" /></div></body>`);
+        const images = parse(out).querySelectorAll("figure.image > img");
+
+        expect(images).toHaveLength(3);
+        expect(images.map((img) => img.getAttribute("style") ?? "")).toEqual(["", "", "aspect-ratio:4/3"]);
     });
 
     it("leaves an inline image (inside a paragraph) unwrapped", () => {
@@ -890,3 +963,135 @@ describe("extractPageCreatedDate", () => {
         expect(converter.extractPageCreatedDate(`<html><head><meta name="created" /></head><body></body></html>`)).toBeUndefined();
     });
 });
+
+describe("convertPageLayout", () => {
+    const RESOURCES = "https://graph.microsoft.com/v1.0/me/onenote/resources";
+
+    it("keeps each text box, and each image lying by itself, at its place on the page", () => {
+        const layout = converter.convertPageLayout(`<html><body data-absolute-enabled="true" style="font-family:Calibri;font-size:11pt">
+            <div style="position:absolute;left:444px;top:235px;width:624px"><ul><li style="font-family:Aptos">List goes here</li></ul></div>
+            <!-- InkNode is not supported -->
+            <img width="480" height="270" src="${RESOURCES}/img1/$value" data-fullres-src="${RESOURCES}/full/$value" style="position:absolute;left:120px;top:835px" />
+            <div style="position:absolute;left:48px;top:163px;width:720px"><p style="margin-top:0pt;margin-bottom:0pt">Hi <span style="background-color:yellow">there</span></p><img width="20" height="10" src="${RESOURCES}/img2/$value" /></div>
+            <div style="position:absolute;left:10px;top:10px;width:100px"><br /></div>
+            <img src="${RESOURCES}/img3/$value" style="position:absolute;left:5px;top:2000px" />
+            <p>Loose text</p>
+        </body></html>`);
+
+        // 11pt is 14.67 px.
+        expect(layout.fontSize).toBeCloseTo(11 * 96 / 72);
+        expect(layout.images).toEqual([ { x: 120, y: 835, width: 480, height: 270, url: `${RESOURCES}/img1/$value` } ]);
+
+        // The boxes are in reading order. Text without a position goes where a new page starts,
+        // an image without a size stays in a box of its own, and an empty box is left out.
+        expect(layout.texts.map(({ x, y, width }) => [ x, y, width ])).toEqual([
+            [ 48, 115, 624 ], [ 48, 163, 720 ], [ 444, 235, 624 ], [ 5, 2000, 624 ]
+        ]);
+        const [ loose, formatted, list, picture ] = layout.texts.map(({ html }) => parse(html));
+        expect(loose.querySelector("p")?.textContent).toBe("Loose text");
+        expect(loose.querySelectorAll("img, li")).toHaveLength(0);
+        // The content of a box is converted as the content of a text note is.
+        expect(formatted.querySelector("span")?.getAttribute("style")).toBe("background-color:#ffff00");
+        expect(formatted.querySelector("figure.image > img")?.getAttribute("src")).toBe(`${RESOURCES}/img2/$value`);
+        expect(list.querySelectorAll("li").map((item) => item.textContent)).toEqual([ "List goes here" ]);
+        expect(picture.querySelector("img")?.getAttribute("src")).toBe(`${RESOURCES}/img3/$value`);
+        // A box holds the content of its outline, without the outline itself.
+        expect(layout.texts[2].html).toBe("<ul><li>List goes here</li></ul>");
+        for (const { html } of layout.texts) {
+            expect(html).not.toMatch(/position|data-onenote|InkNode|^<div/);
+        }
+    });
+
+    it("places a box without a position in the corner, and orders boxes at one height from the left", () => {
+        const { texts } = converter.convertPageLayout(`<html><body data-absolute-enabled="true">
+            <div style="position:absolute;left:300px;top:50px;width:100px"><p>Right</p></div>
+            <div style="position:absolute;left:20px;top:50px;width:100px"><p>Left</p></div>
+            <div style="position:absolute;width:100px"><p>Corner</p></div>
+        </body></html>`);
+        expect(texts.map(({ x, y, html }) => [ x, y, parse(html).textContent ])).toEqual([
+            [ 0, 0, "Corner" ], [ 20, 50, "Left" ], [ 300, 50, "Right" ]
+        ]);
+    });
+
+    it("gives a table in a text box the markup of a text note's table, at the width it had", () => {
+        const { texts } = converter.convertPageLayout(`<html><body data-absolute-enabled="true">
+            <div style="position:absolute;left:48px;top:100px;width:720px">
+                <table style="border:1px solid;border-collapse:collapse"><tr><td style="border:1px solid">Hi there</td><td style="border:1px solid">How are you</td></tr></table>
+            </div>
+            <div style="position:absolute;left:48px;top:300px;width:720px">
+                <table><tr><td style="width:150">a</td><td style="width:50">b</td></tr></table>
+            </div>
+        </body></html>`);
+        const [ plain, resized ] = texts.map(({ html }) => parse(html));
+
+        // The preview of a box styles a table through its figure, as the text editor writes it.
+        // Without column widths the table is as wide as its content, which the stylesheet sees to.
+        const plainFigure = plain.querySelector("figure.table");
+        expect(plainFigure?.getAttribute("style")).toBeUndefined();
+        expect(plainFigure?.querySelectorAll("table td").map((cell) => cell.textContent)).toEqual([ "Hi there", "How are you" ]);
+        expect(plain.querySelectorAll("figure.table")).toHaveLength(1);
+
+        // Column widths add up to the width of the table, in pixels as on the page, where a text
+        // note stretches the table to its own width.
+        const resizedFigure = resized.querySelector("figure.table");
+        expect(resizedFigure?.getAttribute("style")).toBe("width:200px");
+        expect(resized.querySelectorAll("figure.table")).toHaveLength(1);
+        expect(resizedFigure?.querySelectorAll("col").map((col) => col.getAttribute("style"))).toEqual([ "width:75%", "width:25%" ]);
+
+        // A text note keeps its tables as they were.
+        const flat = parse(converter.convertPageHtml(`<table><tr><td style="width:150">a</td><td style="width:50">b</td></tr></table><table><tr><td>c</td></tr></table>`));
+        expect(flat.querySelectorAll("figure.table").map((figure) => figure.getAttribute("style"))).toEqual([ "width:100%" ]);
+    });
+
+    it("keeps the empty lines of a page, which a text note drops", () => {
+        const page = `<html><body data-absolute-enabled="true">
+            <div style="position:absolute;left:48px;top:100px;width:624px">
+                <p style="margin-top:0pt;margin-bottom:0pt">Above</p>
+                <br />
+                <p style="margin-top:0pt;margin-bottom:0pt">Below<br />same paragraph</p>
+                <ul><li>item</li><br /></ul>
+                <table><tr><td><p>How are you</p><br /></td><td><br /></td></tr></table>
+            </div>
+            <div style="position:absolute;left:48px;top:900px;width:624px"><br /></div>
+        </body></html>`;
+        const { texts } = converter.convertPageLayout(page);
+        // A box of empty lines alone is still left out.
+        expect(texts).toHaveLength(1);
+        const box = parse(texts[0].html);
+        const lines = (parent: string) => box.querySelectorAll(`${parent} > p`).map((p) => p.innerHTML);
+
+        // OneNote writes an empty line as a `<br>` between blocks. The ink of the page lies next
+        // to the lines below it, so each stays, as an empty paragraph.
+        expect(box.childNodes.filter((node) => node.nodeType === 1).map((node) => node.rawTagName)).toEqual([ "p", "p", "p", "ul", "figure" ]);
+        expect(box.querySelectorAll("p").slice(0, 3).map((p) => p.innerHTML)).toEqual([ "Above", " ", "Below<br>same paragraph" ]);
+        // A list takes no paragraph between its items, and a cell keeps its lines, so its row its height.
+        expect(box.querySelector("ul")?.innerHTML).toBe("<li>item</li>");
+        expect(lines("td:first-child")).toEqual([ "How are you", " " ]);
+        expect(lines("td:last-child")).toEqual([ " " ]);
+
+        const flat = parse(converter.convertPageHtml(page));
+        expect(flat.querySelectorAll("p").map((p) => p.innerHTML)).toEqual([ "Above", "Below<br>same paragraph", "How are you" ]);
+    });
+
+    it("returns a page without a font size or positions as one box", () => {
+        const layout = converter.convertPageLayout(`<p>Only <b>text</b></p>`);
+        expect(layout).toEqual({ texts: [ { x: 48, y: 115, width: 624, html: "<p>Only <b>text</b></p>" } ], images: [] });
+        expect(converter.convertPageLayout(`<body style="font-size:16px"></body>`)).toEqual({ fontSize: 16, texts: [], images: [] });
+        expect(converter.convertPageLayout(`<body style="font-size:large"></body>`)).toEqual({ texts: [], images: [] });
+    });
+});
+
+describe("parseColor", () => {
+    it("parses the color forms OneNote emits, and nothing else", () => {
+        expect([ "#1353BA", "#333", "black", "rgb(54, 86, 35)" ].map((value) => parseColor(value)?.hex()))
+            .toEqual([ "#1353BA", "#333333", "#000000", "#365623" ]);
+        for (const value of [ "", "not-a-color", "#33", "#33g333", "url(x)" ]) {
+            expect(parseColor(value)).toBeNull();
+        }
+    });
+});
+
+/** One note tag's icon, in the markup a text note stores icons as. */
+function icon(name: string) {
+    return `<span class="tn-icon bx ${name}"></span>`;
+}

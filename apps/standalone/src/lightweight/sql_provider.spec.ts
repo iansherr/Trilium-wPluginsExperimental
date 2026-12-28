@@ -2,7 +2,7 @@ import { getSql } from "@triliumnext/core";
 import type { Statement } from "@triliumnext/core";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
-import BrowserSqlProvider from "./sql_provider.js";
+import BrowserSqlProvider, { waitForSahPoolRelease } from "./sql_provider.js";
 
 // The sqlite-wasm module can only be initialized once per worker (test_setup.ts
 // already does it for core). Reuse that initialized module rather than calling
@@ -90,6 +90,28 @@ describe("BrowserSqlProvider unsupported operations", () => {
     });
 });
 
+/**
+ * What the SQL service reaches for when it has to let go of the database: erasing the knowledge base
+ * from the setup wizard replaces the pool entry underneath, and the service's own prepared
+ * statements belong to the connection being closed. Going through `detachConnection` is what drops
+ * them; a provider that cannot be detached would send it straight at this one instead, leaving them
+ * behind for the next request to use against a database that is gone.
+ */
+describe("BrowserSqlProvider detaching", () => {
+    it("lets go of the database and says so, which is how the service knows to stop asking", () => {
+        const own = newProviderWithModule();
+        own.loadFromMemory();
+        expect(own.isAttached()).toBe(true);
+
+        own.detach();
+
+        expect(own.isAttached()).toBe(false);
+        // What the service checks before detaching a second time, on its way to a restore that
+        // follows an erasure.
+        expect(() => own.detach()).not.toThrow();
+    });
+});
+
 // Statements are cached by SQL string and raw()/pluck() flags are sticky on the
 // cached instance, so each mode-sensitive assertion uses a distinct query string.
 describe("WasmStatement reads and writes", () => {
@@ -136,6 +158,15 @@ describe("WasmStatement reads and writes", () => {
             .toEqual([["alice"], ["bob"]]);
         expect([...provider.prepare("SELECT name FROM t ORDER BY name /* it-pluck */").pluck().iterate()])
             .toEqual(["alice", "bob"]);
+    });
+
+    it("iterate() resets the statement when a loop exits early", () => {
+        const stmt = provider.prepare("SELECT name FROM t ORDER BY name /* it-break */");
+        for (const row of stmt.iterate()) {
+            expect(row).toEqual({ name: "alice" });
+            break;
+        }
+        expect([...stmt.iterate()]).toEqual([{ name: "alice" }, { name: "bob" }]);
     });
 
     it("toggling raw/pluck off restores object rows", () => {
@@ -238,6 +269,31 @@ describe("BrowserSqlProvider transactions", () => {
         expect(provider.prepare("SELECT name FROM t ORDER BY name /* names */").pluck().all()).toEqual(["inner-ok", "outer"]);
     });
 
+    it("rolls back a nested transaction whole when one in it fails in the same millisecond", () => {
+        provider.exec("DELETE FROM t");
+        const insert = (id: number) =>
+            provider.prepare("INSERT INTO t (id) VALUES (?)").run([ id ]);
+        const now = vi.spyOn(Date, "now").mockReturnValue(1_700_000_000_000);
+        try {
+            const inner = makeTx(() => {
+                insert(3);
+                throw new Error("inner");
+            });
+            const middle = makeTx(() => {
+                insert(2);
+                inner();
+            });
+            makeTx(() => {
+                insert(1);
+                expect(() => middle()).toThrow("inner");
+                insert(4);
+            })();
+        } finally {
+            now.mockRestore();
+        }
+        expect(provider.prepare("SELECT id FROM t ORDER BY id").pluck().all([])).toEqual([ 1, 4 ]);
+    });
+
     it("uses SAVEPOINT when a manual BEGIN is already active", () => {
         provider.exec("DELETE FROM t");
         provider.exec("BEGIN");
@@ -268,6 +324,21 @@ describe("BrowserSqlProvider serialize / load / lifecycle", () => {
         reloaded.loadFromBuffer(bytes);
         expect(reloaded.prepare("SELECT noteId FROM notes").pluck().get([])).toBe("hello");
         reloaded.close();
+        local.close();
+    });
+
+    it("closes the database that a load from a buffer replaces", () => {
+        const local = newProviderWithModule();
+        local.loadFromMemory();
+        local.exec("CREATE TABLE notes (noteId TEXT)");
+        const bytes = local.serialize();
+        const replaced = (local as unknown as { db: { close(): void } }).db;
+        const close = vi.spyOn(replaced, "close");
+
+        local.loadFromBuffer(bytes);
+
+        expect(close).toHaveBeenCalledOnce();
+        expect(local.isDbInitialized()).toBe(true);
         local.close();
     });
 
@@ -315,10 +386,14 @@ describe("BrowserSqlProvider SAHPool VFS", () => {
         reserveMinimumCapacity: (n: number) => Promise<void>;
         getCapacity: () => number;
         getFileCount: () => number;
-        OpfsSAHPoolDb: new (name: string) => { exec: (sql: string) => void; close: () => void };
+        OpfsSAHPoolDb: new (name: string) => {
+            exec: (sql: string) => void;
+            selectValue?: (sql: string) => unknown;
+            close: () => void;
+        };
     }
 
-    function fakeUtil(dbThrows = false): FakeUtil {
+    function fakeUtil(dbThrows = false, statements: string[] = [], journalMode = "wal"): FakeUtil {
         return {
             reserveMinimumCapacity: vi.fn(async () => {}),
             getCapacity: () => 6,
@@ -329,7 +404,13 @@ describe("BrowserSqlProvider SAHPool VFS", () => {
                         throw new Error("cannot open SAHPool db");
                     }
                 }
-                exec() {}
+                exec(sql: string) {
+                    statements.push(sql);
+                }
+                selectValue(sql: string) {
+                    statements.push(sql);
+                    return sql.startsWith("PRAGMA journal_mode") ? journalMode : undefined;
+                }
                 close() {}
             }
         };
@@ -363,6 +444,33 @@ describe("BrowserSqlProvider SAHPool VFS", () => {
         expect(p.isUsingSahPool).toBe(true);
         expect(p.isUsingOpfs).toBe(true);
         expect(p.currentOpfsPath).toBe("/trilium.db");
+        vi.restoreAllMocks();
+    });
+
+    it("takes the exclusive lock before WAL, which SAHPool refuses without it", async () => {
+        vi.spyOn(console, "log").mockImplementation(() => {});
+        const statements: string[] = [];
+        const p = providerWith(async () => fakeUtil(false, statements));
+        await p.installSahPool();
+
+        p.loadFromSahPool("/trilium.db");
+
+        const lockAt = statements.indexOf("PRAGMA locking_mode = EXCLUSIVE");
+        const walAt = statements.indexOf("PRAGMA journal_mode = WAL");
+        expect(lockAt).toBe(0);
+        expect(walAt).toBeGreaterThan(lockAt);
+        vi.restoreAllMocks();
+    });
+
+    it("warns when the database stays out of WAL mode", async () => {
+        vi.spyOn(console, "log").mockImplementation(() => {});
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+        const p = providerWith(async () => fakeUtil(false, [], "delete"));
+        await p.installSahPool();
+
+        p.loadFromSahPool("/trilium.db");
+
+        expect(warn).toHaveBeenCalledWith(expect.stringContaining("\"delete\""));
         vi.restoreAllMocks();
     });
 
@@ -515,5 +623,119 @@ describe("BrowserSqlProvider error and defensive paths", () => {
         const iterStmt = provider.prepare("SELECT 1 /* pluck-empty-iter */").pluck() as unknown as { stmt: unknown; iterate(...p: unknown[]): IterableIterator<unknown> };
         iterStmt.stmt = fakeStmt(1);
         expect([...iterStmt.iterate()]).toEqual([undefined]);
+    });
+});
+
+describe("waitForSahPoolRelease", () => {
+    type FakeEntry = { kind: string; createSyncAccessHandle?: () => Promise<{ close(): void }> };
+
+    /** A fake OPFS root holding `.opfs-sahpool/.opaque` with the given entries. */
+    function fakeRootWith(entries: [string, FakeEntry][]) {
+        const opaque = {
+            async *entries() {
+                yield* entries;
+            }
+        };
+        const pool = {
+            getDirectoryHandle: async (name: string) => {
+                if (name !== ".opaque") throw new DOMException(name, "NotFoundError");
+                return opaque;
+            }
+        };
+        const root = {
+            getDirectoryHandle: async (name: string) => {
+                if (name !== ".opfs-sahpool") throw new DOMException(name, "NotFoundError");
+                return pool;
+            }
+        };
+        return async () => root as unknown as FileSystemDirectoryHandle;
+    }
+
+    it("resolves immediately when the pool does not exist yet", async () => {
+        const emptyRoot = async () => ({
+            getDirectoryHandle: async (name: string) => {
+                throw new DOMException(name, "NotFoundError");
+            }
+        }) as unknown as FileSystemDirectoryHandle;
+
+        await expect(waitForSahPoolRelease({ getRoot: emptyRoot })).resolves.toBe(true);
+    });
+
+    it("probes every file, skipping directories, and closes the probe handles", async () => {
+        const closed: string[] = [];
+        const file = (name: string) => ({
+            kind: "file",
+            createSyncAccessHandle: async () => ({ close: () => closed.push(name) })
+        });
+        const getRoot = fakeRootWith([
+            ["subdir", { kind: "directory" }],
+            ["pool-1", file("pool-1")],
+            ["pool-2", file("pool-2")]
+        ]);
+
+        await expect(waitForSahPoolRelease({ getRoot })).resolves.toBe(true);
+        expect(closed).toEqual(["pool-1", "pool-2"]);
+    });
+
+    it("waits for a held file, and reports one still held at the deadline", async () => {
+        let denials = 3;
+        const eventuallyReleased = {
+            kind: "file",
+            createSyncAccessHandle: async () => {
+                if (denials > 0) {
+                    denials--;
+                    throw new DOMException("held", "NoModificationAllowedError");
+                }
+                return { close: () => {} };
+            }
+        };
+        await expect(waitForSahPoolRelease({
+            getRoot: fakeRootWith([["pool-1", eventuallyReleased]]),
+            pollMs: 1
+        })).resolves.toBe(true);
+        expect(denials).toBe(0);
+
+        const neverReleased = {
+            kind: "file",
+            createSyncAccessHandle: async () => {
+                throw new DOMException("held", "NoModificationAllowedError");
+            }
+        };
+        await expect(waitForSahPoolRelease({
+            getRoot: fakeRootWith([["pool-1", neverReleased]]),
+            pollMs: 1,
+            deadlineMs: 25
+        })).resolves.toBe(false);
+    });
+
+    it("falls back to the origin's private filesystem, and does not wait where there is none", async () => {
+        try {
+            for (const missing of [ undefined, {}, { storage: {} } ]) {
+                vi.stubGlobal("navigator", missing);
+                await expect(waitForSahPoolRelease()).resolves.toBe(true);
+            }
+
+            const getDirectory = vi.fn(fakeRootWith([]));
+            vi.stubGlobal("navigator", { storage: { getDirectory } });
+            await expect(waitForSahPoolRelease()).resolves.toBe(true);
+            expect(getDirectory).toHaveBeenCalledOnce();
+        } finally {
+            vi.unstubAllGlobals();
+        }
+    });
+
+    it("treats a probe failure other than a held lock as nothing to wait for", async () => {
+        const broken = {
+            kind: "file",
+            createSyncAccessHandle: async () => {
+                throw new DOMException("gone", "NotFoundError");
+            }
+        };
+
+        await expect(waitForSahPoolRelease({
+            getRoot: fakeRootWith([["pool-1", broken]]),
+            pollMs: 1,
+            deadlineMs: 25
+        })).resolves.toBe(true);
     });
 });

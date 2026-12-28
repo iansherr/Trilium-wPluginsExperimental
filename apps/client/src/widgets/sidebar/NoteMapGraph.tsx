@@ -2,10 +2,9 @@ import "./NoteMap.css";
 
 import { useRef } from "preact/hooks";
 
-// The map itself is shared with the ribbon's note map tab and the note map note type;
-// only the framing differs here.
+// The map itself is shared with the note map note type; only the framing differs here.
 import NoteMapEl from "../note_map/NoteMap";
-import { useActiveNoteContext } from "../react/hooks";
+import { useActiveNoteContext } from "../react/hooks/tree";
 
 /**
  * The map of the connections tab, kept in a module of its own so that the card around it (see
@@ -22,9 +21,7 @@ export default function NoteMapGraph() {
 
     return (
         <div class="sidebar-note-map" ref={containerRef}>
-            {/* "sidebar" mode roots the map at the note being read, which is what a connections panel
-                is about (the other modes root it at a configured or hoisted note), and drops the
-                notes nothing links to — see loadNotesAndRelations. */}
+            {/* "sidebar" mode draws the connections map of the note being read. */}
             <NoteMapEl note={note} widgetMode="sidebar" parentRef={containerRef} />
         </div>
     );

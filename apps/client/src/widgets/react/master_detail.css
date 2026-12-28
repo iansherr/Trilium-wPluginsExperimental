@@ -68,86 +68,41 @@ body.mobile .modal.mobile-master-detail {
 
     &.mobile-transition-to-page {
         .tn-detail-pane {
-            animation: tn-master-detail-in-end 0.35s ease-in-out forwards;
+            animation: tn-slide-in-from-right 0.35s ease-in-out forwards;
         }
 
         .tn-master-pane {
-            animation: tn-master-detail-out-start 0.35s ease-in-out forwards;
+            animation: tn-slide-out-to-left 0.35s ease-in-out forwards;
         }
     }
 
     &.mobile-transition-to-list {
         .tn-detail-pane {
-            animation: tn-master-detail-out-end 0.35s ease-in-out forwards;
+            animation: tn-slide-out-to-right 0.35s ease-in-out forwards;
         }
 
         .tn-master-pane {
-            animation: tn-master-detail-in-start 0.35s ease-in-out forwards;
+            animation: tn-slide-in-from-left 0.35s ease-in-out forwards;
         }
     }
 }
 
 body[dir="rtl"].mobile .modal.mobile-master-detail.mobile-transition-to-page {
     .tn-detail-pane {
-        animation-name: tn-master-detail-in-start;
+        animation-name: tn-slide-in-from-left;
     }
 
     .tn-master-pane {
-        animation-name: tn-master-detail-out-end;
+        animation-name: tn-slide-out-to-right;
     }
 }
 
 body[dir="rtl"].mobile .modal.mobile-master-detail.mobile-transition-to-list {
     .tn-detail-pane {
-        animation-name: tn-master-detail-out-start;
+        animation-name: tn-slide-out-to-left;
     }
 
     .tn-master-pane {
-        animation-name: tn-master-detail-in-end;
+        animation-name: tn-slide-in-from-right;
     }
-}
-
-.tn-master-detail-header {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    flex-grow: 1;
-    min-width: 0;
-
-    /* Decorative, and pointed at nothing: it stands where the back button stands in the other view. */
-    .tn-master-detail-icon {
-        display: inline-flex;
-        align-items: center;
-        justify-content: center;
-        pointer-events: none;
-        cursor: default;
-    }
-
-    .tn-master-detail-title {
-        margin: 0;
-        overflow: hidden;
-        white-space: nowrap;
-        text-overflow: ellipsis;
-        flex-grow: 1;
-    }
-}
-
-@keyframes tn-master-detail-in-end {
-    from { transform: translateX(100%); opacity: 0; }
-    to { transform: translateX(0); opacity: 1; }
-}
-
-@keyframes tn-master-detail-in-start {
-    from { transform: translateX(-100%); opacity: 0; }
-    to { transform: translateX(0); opacity: 1; }
-}
-
-@keyframes tn-master-detail-out-end {
-    from { transform: translateX(0); opacity: 1; }
-    to { transform: translateX(100%); opacity: 0; }
-}
-
-@keyframes tn-master-detail-out-start {
-    from { transform: translateX(0); opacity: 1; }
-    to { transform: translateX(-100%); opacity: 0; }
 }

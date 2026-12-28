@@ -4,13 +4,18 @@ import { useCallback, useContext, useEffect, useRef, useState } from "preact/hoo
 
 import appContext from "../../components/app_context";
 import NoteContext from "../../components/note_context";
+import { t } from "../../services/i18n";
+import utils from "../../services/utils";
+import TitleRow from "../layout/TitleRow";
 import NoteTreeWidget from "../note_tree";
 import NoteDetail from "../NoteDetail";
 import PromotedAttributes from "../PromotedAttributes";
-import { useContainedLinkNavigation, useLegacyWidget, useTriliumEvent } from "../react/hooks";
+import { useTriliumEvent } from "../react/hooks/events";
+import { useDetachedNoteContext } from "../react/hooks/note_context";
+import { useLegacyWidget } from "../react/hooks/legacy";
+import { useContainedLinkNavigation } from "../react/hooks/content";
 import Modal from "../react/Modal";
 import { NoteContextContext, ParentComponent } from "../react/react_utils";
-import { TitleRow } from "./PopupEditor";
 
 /**
  * A quick-edit-style popup whose sidebar is a hoisted note tree.
@@ -25,6 +30,7 @@ export default function TreePopupEditor() {
     const parentComponent = useContext(ParentComponent);
     const [ noteContext, setNoteContext ] = useState(() => new NoteContext("_tree-popup"));
     const modalRef = useRef<HTMLDivElement>(null);
+    useDetachedNoteContext(noteContext);
 
     useTriliumEvent("openInTreePopup", async ({ noteIdOrPath, hoistedNoteId }) => {
         // Fresh context per open so the sidebar tree is hoisted to the requested subtree.
@@ -83,6 +89,16 @@ export default function TreePopupEditor() {
                 // header, so skip the sidebar header that would otherwise duplicate it.
                 title={<TitleRow />}
                 hideSidebarHeader
+                customTitleBarButtons={!utils.isMobile() ? [{
+                    iconClassName: "bx-expand-alt",
+                    title: t("popup-editor.maximize"),
+                    onClick: async () => {
+                        const { notePath, hoistedNoteId, viewScope } = noteContext;
+                        if (!notePath) return;
+                        await appContext.tabManager.openContextWithNote(notePath, { hoistedNoteId, viewScope, activate: true });
+                        setShown(false);
+                    }
+                }] : undefined}
                 className="tree-popup-editor-dialog"
                 size="xl"
                 sidebar={<TreeSidebar noteContext={noteContext} />}

@@ -1,0 +1,9 @@
+.calendar-recurrence-skipped {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+
+    .tn-chip > .bx {
+        color: var(--muted-text-color);
+    }
+}

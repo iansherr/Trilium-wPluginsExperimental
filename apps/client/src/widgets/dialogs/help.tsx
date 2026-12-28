@@ -7,7 +7,7 @@ import { useEffect, useState } from "preact/hooks";
 import keyboard_actions from "../../services/keyboard_actions.js";
 import { joinElements } from "../react/react_utils.js";
 import { renderShortcutKbds } from "../react/shortcut_kbd.js";
-import { useTriliumEvent } from "../react/hooks.jsx";
+import { useTriliumEvent } from "../react/hooks/events.js";
 
 export default function HelpDialog() {
     const [ shown, setShown ] = useState(false);
@@ -47,6 +47,7 @@ export default function HelpDialog() {
                         <KeyboardShortcut commands="closeActiveTab" description={t("help.closeActiveTab")} />
                         <KeyboardShortcut commands="activateNextTab" description={t("help.activateNextTab")} />
                         <KeyboardShortcut commands="activatePreviousTab" description={t("help.activatePreviousTab")} />
+                        <KeyboardShortcut commands={["moveActiveTabLeft", "moveActiveTabRight"]} description={t("help.moveActiveTab")} />
                     </ul>
                 </Card>
 
@@ -76,6 +77,9 @@ export default function HelpDialog() {
                     <ul>
                         <KeyboardShortcut commands="editNoteTitle" description={t("help.editNoteTitle")} />
                         <FixedKeyboardShortcut keys={["Ctrl+K"]} description={t("help.createEditLink")} />
+                        {/* The editor's own, like the link above it: registered by the AI assistant
+                            plugin rather than by a keyboard action, so it is not configurable. */}
+                        <FixedKeyboardShortcut keys={["Ctrl+Shift+K"]} description={t("help.openAiAssistant")} />
                         <KeyboardShortcut commands="addLinkToText" description={t("help.createInternalLink")} />
                         <KeyboardShortcut commands="followLinkUnderCursor" description={t("help.followLink")} />
                         <KeyboardShortcut commands="insertDateTimeToText" description={t("help.insertDateTime")} />

@@ -86,12 +86,85 @@ describe("Options service", () => {
         expect(put).not.toHaveBeenCalled();
     });
 
+    it("tells each listener of the option that set() writes, until it unsubscribes", () => {
+        const listener = vi.fn();
+        const unsubscribe = options.subscribe(listener);
+        options.set(k("str"), "told");
+        unsubscribe();
+        options.set(k("str"), "untold");
+        expect(listener).toHaveBeenCalledExactlyOnceWith("str");
+    });
+
     it("save() updates locally and PUTs only the changed key", async () => {
         const put = (server.put = vi.fn(async () => ({})) as typeof server.put);
         await options.save(k("str"), "saved");
 
         expect(options.get(k("str"))).toBe("saved");
         expect(put).toHaveBeenCalledWith("options", { str: "saved" });
+    });
+
+    it("save() puts the previous value back when the server refuses it", async () => {
+        options.load({ str: "before" });
+        server.put = vi.fn(async () => { throw new Error("HTTP 500"); }) as typeof server.put;
+
+        await expect(options.save(k("str"), "after")).rejects.toThrow("HTTP 500");
+
+        // Reported by whoever asks next, so a failed save cannot pass for a stored one.
+        expect(options.get(k("str"))).toBe("before");
+    });
+
+    it("save() leaves a newer value alone when an older save fails after it", async () => {
+        options.load({ str: "before" });
+        let failTheSlowOne = (_: Error) => {};
+        server.put = vi.fn((_url: string, payload: unknown) => {
+            const value = (payload as Record<string, string>).str;
+            return value === "slow"
+                ? new Promise((_resolve, reject) => { failTheSlowOne = reject; })
+                : Promise.resolve({});
+        }) as unknown as typeof server.put;
+
+        const slow = options.save(k("str"), "slow");
+        await options.save(k("str"), "fast");
+        failTheSlowOne(new Error("HTTP 500"));
+
+        await expect(slow).rejects.toThrow("HTTP 500");
+        // The rollback belongs to the value that failed, not to whatever has since taken its place.
+        expect(options.get(k("str"))).toBe("fast");
+    });
+
+    it("save() leaves a repeated value alone when an earlier save of it fails after a later one", async () => {
+        options.load({ str: "before" });
+        let failTheFirst = (_: Error) => {};
+        let requests = 0;
+        server.put = vi.fn(() => {
+            requests++;
+            return requests === 1
+                ? new Promise((_resolve, reject) => { failTheFirst = reject; })
+                : Promise.resolve({});
+        }) as unknown as typeof server.put;
+
+        // Both write the same value, so the value alone cannot say which save the cache belongs to.
+        const first = options.save(k("str"), "same");
+        await options.save(k("str"), "same");
+        failTheFirst(new Error("HTTP 500"));
+
+        await expect(first).rejects.toThrow("HTTP 500");
+        expect(options.get(k("str"))).toBe("same");
+    });
+
+    it("save() leaves a value the server pushed alone when an in-flight save then fails", async () => {
+        options.load({ str: "before" });
+        let fail = (_: Error) => {};
+        server.put = vi.fn(() =>
+            new Promise((_resolve, reject) => { fail = reject; })) as unknown as typeof server.put;
+
+        const saving = options.save(k("str"), "mine");
+        // What froca_updater does when the server reports the option changed elsewhere.
+        options.set(k("str"), "from the server");
+        fail(new Error("HTTP 500"));
+
+        await expect(saving).rejects.toThrow("HTTP 500");
+        expect(options.get(k("str"))).toBe("from the server");
     });
 
     it("saveMany() PUTs the whole record verbatim", async () => {
@@ -112,6 +185,44 @@ describe("Options service", () => {
         await options.toggle(k("flag"));
         expect(options.get(k("flag"))).toBe("false");
         expect(put).toHaveBeenLastCalledWith("options", { flag: "false" });
+    });
+
+    it("reads the options /bootstrap brought, without asking for them", async () => {
+        vi.resetModules();
+        const get = vi.fn();
+        vi.doMock("./server.js", () => ({ default: { get } }));
+        const previousGlob = window.glob;
+        window.glob = { ...window.glob, options: { theme: "next-dark" } };
+        try {
+            const fresh = (await import("./options.js")).default;
+            await fresh.initializedPromise;
+
+            expect(fresh.get(k("theme"))).toBe("next-dark");
+            expect(get).not.toHaveBeenCalled();
+        } finally {
+            window.glob = previousGlob;
+            vi.doUnmock("./server.js");
+            vi.resetModules();
+        }
+    });
+
+    it("asks for no options on the setup screen, which has no database to read them from", async () => {
+        vi.resetModules();
+        const get = vi.fn(async () => ({}));
+        vi.doMock("./server.js", () => ({ default: { get } }));
+        const previousGlob = window.glob;
+        window.glob = { ...window.glob, dbInitialized: false };
+        try {
+            const fresh = (await import("./options.js")).default;
+            await fresh.initializedPromise;
+
+            expect(get).not.toHaveBeenCalled();
+            expect(fresh.getNames()).toEqual([]);
+        } finally {
+            window.glob = previousGlob;
+            vi.doUnmock("./server.js");
+            vi.resetModules();
+        }
     });
 
     it("readers tolerate an uninitialized record via optional chaining", async () => {

@@ -11,6 +11,7 @@ import {
     getHoistedNoteId,
     ignoreEntityChangeIds,
     init,
+    initWithoutComponent,
     isEntityEventsDisabled,
     isMigrationRunning,
     putEntityChange,
@@ -21,10 +22,11 @@ import {
 
 /**
  * The real `ExecutionContext` is installed by `initializeCore` (run once in the
- * server spec `setup.ts`). It is backed by `cls-hooked`: each `init()` runs the
- * callback in a fresh namespace store, so state written inside one `init()`
- * block is isolated from other blocks — which keeps these tests independent
- * without needing `becca.reset()` or DB access.
+ * server spec `setup.ts`). Sibling `init()` scopes are isolated from one another
+ * on both runtimes, which keeps these tests independent without needing
+ * `becca.reset()` or DB access. Nesting is where the two implementations differ,
+ * so it is covered per runtime in `apps/server/src/cls_provider.spec.ts` and
+ * `apps/standalone/src/lightweight/cls_provider.spec.ts`, not here.
  */
 
 function makeEntityChange(id: string): EntityChange {
@@ -54,12 +56,25 @@ describe("context", () => {
             expect(returned).toBe(42);
         });
 
+        it("runs a scope without the component of the request around it, which keeps it", () => {
+            const [ inside, after, hoisted ] = init(() => {
+                set("componentId", "editor");
+                set("hoistedNoteId", "hoisted");
+                const scoped = initWithoutComponent(() => [ getComponentId(), getHoistedNoteId() ]);
+                return [ scoped[0], getComponentId(), scoped[1] ];
+            });
+
+            expect(inside).toBeUndefined();
+            expect(after).toBe("editor");
+            expect(hoisted).toBe("hoisted");
+        });
+
         it("isolates state between separate init scopes", () => {
             init(() => set("isolationKey", "first"));
 
             const seen = init(() => get<string>("isolationKey"));
 
-            // cls-hooked starts a fresh store per init(), so the value set in
+            // Sibling scopes start independent, so the value set in
             // the previous scope must not leak into this one.
             expect(seen).toBeUndefined();
         });
@@ -172,5 +187,18 @@ describe("context", () => {
 
             logSpy.mockRestore();
         });
+    });
+});
+
+describe("context registration", () => {
+    it("refuses to be read before it is initialized, or initialized twice", async () => {
+        vi.resetModules();
+        const fresh = await import("./context.js");
+        const context = getContext();
+
+        expect(() => fresh.getContext()).toThrow("Context not initialized");
+        fresh.initContext(context);
+        expect(fresh.getContext()).toBe(context);
+        expect(() => fresh.initContext(context)).toThrow("Context already initialized");
     });
 });

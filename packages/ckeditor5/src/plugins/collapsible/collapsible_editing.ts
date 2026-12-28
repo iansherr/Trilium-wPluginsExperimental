@@ -1,6 +1,7 @@
-import { Plugin, Enter, Delete, enableViewPlaceholder, type ViewDocumentEnterEvent, type ViewDocumentDeleteEvent, type ViewDocumentArrowKeyEvent } from "ckeditor5";
+import { Plugin, Enter, Delete, enableViewPlaceholder, type ModelPosition, type ViewDocumentEnterEvent, type ViewDocumentDeleteEvent, type ViewDocumentArrowKeyEvent } from "ckeditor5";
 import { ContentHintManager, type HintHandle } from "../../content_hint_manager.js";
 import { renderShortcut } from "../../shortcut.js";
+import FindReveal from "../find_reveal.js";
 import BlockDragHandle from "./block_drag_handle.js";
 import CollapsibleCommand from "./collapsible_command.js";
 import { OPEN_ATTRIBUTE, TRANSIENT_OPEN_ATTRIBUTE } from "./constants.js";
@@ -76,7 +77,7 @@ export default class CollapsibleEditing extends Plugin {
     }
 
     public static get requires() {
-        return [Enter, Delete] as const;
+        return [ Enter, Delete, FindReveal ] as const;
     }
 
     private keydownListeners: Array<{ root: HTMLElement, handler: (e: KeyboardEvent) => void }> = [];
@@ -139,8 +140,12 @@ export default class CollapsibleEditing extends Plugin {
         });
         this.registerSchema();
         this.registerConversion();
+        this.registerListItemRefresh();
         this.registerBodyPlaceholder();
         this.registerKeyHandlers();
+        this.registerMergeGuard();
+        this.registerHiddenMergeReveal();
+        this.registerSummaryInsertGuard();
         this.registerClickHandler();
         this.registerDomListeners();
         this.registerPostFixers();
@@ -392,13 +397,49 @@ export default class CollapsibleEditing extends Plugin {
         writer.insert(writer.createPositionAt(summary, 0), handle);
         // "Title" placeholder shown while the summary is empty. UIElements like the
         // arrow above don't count as content for placeholder purposes.
+        summary.placeholder = t("Summary");
         enableViewPlaceholder({
             view: this.editor.editing.view,
             element: summary,
-            text: t("Summary"),
             keepOnFocus: true
         });
         return summary;
+    }
+
+    /**
+     * Rebuilds the body's list blocks whenever the collapsible is reconverted, instead of
+     * letting CKEditor reuse their existing view.
+     *
+     * The editing downcast is an `elementToStructure`, so a reconversion re-slots the
+     * surviving children by moving their mapped view element. A to-do item's checkbox is a
+     * UIElement sibling of that element inside <span class="todo-list__label">, so the move
+     * leaves it behind. CKEditor's own opt-out, `isItemBlockInsideStructureSlot()`, walks up
+     * through `ol`/`ul`/`li` only and stops at that label. No-op when the editor has no list
+     * plugin.
+     */
+    private registerListItemRefresh() {
+        if (!this.editor.plugins.has("ListEditing")) return;
+        const model = this.editor.model;
+        // Default priority puts this between ListEditing's "high" handler, whose own refreshes
+        // add insert/remove entries that reconvert a <details>, and the editing controller's
+        // "low" one, which is what then runs the conversion.
+        this.listenTo(model.document, "change:data", () => {
+            const reconverted = new Set<any>();
+            for (const entry of model.document.differ.getChanges()) {
+                // Only a changed child list reconverts the structure, never an attribute.
+                if (entry.type !== "insert" && entry.type !== "remove") continue;
+                if (entry.position.parent.is("element", "details")) {
+                    reconverted.add(entry.position.parent);
+                }
+            }
+            for (const details of reconverted) {
+                for (const block of details.getChildren()) {
+                    if (block.is("element") && block.hasAttribute("listItemId")) {
+                        this.editor.editing.reconvertItem(block);
+                    }
+                }
+            }
+        });
     }
 
     // -----------------------------------------------------------------
@@ -483,7 +524,7 @@ export default class CollapsibleEditing extends Plugin {
         const view = this.editor.editing.view;
         for (const viewRoot of view.document.getRoots()) {
             const dom = view.getDomRoot(viewRoot.rootName);
-            /* v8 ignore next -- an editing view root is always an HTMLElement */
+            // The view still renders after the editor UI detaches the DOM root on destroy.
             if (dom instanceof HTMLElement) fn(dom);
         }
     }
@@ -514,10 +555,10 @@ export default class CollapsibleEditing extends Plugin {
                 const view = conversionApi.mapper.toViewElement(paragraph);
                 /* v8 ignore next -- the mapper always resolves a rendered model element */
                 if (!view || this.bodyPlaceholdersApplied.has(view)) return;
+                view.placeholder = t("Type the content here...");
                 enableViewPlaceholder({
                     view: editor.editing.view,
                     element: view,
-                    text: t("Type the content here..."),
                     keepOnFocus: true
                 });
                 this.bodyPlaceholdersApplied.add(view);
@@ -538,7 +579,11 @@ export default class CollapsibleEditing extends Plugin {
         this.listenTo<ViewDocumentArrowKeyEvent>(viewDocument, "arrowKey",
             (evt, data) => this.onUpArrow(evt, data));
         this.listenTo<ViewDocumentDeleteEvent>(viewDocument, "delete",
+            (evt, data) => this.onDeleteThroughHiddenBody(evt, data), { priority: "high" });
+        this.listenTo<ViewDocumentDeleteEvent>(viewDocument, "delete",
             (evt, data) => this.onDeleteAdjacentDetails(evt, data));
+        this.listenTo<ViewDocumentDeleteEvent>(viewDocument, "delete",
+            (evt, data) => this.onForwardDeleteBeforeDetails(evt, data));
         this.listenTo<ViewDocumentDeleteEvent>(viewDocument, "delete",
             (evt, data) => this.onBackspaceInEmptySummary(evt, data), { context: "summary" });
     }
@@ -557,7 +602,7 @@ export default class CollapsibleEditing extends Plugin {
         const selection = model.document.selection;
 
         const summary = selection.getFirstPosition()?.findAncestor("summary");
-        /* v8 ignore next -- the listener is registered with context: summary, so a summary is always found */
+        // The summary context also matches a selection that starts above the title.
         if (!summary) return;
 
         // Titles are single-line: always swallow Enter so it never inserts a newline
@@ -702,6 +747,46 @@ export default class CollapsibleEditing extends Plugin {
     }
 
     /**
+     * Drop a browser-supplied delete range that reaches through a collapsed body.
+     *
+     * Chrome derives the target range of `deleteContentBackward` from the rendered
+     * layout, where a closed <details> shows nothing but its title. Backspace at the
+     * start of the line below one therefore arrives as a range running from the end of
+     * the <summary> to the caret, and CKEditor's `Delete` removes every hidden block in
+     * between — the collapsible stays closed, so the loss is invisible. Clearing the
+     * range falls back to the model-driven `modifySelection` path, which walks the model
+     * rather than the layout: it merges into the last body block, and
+     * {@link CollapsibleEditing#hiddenBodyPostFixer} then parks the caret in the summary.
+     *
+     * Only a collapsed model selection is corrected. A range the user selected by hand
+     * can legitimately span a collapsed block (dragging from before it to after it), and
+     * deleting that is what they asked for.
+     */
+    private onDeleteThroughHiddenBody(_evt: any, data: any) {
+        if (data.unit !== "selection") return;
+        if (!this.editor.model.document.selection.isCollapsed) return;
+
+        const mapper = this.editor.editing.mapper;
+        for (const viewRange of data.selectionToRemove.getRanges()) {
+            if (!this.crossesCollapsedBoundary(mapper.toModelRange(viewRange))) continue;
+            data.unit = "codePoint";
+            data.selectionToRemove = undefined;
+            return;
+        }
+    }
+
+    /** True when a collapsed <details> holds one end of the range but not the other. */
+    private crossesCollapsedBoundary(range: any): boolean {
+        const startAncestors = range.start.getAncestors();
+        const endAncestors = range.end.getAncestors();
+        for (const node of [...startAncestors, ...endAncestors]) {
+            if (!node.is("element", "details") || this.isDetailsOpen(node)) continue;
+            if (startAncestors.includes(node) !== endAncestors.includes(node)) return true;
+        }
+        return false;
+    }
+
+    /**
      * Two-step delete next to a <details> (matches CKEditor's widget/object pattern):
      *   1st press: select the whole <details> so the user sees what's about to go.
      *   2nd press: with the details selected, default delete removes it.
@@ -741,6 +826,119 @@ export default class CollapsibleEditing extends Plugin {
         /* v8 ignore stop */
     }
 
+    /**
+     * Forward Delete from an empty block sitting directly before a collapsible: drop the
+     * block and put the caret at the start of the title.
+     *
+     * That is the same outcome CKEditor's own merge was reaching for, minus the merge —
+     * which {@link CollapsibleEditing#registerMergeGuard} keeps away from a <details>,
+     * so without this handler the keystroke would do nothing at all. A plain remove plus
+     * a selection change converts correctly.
+     */
+    private onForwardDeleteBeforeDetails(evt: any, data: any) {
+        if (data.direction !== "forward") return;
+        const selection = this.editor.model.document.selection;
+        if (!selection.isCollapsed) return;
+        const block = selection.getFirstPosition()?.parent;
+        if (!block || !block.is("element") || !block.isEmpty) return;
+        const details = block.nextSibling;
+        if (!details?.is("element", "details")) return;
+        const summary = details.getChild(0);
+        /* v8 ignore next -- a <details> always holds a <summary> as its first child by the time this runs */
+        if (!summary?.is("element", "summary")) return;
+
+        data.preventDefault();
+        evt.stop();
+
+        this.editor.model.change(writer => {
+            writer.setSelection(summary, 0);
+            // An empty <summary> is a title, not a blank line the user wants gone:
+            // removing it would only make the summary-invariant post-fixer put a fresh
+            // one back, so there the caret move is the whole effect.
+            if (!block.is("element", "summary")) {
+                writer.remove(block);
+            }
+        });
+    }
+
+    /**
+     * Keep `deleteContent` from merging a block into a <details>.
+     *
+     * When a deletion leaves its start block empty, CKEditor merges *right*: the empty
+     * block is moved into the <details> that holds the end of the range, renamed to
+     * `summary`, and the old title merged into it. The resulting model is correct; the
+     * editing view is not. Reconverting a <details> re-slots its children's existing view
+     * elements instead of converting them again, so a child moved in during the same
+     * change block keeps the element name and the content it had before the move — the
+     * collapsible renders with no <summary> at all (a bare native "Details" marker) and
+     * the next caret move throws `mapping-model-offset-not-found`. This is reachable from
+     * every path that deletes across the boundary: Delete on a blank line above a
+     * collapsible, a selection running from there into the title or body, and typing or
+     * pasting over such a selection.
+     *
+     * `leaveUnmerged` skips `mergeBranches` only, so the selected content is still
+     * deleted — the emptied block simply stays put instead of being folded into the
+     * collapsible. Merges in the other direction are left alone: when content survives in
+     * the start block, or the range runs out of a collapsible rather than into one,
+     * CKEditor merges left and the element it moves is the one it then removes, so nothing
+     * stale is left behind to re-slot.
+     */
+    private registerMergeGuard() {
+        this.listenTo(this.editor.model, "deleteContent", (_evt, args: any[]) => {
+            const [selection, options] = args;
+            const range = selection.getFirstRange();
+            /* v8 ignore next -- deleteContent bails on a collapsed selection before this fires */
+            if (!range) return;
+            // Content survives in the start block → CKEditor merges left, which converts fine.
+            if (!range.start.isAtStart) return;
+            // Nothing is moved into a <details> unless the range ends inside one that does
+            // not already hold its start.
+            const details = range.end.findAncestor("details");
+            if (!details || range.start.getAncestors().includes(details)) return;
+            args[1] = { ...options, leaveUnmerged: true };
+        }, { priority: "high" });
+    }
+
+    /**
+     * Expand a collapsed collapsible that a deletion is about to merge content into.
+     *
+     * Backspace at the start of the line below a closed block merges that line into the
+     * last body block, which is hidden: the text leaves the screen with no sign of where
+     * it went. Opening the block first keeps the result in view. The expansion runs on the
+     * deletion's own batch, so a single Ctrl+Z takes back both the merge and the reveal —
+     * the same reasoning as the mid-title split in
+     * {@link CollapsibleEditing#onEnterInSummary}.
+     *
+     * Scoped to deletions that actually carry something in. A blank line below the block
+     * merges nothing, so it is removed with the block left closed, and Backspace on a blank
+     * line keeps meaning "drop this line" rather than "open the block below".
+     *
+     * Registered after {@link CollapsibleEditing#registerMergeGuard} so it sees the options
+     * that guard rewrites: `leaveUnmerged` means nothing is folded in and nothing needs
+     * revealing.
+     */
+    private registerHiddenMergeReveal() {
+        this.listenTo(this.editor.model, "deleteContent", (_evt, args: any[]) => {
+            const [selection, options] = args;
+            if (options?.leaveUnmerged) return;
+            const range = selection.getFirstRange();
+            /* v8 ignore next -- deleteContent bails on a collapsed selection before this fires */
+            if (!range) return;
+            // Content is folded in only when the range starts inside a collapsible and ends
+            // outside it — the direction CKEditor merges left.
+            const details = range.start.findAncestor("details");
+            if (!details || this.isDetailsOpen(details)) return;
+            if (range.end.getAncestors().includes(details)) return;
+            // Whatever trails the range's end is what gets carried across. Nothing trailing,
+            // nothing to see.
+            if (range.end.isAtEnd) return;
+
+            // A nested change joins the batch already open around `deleteContent`, keeping
+            // the reveal on the same undo step as the merge.
+            this.editor.model.change(writer => writer.setAttribute(OPEN_ATTRIBUTE, true, details));
+        }, { priority: "high" });
+    }
+
     /** Backspace at start of an empty summary unwraps the collapsible. */
     private onBackspaceInEmptySummary(evt: any, data: any) {
         const selection = this.editor.model.document.selection;
@@ -776,6 +974,87 @@ export default class CollapsibleEditing extends Plugin {
     }
 
     // -----------------------------------------------------------------
+    // Insertion into a title
+    // -----------------------------------------------------------------
+
+    /**
+     * Keep content pasted into a title inside the title.
+     *
+     * A <summary> takes inline content only, so `insertContent` looks further up for
+     * somewhere a pasted block fits and finds the <details>: it splits the summary and
+     * drops the pasted blocks — along with whatever followed the caret in the title — into
+     * the body, which is hidden while the block is collapsed. Flattening the content to its
+     * inline nodes keeps the paste where the caret is.
+     *
+     * A caption gets this from `isLimit`, which a <summary> cannot have: it would also make
+     * the title a hard boundary for deletions, which
+     * {@link CollapsibleEditing#registerMergeGuard} and
+     * {@link CollapsibleEditing#onBackspaceInEmptySummary} deliberately let cross.
+     */
+    private registerSummaryInsertGuard() {
+        const model = this.editor.model;
+        this.listenTo(model, "insertContent", (_evt, args: any[]) => {
+            const [content, selectable] = args;
+            const selection = selectable ?? model.document.selection;
+            const summary = selection.getFirstPosition()?.findAncestor("summary");
+            if (!summary) return;
+            // A selection running out of the title is left to CKEditor: part of what it
+            // replaces belongs to the body, so part of the insertion can too.
+            if (selection.getLastPosition()?.findAncestor("summary") !== summary) return;
+            args[0] = this.flattenToInlineContent(content);
+        }, { priority: "high" });
+    }
+
+    /**
+     * Copy of `content` holding only its inline nodes, as a document fragment.
+     *
+     * Each source block becomes one run and the runs are joined with a space, so two pasted
+     * paragraphs read as two words rather than one. Block objects (a table, a block image)
+     * hold nothing a title can show and are dropped, matching what `insertContent` does with
+     * an object it cannot place.
+     */
+    private flattenToInlineContent(content: any): any {
+        const schema = this.editor.model.schema;
+        const runs: any[][] = [];
+        let run: any[] = [];
+        const closeRun = () => {
+            if (run.length) {
+                runs.push(run);
+                run = [];
+            }
+        };
+        const walk = (nodes: Iterable<any>) => {
+            for (const node of nodes) {
+                if (schema.isInline(node)) {
+                    run.push(node);
+                } else if (!schema.isObject(node)) {
+                    closeRun();
+                    walk(node.getChildren());
+                    closeRun();
+                }
+            }
+        };
+        walk(content.is("documentFragment") ? content.getChildren() : [content]);
+        closeRun();
+
+        // The nodes are moved out of `content` into a fragment of their own. Both are
+        // detached from the document, so the moves produce no document operations and stay
+        // out of the undo step the insertion itself creates.
+        return this.editor.model.change(writer => {
+            const fragment = writer.createDocumentFragment();
+            for (const [index, nodes] of runs.entries()) {
+                if (index > 0) {
+                    writer.appendText(" ", fragment);
+                }
+                for (const node of nodes) {
+                    writer.append(node, fragment);
+                }
+            }
+            return fragment;
+        });
+    }
+
+    // -----------------------------------------------------------------
     // Click handler
     // -----------------------------------------------------------------
 
@@ -797,13 +1076,6 @@ export default class CollapsibleEditing extends Plugin {
                 // Modifier-click on an interactive element (link/button): let the
                 // browser handle it — we encountered the interactive element before
                 // the summary so the user clearly intended its default action.
-                //
-                // Not reachable from a test: `data.target` is resolved through
-                // `domConverter.mapDomToView`, which maps container elements but not the
-                // attribute elements links render as, so a click on an <a> arrives with the
-                // enclosing <summary> as the target and this branch is skipped. (In the running
-                // editor LinkEditing handles modifier-clicks on links before this listener.)
-                /* v8 ignore next 3 -- see above */
                 if (hasModifier && (node.is?.("element", "a") || node.is?.("element", "button"))) {
                     return;
                 }
@@ -892,7 +1164,7 @@ export default class CollapsibleEditing extends Plugin {
         // Adopt a state the model doesn't know about yet. Toggles that originated
         // from the model land here too and are absorbed by setDetailsOpen's guard.
         const detailsModel = this.detailsFromDom(detailsDom);
-        /* v8 ignore next -- the toggle only fires for a rendered, mapped <details> */
+        // A collapsible inside embedded content, such as an included note, has no model element.
         if (!detailsModel) return;
         // A find-reveal drives this block's `open` transiently in the editing view
         // only — adopting it into the (persisted) model would let a search rewrite
@@ -909,28 +1181,24 @@ export default class CollapsibleEditing extends Plugin {
      * Follow the find-and-replace highlight: when it lands inside a collapsed
      * block, open that block (and any collapsed ancestors) just enough to show
      * the match; re-collapse the moment the highlight leaves. Purely editing-view
-     * state — see {@link findRevealed}. No-op when the editor has no find plugin.
+     * state — see {@link findRevealed}.
      */
     private registerFindReveal() {
-        if (!this.editor.plugins.has("FindAndReplaceEditing")) return;
-        const findEditing: any = this.editor.plugins.get("FindAndReplaceEditing");
-        const state = findEditing?.state;
-        /* v8 ignore next -- FindAndReplaceEditing always exposes a state with an observable on flag */
-        if (!state?.on) return;
-        this.listenTo(state, "change:highlightedResult", (_evt: any, _name: any, highlighted: any) => {
-            this.syncFindReveal(highlighted);
+        const findReveal = this.editor.plugins.get(FindReveal);
+        this.listenTo(findReveal, "change:position", (_evt, _name, position) => {
+            this.syncFindReveal(position);
         });
     }
 
     /**
-     * Reconcile {@link findRevealed} with the block(s) the current highlight sits
-     * in. Ancestors newly holding the highlight get revealed; blocks that no
-     * longer hold it are re-collapsed. A `null` highlight (search cleared/closed)
+     * Reconcile {@link findRevealed} with the block(s) that hold `position`, the
+     * match the find shows. Ancestors newly holding it get revealed; blocks that no
+     * longer hold it are re-collapsed. A `null` position (search cleared/closed)
      * collapses everything.
      */
-    private syncFindReveal(highlighted: any) {
+    private syncFindReveal(position: ModelPosition | null) {
         const wanted = new Set<any>();
-        for (let node = highlighted?.marker?.getStart?.()?.parent; node; node = node.parent) {
+        for (let node: any = position?.parent; node; node = node.parent) {
             // A persisted-open block is already visible — nothing transient to do.
             if (node.is?.("element", "details") && !this.isDetailsOpen(node)) {
                 wanted.add(node);
@@ -958,7 +1226,7 @@ export default class CollapsibleEditing extends Plugin {
     /** Add or strip the transient `open` (and its CSS marker) on the editing view. */
     private applyFindReveal(details: any, reveal: boolean) {
         const viewElement = this.editor.editing.mapper.toViewElement(details);
-        /* v8 ignore next -- only called for a <details> that is currently rendered */
+        // A revealed block deleted from the document has no view element.
         if (!viewElement) return;
         this.editor.editing.view.change((writer: any) => {
             if (reveal) {
@@ -1040,7 +1308,7 @@ export default class CollapsibleEditing extends Plugin {
                 const view = domConverter.mapDomToView(dom);
                 /* v8 ignore next -- the mapper always resolves a rendered view element */
                 const model = view ? mapper.toModelElement(view as any) : null;
-                /* v8 ignore next -- the mapper always resolves a rendered view element */
+                // A title inside embedded content, such as an included note, has no model element.
                 if (model) current.set(model, dom);
             }
         });
@@ -1356,7 +1624,7 @@ export default class CollapsibleEditing extends Plugin {
                 // into a <details> that already has one gives us two summaries.
                 const parent = (entry as any).position?.parent;
                 if (parent?.is("element", "details") && ensureValid(parent)) return true;
-            } else if (entry.type === "remove" || entry.type === "attribute") {
+            } else {
                 const parent = (entry as any).position?.parent;
                 if (parent?.is("element", "details") && ensureValid(parent)) return true;
             }

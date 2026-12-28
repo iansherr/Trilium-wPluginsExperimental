@@ -1,6 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 
 import { CustomMarkdownRenderer, demoteHeadings, extractCodeBlocks, renderToHtml } from "./markdown_renderer.js";
+import { HIGHLIGHT_STYLE } from "./marked_extensions.js";
 import { DEFAULT_TASK_STATES, DONE_TASK_STATE, NONE_TASK_STATE, type TaskStateDef } from "./task_states.js";
 
 /** Identity sanitizer so we can assert the raw rendered HTML. */
@@ -111,6 +112,68 @@ describe("extractCodeBlocks", () => {
         expect(processedText).not.toContain("```");
         expect([...placeholderMap.values()][0]).toBe(input);
     });
+
+    it("follows the fence rules of CommonMark", () => {
+        const blocks = [
+            [ "````md", "```js", "a", "```", "$$x$$", "````" ].join("\n"),
+            [ "~~~", "$a$", "```", "~~~~" ].join("\n"),
+            [ "- ```js", "  $a$", "  ```" ].join("\n")
+        ];
+        for (const block of blocks) {
+            const { processedText, placeholderMap } = extractCodeBlocks(`${block}\n\n$b$`);
+            expect([ ...placeholderMap.values() ], block).toStrictEqual([ block ]);
+            expect(processedText, block).toMatch(/^<!--CODE_BLOCK_[^>]+-->\n\n\$b\$$/);
+        }
+
+        const unclosed = "```\n$a$\n\n$b$";
+        expect([ ...extractCodeBlocks(unclosed).placeholderMap.values() ])
+            .toStrictEqual([ unclosed ]);
+        expect(extractCodeBlocks("> ```\n> $a$\n\n$b$").placeholderMap.size).toBe(0);
+    });
+
+    it("looks for the closing fence only in the list item or quote of the opening one", () => {
+        const block = "```\ncode\n```";
+        const containers = [
+            "- ```\n  $a$", "1. ```js\n   $a$", "> ```\n> $a$", "> - ```\n>   $a$"
+        ];
+        for (const container of containers) {
+            const source = `${container}\n$x$\n\n${block}`;
+            const { processedText, placeholderMap } = extractCodeBlocks(source);
+            expect([ ...placeholderMap.values() ], container).toStrictEqual([ block ]);
+            expect(processedText, container).toContain("\n$x$\n");
+        }
+
+        const samples = "- ```js\n  a\n".repeat(8_000);
+        const start = performance.now();
+        expect(extractCodeBlocks(samples).placeholderMap.size).toBe(0);
+        expect(performance.now() - start).toBeLessThan(500);
+    });
+
+    it("never takes a placeholder that the text holds", () => {
+        const input = "<!--CODE_BLOCK_0_1-->\n```\n$a$\n```";
+        const { processedText, placeholderMap } = extractCodeBlocks(input);
+
+        expect([ ...placeholderMap.keys() ]).toStrictEqual([ "<!--CODE_BLOCK_1_0-->" ]);
+        expect(processedText).toBe("<!--CODE_BLOCK_0_1-->\n<!--CODE_BLOCK_1_0-->");
+    });
+
+    it("should shield a 4-backtick block containing a 3-backtick inner fence and $-delimited text", () => {
+        const input = "````markdown\nExample:\n\n```js\nfoo()\n```\n$x$\n````";
+        const { processedText, placeholderMap } = extractCodeBlocks(input);
+
+        expect(placeholderMap.size).toBe(1);
+        expect(processedText).not.toContain("$x$");
+        expect([...placeholderMap.values()][0]).toBe(input);
+    });
+
+    it("should handle a long run of backticks without backtracking", () => {
+        const input = "`".repeat(50_000);
+        const start = performance.now();
+        const { placeholderMap } = extractCodeBlocks(input);
+
+        expect([ ...placeholderMap.values() ]).toStrictEqual([ input ]);
+        expect(performance.now() - start).toBeLessThan(100);
+    });
 });
 
 describe("renderToHtml", () => {
@@ -209,9 +272,21 @@ describe("renderToHtml", () => {
     });
 
     describe("inline code (codespan)", () => {
-        it("renders inline code with spellcheck disabled and escaped content", () => {
+        it("renders inline code with escaped content", () => {
             const html = render("use `foo > bar` here");
-            expect(html).toBe('<p>use <code spellcheck="false">foo &gt; bar</code> here</p>');
+            expect(html).toBe('<p>use <code>foo &gt; bar</code> here</p>');
+        });
+    });
+
+    describe("strikethrough (literal tilde)", () => {
+        it("strikes through only doubled tildes, leaving lone ones literal", () => {
+            expect(render("this is ~~gone~~ now")).toBe("<p>this is <del>gone</del> now</p>");
+            // Two approximations in one paragraph must not pair up into a strikethrough.
+            expect(render("a ~07:50 departure, supplement (~€11)"))
+                .toBe("<p>a ~07:50 departure, supplement (~€11)</p>");
+            // A lone tilde inside a real strikethrough stays part of the struck text.
+            expect(render("~~strike with ~5 min inside~~"))
+                .toBe("<p><del>strike with ~5 min inside</del></p>");
         });
     });
 
@@ -219,8 +294,8 @@ describe("renderToHtml", () => {
         it("renders a task list with checkbox inputs and labels", () => {
             const html = render("- [ ] a\n- [x] b");
             expect(html).toContain('<ul class="todo-list">');
-            expect(html).toContain('<input type="checkbox"disabled="disabled">');
-            expect(html).toContain('<input type="checkbox"checked="checked" disabled="disabled">');
+            expect(html).toContain('<input type="checkbox" disabled="disabled">');
+            expect(html).toContain('<input type="checkbox" checked="checked" disabled="disabled">');
             expect(html).toContain('<label class="todo-list__label">');
             expect(html).toContain('<span class="todo-list__label__description">a</span>');
             expect(html).toContain('<span class="todo-list__label__description">b</span>');
@@ -237,51 +312,95 @@ describe("renderToHtml", () => {
             expect(html).toBe("<ol><li>one</li><li>two</li></ol>");
         });
 
-        it("prepends the checkbox into the paragraph of a loose task item (text first token)", () => {
-            const html = render("- [ ] first\n\n- [x] second");
-            // Loose items wrap content in <p>; the checkbox is injected before the text.
-            expect(html).toContain(
-                '<span class="todo-list__label__description"><p><input type="checkbox"disabled="disabled">first</p></span>'
-            );
-            expect(html).toContain(
-                '<span class="todo-list__label__description"><p><input type="checkbox"checked="checked" disabled="disabled">second</p></span>'
-            );
-        });
-
-        it("prepends the checkbox to a loose task whose paragraph first inner token is not text", () => {
-            const html = render("- [ ] ![](http://x/y.png)\n\n- [x] b");
-            // The paragraph's first inner token is an image (not text), so only the
-            // paragraph-level text receives the checkbox prefix.
-            expect(html).toContain(
-                '<span class="todo-list__label__description"><p><input type="checkbox"disabled="disabled"><img src="http://x/y.png"></p></span>'
-            );
-        });
-
-        it("unshifts the checkbox as a text token for a loose task whose first token is a checkbox", () => {
-            // marked emits a `checkbox` token (not a paragraph) as the first token of a
-            // loose native task item — the checkbox HTML is unshifted before the body.
-            const html = render("- [ ] text\n\n  more");
-            expect(html).toBe(
+        it("starts a new todo list at a blank line between two task items", () => {
+            // A blank line makes the list loose, which wraps each item in <p> — a form
+            // CKEditor cannot upcast. It is also what the Markdown export writes for two
+            // todo lists separated by an empty paragraph, so the import rebuilds those.
+            expect(render("- [ ] Truc\n\n- [x] Machin")).toBe(
                 '<ul class="todo-list"><li><label class="todo-list__label">' +
-                '<span class="todo-list__label__description">' +
-                '<input type="checkbox"disabled="disabled"><p>text</p><p>more</p>' +
-                "</span></label></li></ul>"
+                '<input type="checkbox" disabled="disabled">' +
+                '<span class="todo-list__label__description">Truc</span></label></li></ul>' +
+                "<p>&nbsp;</p>" +
+                '<ul class="todo-list"><li><label class="todo-list__label">' +
+                '<input type="checkbox" checked="checked" disabled="disabled">' +
+                '<span class="todo-list__label__description">Machin</span></label></li></ul>'
             );
         });
 
-        it("unshifts a checked checkbox for a loose, checked native task item", () => {
-            const html = render("- [x] done\n\n  more body");
+        it("splits only where the blank line falls, keeping adjacent items in one list", () => {
+            const html = render("- [ ] A\n- [ ] B\n\n- [ ] C");
+            expect(html.match(/<ul class="todo-list">/g)).toHaveLength(2);
             expect(html).toContain(
-                '<span class="todo-list__label__description">' +
-                '<input type="checkbox"checked="checked" disabled="disabled"><p>done</p><p>more body</p></span>'
+                '<span class="todo-list__label__description">A</span></label></li>' +
+                '<li><label class="todo-list__label">'
             );
+            expect(html).toContain('</ul><p>&nbsp;</p><ul class="todo-list">');
+        });
+
+        it("keeps a loose item's inline markup in the description", () => {
+            expect(render("- [ ] **bold** and [link](http://x)\n\n- [ ] b")).toContain(
+                '<span class="todo-list__label__description">' +
+                '<strong>bold</strong> and <a href="http://x">link</a></span>'
+            );
+        });
+
+        it("unwraps a loose item whose paragraph opens with a non-text token", () => {
+            expect(render("- [ ] ![](http://x/y.png)\n\n- [x] b")).toContain(
+                '<span class="todo-list__label__description"><img src="http://x/y.png"></span>'
+            );
+        });
+
+        it("keeps a task item's later blocks after the label, not inside the description", () => {
+            // CKEditor's multi-block todo item: the first block is the label's
+            // description, every later one is a sibling of </label>.
+            expect(render("- [ ] text\n\n  more")).toBe(
+                '<ul class="todo-list"><li><label class="todo-list__label">' +
+                '<input type="checkbox" disabled="disabled">' +
+                '<span class="todo-list__label__description">text</span></label>' +
+                "<p>more</p></li></ul>"
+            );
+            expect(render("- [x] done\n\n  more body")).toContain(
+                '<input type="checkbox" checked="checked" disabled="disabled">' +
+                '<span class="todo-list__label__description">done</span></label><p>more body</p>'
+            );
+        });
+
+        it("keeps a nested task list after the label of its parent item", () => {
+            expect(render("- [ ] a\n    - [ ] b")).toBe(
+                '<ul class="todo-list"><li><label class="todo-list__label">' +
+                '<input type="checkbox" disabled="disabled">' +
+                '<span class="todo-list__label__description">a</span></label>' +
+                '<ul class="todo-list"><li><label class="todo-list__label">' +
+                '<input type="checkbox" disabled="disabled">' +
+                '<span class="todo-list__label__description">b</span></label></li></ul></li></ul>'
+            );
+        });
+
+        it("drops the todo-list class from a split group holding no task item", () => {
+            expect(render("- [ ] a\n\n- plain")).toBe(
+                '<ul class="todo-list"><li><label class="todo-list__label">' +
+                '<input type="checkbox" disabled="disabled">' +
+                '<span class="todo-list__label__description">a</span></label></li></ul>' +
+                "<p>&nbsp;</p><ul><li><p>plain</p></li></ul>"
+            );
+        });
+
+        it("leaves an ordered task list as a single <ol> so its numbering survives", () => {
+            const html = render("1. [ ] a\n\n2. [ ] b");
+            expect(html).toContain("<ol>");
+            expect(html).not.toContain("<p>&nbsp;</p>");
+        });
+
+        it("renders an empty task marker as literal text, not a task item", () => {
+            // marked's task rule needs a space after `]`, so `- [ ]` alone is not a task.
+            expect(render("- [ ]")).toBe("<ul><li>[ ]</li></ul>");
         });
 
         it("prepends the checkbox directly to a tight task item body", () => {
             const html = render("- [ ] one");
             expect(html).toBe(
                 '<ul class="todo-list"><li><label class="todo-list__label">' +
-                '<input type="checkbox"disabled="disabled">' +
+                '<input type="checkbox" disabled="disabled">' +
                 '<span class="todo-list__label__description">one</span></label></li></ul>'
             );
         });
@@ -292,7 +411,7 @@ describe("renderToHtml", () => {
             const html = render("- [/] x", "", { taskStates: DEFAULT_TASK_STATES });
             expect(html).toContain('data-trilium-task-state="doing"');
             expect(html).toContain('title="Doing"');
-            expect(html).toContain('<input type="checkbox"disabled="disabled">');
+            expect(html).toContain('<input type="checkbox" disabled="disabled">');
             expect(html).toContain('<span class="todo-list__label__description">x</span>');
             // The `[/]` marker must be stripped from the visible text.
             expect(html).not.toContain("[/]");
@@ -363,7 +482,7 @@ describe("renderToHtml", () => {
             const html = render("- [/] x\n\n  more text\n\n- [x] b", "", { taskStates: DEFAULT_TASK_STATES });
             expect(html).toContain('data-trilium-task-state="doing"');
             expect(html).toContain(
-                '<p><input type="checkbox"disabled="disabled">x</p><p>more text</p>'
+                '<span class="todo-list__label__description">x</span></label><p>more text</p>'
             );
             expect(html).not.toContain("[/]");
         });
@@ -491,6 +610,28 @@ describe("renderToHtml", () => {
         });
     });
 
+    describe("asides (CustomMarkdownRenderer.html)", () => {
+        it("places and colors a bare aside as a new one, and a centered one in the flow", () => {
+            const wrapped = '<aside style="--tn-background:#555555;background-color:#555555;" '
+                + 'data-position="wrap-right">';
+            expect(render("<aside>\n\nSide **note**\n\n</aside>"))
+                .toBe(`${wrapped}<p>Side <strong>note</strong></p></aside>`);
+            expect(render("<aside>\n</aside>")).toBe(`${wrapped}\n</aside>`);
+            expect(render('<aside data-position="center">\n\nIn the flow\n\n</aside>'))
+                .toBe("<aside><p>In the flow</p></aside>");
+            expect(render('<aside data-position="center">\n</aside>')).toBe("<aside>\n</aside>");
+        });
+
+        it("leaves an aside of raw text, one with attributes and an inline tag as written", () => {
+            expect(render("<aside>\n💡 A Notion callout\n\n</aside>"))
+                .toBe("<aside>\n💡 A Notion callout</aside>");
+            expect(render('<aside class="note">\n\nBody\n\n</aside>'))
+                .toBe('<aside class="note"><p>Body</p></aside>');
+            expect(render("Inline <aside>x</aside> tag"))
+                .toBe("<p>Inline <aside>x</aside> tag</p>");
+        });
+    });
+
     describe("formulas", () => {
         it("renders an inline formula", () => {
             expect(render("$x^2$")).toBe('<span class="math-tex">\\(x^2\\)</span>');
@@ -498,6 +639,14 @@ describe("renderToHtml", () => {
 
         it("renders a block formula", () => {
             expect(render("$$x$$")).toBe('<span class="math-tex">\\[x\\]</span>');
+        });
+
+        it("renders a formula whose body ends with a LaTeX line break (\\\\)", () => {
+            // An even backslash run leaves the closing dollars unescaped.
+            expect(render("$$x\\\\$$")).toBe('<span class="math-tex">\\[x\\\\\\]</span>');
+            expect(render("a $x\\\\$ b")).toBe('<p>a <span class="math-tex">\\(x\\\\\\)</span> b</p>');
+            // An odd run escapes the closing dollar.
+            expect(render("a $x\\\\\\$ b")).toBe("<p>a $x\\$ b</p>");
         });
 
         it("does not convert an escaped dollar to a formula", () => {
@@ -509,7 +658,7 @@ describe("renderToHtml", () => {
         it("does not convert a formula-like sequence inside inline code (codeMap path)", () => {
             const html = render("use `$x$` and real $y$");
             // The `$x$` inside the codespan stays literal; only the bare $y$ becomes a formula.
-            expect(html).toContain('<code spellcheck="false">$x$</code>');
+            expect(html).toContain('<code>$x$</code>');
             expect(html).toContain('<span class="math-tex">\\(y\\)</span>');
         });
 
@@ -530,6 +679,16 @@ describe("renderToHtml", () => {
             expect(render("$$e=mc^2$")).not.toContain("math-tex");
         });
 
+        it("leaves dollar amounts as literal text (#5682)", () => {
+            expect(render("An Avg cost of $15. Components cost $6 and $4 each."))
+                .toBe("<p>An Avg cost of $15. Components cost $6 and $4 each.</p>");
+            expect(render("Split $5,$10 between them")).toBe("<p>Split $5,$10 between them</p>");
+
+            const html = render("The $4,000 grows to $7,414.40 by the formula $FV = PV (1 + i)$.");
+            expect(html).toContain("The $4,000 grows to $7,414.40 by the formula ");
+            expect(html).toContain('<span class="math-tex">\\(FV = PV (1 + i)\\)</span>');
+        });
+
         it("does not treat dollars in a blockquoted code block as formulas (#10268)", () => {
             // The fence lines carry a `> ` prefix, so the code block must still be shielded
             // from formula extraction — otherwise `${VAR} ${VAR2}` is mangled into a math span.
@@ -538,6 +697,23 @@ describe("renderToHtml", () => {
             expect(html).not.toContain("math-tex");
             expect(html).not.toContain("FORMULA");
             expect(html).toContain("<blockquote>");
+        });
+
+        it("keeps the dollars of a code block with a longer fence or a tilde fence", () => {
+            const html = render([
+                "````md", "```js", "a", "```", "$$x$$", "````", "", "~~~", "$a$", "~~~", "", "$b$"
+            ].join("\n"));
+            expect(html).toContain(">```js\na\n```\n$$x$$</code></pre>");
+            expect(html).toContain(">$a$</code></pre>");
+            expect(html).toContain('<span class="math-tex">\\(b\\)</span>');
+            expect(html).not.toContain("FORMULA");
+        });
+
+        it("renders the same source the same way every time", () => {
+            useTickingClock();
+            // Indented code is not shielded, so the placeholder of its formula is rendered.
+            const source = "$a$\n\n    $b$";
+            expect(render(source)).toBe(render(source));
         });
     });
 
@@ -552,6 +728,19 @@ describe("renderToHtml", () => {
             expect(html).toBe('<p><a class="reference-link" href="#root/abc123">abc123</a></p>');
         });
 
+        it("renders a wiki link with the path of the note, with or without root", () => {
+            const toTree = { wikiLink: { formatHref: (target: string) => `#root/${target}` } };
+            expect(render("[[root/parent1/abc123?block=x1]]", "", toTree))
+                .toBe('<p><a class="reference-link" href="#root/parent1/abc123?block=x1">root/parent1/abc123?block=x1</a></p>');
+            expect(render("[[parent1/abc123]]", "", toTree))
+                .toBe('<p><a class="reference-link" href="#root/parent1/abc123">parent1/abc123</a></p>');
+            // The default href keeps the target as written, which an import resolves as a file path.
+            expect(render("[[root/parent1/abc123?block=x1]]"))
+                .toBe('<p><a class="reference-link" href="/root/parent1/abc123?block=x1">root/parent1/abc123?block=x1</a></p>');
+            expect(render("[[journal/monday]]"))
+                .toBe('<p><a class="reference-link" href="/journal/monday">journal/monday</a></p>');
+        });
+
         it("renders a transclusion with the default src format", () => {
             const html = render("![[abc123]]");
             expect(html).toBe('<p><img src="/abc123"></p>');
@@ -563,29 +752,78 @@ describe("renderToHtml", () => {
         });
     });
 
-    describe("Obsidian syntax (obsidian option)", () => {
-        it("renders ==text== as a background-coloured span only when the obsidian flag is set", () => {
-            expect(render("==hi==", "", { obsidian: true }))
-                .toBe('<p><span style="background-color:hsl(60, 75%, 60%);">hi</span></p>');
-            // Off by default so generic Markdown is untouched.
-            expect(render("==hi==")).toBe("<p>==hi==</p>");
+    describe("highlights (==text==)", () => {
+        const HL = `<span style="${HIGHLIGHT_STYLE}">`;
+
+        it("renders ==text== as a background-coloured span without any flag", () => {
+            expect(render("==hi==")).toBe(`<p>${HL}hi</span></p>`);
+            expect(render("==hi==", "", { obsidian: true })).toBe(`<p>${HL}hi</span></p>`);
         });
 
         it("parses inner markdown inside a highlight", () => {
-            expect(render("==**bold**==", "", { obsidian: true }))
-                .toBe('<p><span style="background-color:hsl(60, 75%, 60%);"><strong>bold</strong></span></p>');
+            expect(render("==**bold**==")).toBe(`<p>${HL}<strong>bold</strong></span></p>`);
         });
 
         it("leaves ==== and spaced == as literal text", () => {
-            expect(render("====", "", { obsidian: true })).toBe("<p>====</p>");
-            expect(render("a == b", "", { obsidian: true })).toBe("<p>a == b</p>");
+            expect(render("====")).toBe("<p>====</p>");
+            expect(render("a == b")).toBe("<p>a == b</p>");
         });
 
-        it("does not highlight == inside inline code", () => {
-            expect(render("`==x==`", "", { obsidian: true }))
-                .toBe('<p><code spellcheck="false">==x==</code></p>');
+        it("does not highlight == inside code", () => {
+            expect(render("`==x==`")).toBe('<p><code>==x==</code></p>');
+            expect(render("```\na ==x== b\n```")).toContain("a ==x== b");
         });
 
+        it("leaves a setext heading underline alone", () => {
+            expect(render("Title\n===", "", { demoteH1: false })).toBe("<h1>Title</h1>");
+        });
+    });
+
+    describe("tabs blocks (MkDocs content tabs)", () => {
+        const tab = (title: string, panel: string) =>
+            `<section class="trilium-tab"><p class="trilium-tab-title">${title}</p>` +
+            `<div class="trilium-tab-panel">${panel}</div></section>`;
+        const tabs = (...items: string[]) => `<div class="trilium-tabs">${items.join("")}</div>`;
+
+        it("groups consecutive tabs into one block and starts a new block at ===!", () => {
+            const input = [
+                "Before.",
+                "=== \"Windows\"",
+                "",
+                "    Run the **installer**.",
+                "",
+                "=== \"**Linux** <span class=\"tn-icon bx bxl-tux\"></span>\"",
+                "\t- One",
+                "\t- Two",
+                "===! \"Other\"",
+                "    x",
+                "",
+                "After."
+            ].join("\n");
+            expect(render(input)).toBe(
+                "<p>Before.</p>" +
+                tabs(
+                    tab("Windows", "<p>Run the <strong>installer</strong>.</p>"),
+                    tab(
+                        "<strong>Linux</strong> <span class=\"tn-icon bx bxl-tux\"></span>",
+                        "<ul><li>One</li><li>Two</li></ul>"
+                    )
+                ) +
+                tabs(tab("Other", "<p>x</p>")) +
+                "<p>After.</p>"
+            );
+        });
+
+        it("fills an empty title and an empty panel at the end of the input", () => {
+            expect(render("=== \"\"")).toBe(tabs(tab("&nbsp;", "<p>&nbsp;</p>")));
+        });
+
+        it("leaves === without a quoted title to the other tokenizers", () => {
+            expect(render("=== Title")).toBe("<p>=== Title</p>");
+        });
+    });
+
+    describe("Obsidian syntax (obsidian option)", () => {
         it("turns %% comment %% into an HTML comment only when the obsidian flag is set", () => {
             expect(render("a %%secret%% b", "", { obsidian: true })).toBe("<p>a <!-- secret --> b</p>");
             // Off by default so generic Markdown is untouched.
@@ -677,6 +915,14 @@ describe("demoteHeadings", () => {
             .toBe(`<h2 id="top">Main</h2><h3>Sub</h3>`);
     });
 
+    it("reads quoted attribute values that hold < or >", () => {
+        for (const h1 of [ `<h1 title="a<b">Title</h1>`, `<h1 title='a>b'>Title</h1>` ]) {
+            expect(demoteHeadings(`${h1}<h2>A</h2>`, "Title", verbatim), h1).toBe("<h2>A</h2>");
+        }
+        expect(demoteHeadings(`<h1 title="a<b>c">Main</h1><h2>A</h2>`, "Title", verbatim))
+            .toBe(`<h2 title="a<b>c">Main</h2><h3>A</h3>`);
+    });
+
     it("applies the injected decoder to the demoted <h1> text and the title comparison only", () => {
         const upper = (s: string) => s.toUpperCase();
         // The decoder runs on the <h1> text but not on shifted sub-headings.
@@ -684,4 +930,181 @@ describe("demoteHeadings", () => {
         // The decoder is also used when comparing the first <h1> against the title.
         expect(demoteHeadings("<h1>a</h1>", "A", upper)).toBe("");
     });
+
+    it("keeps an <h1> with a block id, to demote it with the rest", () => {
+        const content = `<h1 data-trilium-block-id="t">Title</h1><h2>A</h2>`;
+        expect(demoteHeadings(content, "Title", verbatim))
+            .toBe(`<h2 data-trilium-block-id="t">Title</h2><h3>A</h3>`);
+    });
+
+    it("reads each unclosed <h1> only up to the next heading", () => {
+        const unclosed = [ "<h1=", "<h1>a", `<h1 title="a`, `<h1 title='a` ];
+        for (const content of unclosed.map((start) => start.repeat(40_000))) {
+            const start = performance.now();
+            expect(demoteHeadings(content, "Title", verbatim)).toBe(content);
+            expect(performance.now() - start).toBeLessThan(500);
+        }
+    });
 });
+
+describe("block markers", () => {
+    const marker = (id: string) => `<a data-trilium-block-id="${id}"></a>`;
+    const preview = (content: string) => render(content, "", { demoteH1: false });
+
+    it("puts the id of an inline marker on the block that holds it, as the editor saves it", () => {
+        expect(preview(`A paragraph ${marker("p")}`))
+            .toBe(`<p data-trilium-block-id="p">A paragraph</p>`);
+        expect(preview(`## Heading ${marker("h")}`))
+            .toBe(`<h2 data-trilium-block-id="h">Heading</h2>`);
+        expect(preview(`&nbsp;${marker("e")}`)).toBe(`<p data-trilium-block-id="e">&nbsp;</p>`);
+        expect(preview(`- parent ${marker("par")}\n    - child`)).toBe(
+            `<ul><li><p data-trilium-block-id="par">parent</p><ul><li>child</li></ul></li></ul>`);
+        expect(preview(`1. one\n2. two${marker("i2")}`))
+            .toBe(`<ol><li>one</li><li><p data-trilium-block-id="i2">two</p></li></ol>`);
+        const table = preview(`| A${marker("t")} | B |\n| --- | --- |\n| 1 | 2 |`);
+        expect(table).toMatch(/^<figure class="table" data-trilium-block-id="t"><table>/);
+        expect(table).toMatch(/<th>A<\/th>/);
+        expect(preview(`${marker("f")}$$x^2$$`))
+            .toBe(`<p data-trilium-block-id="f"><span class="math-tex">\\[x^2\\]</span></p>`);
+        expect(preview(`*emphasis ${marker("em")}* and [link ${marker("l2")}](https://x)`)).toBe(
+            `<p data-trilium-block-id="em"><em>emphasis </em> and `
+            + `<a href="https://x">link </a></p>`);
+    });
+
+    it("writes the id of a to-do item on a paragraph after a label of its own", () => {
+        expect(preview(`- [ ] open\n- [x] done ${marker("d")}`)).toBe(
+            `<ul class="todo-list"><li><label class="todo-list__label">`
+            + `<input type="checkbox" disabled="disabled">`
+            + `<span class="todo-list__label__description">open</span></label></li>`
+            + `<li><label class="todo-list__label todo-list__label_without-description">`
+            + `<input type="checkbox" checked="checked" disabled="disabled"></label>`
+            + `<p data-trilium-block-id="d">done</p></li></ul>`);
+    });
+
+    it("marks the next block of the same container with a marker alone on its line", () => {
+        expect(preview(`${marker("c")}\n\n\`\`\`js\ncode();\n\`\`\``)).toBe(
+            `<pre><code class="language-text-javascript" data-trilium-block-id="c">`
+            + `code();</code></pre>`);
+        expect(preview(`${marker("q")}\n\n> quoted\n> line${marker("ql")}`)).toBe(
+            `<blockquote data-trilium-block-id="q">`
+            + `<p data-trilium-block-id="ql">quoted\nline</p></blockquote>`);
+        expect(preview(`${marker("r")}\n\n---`)).toBe(`<hr data-trilium-block-id="r">\n`);
+        expect(preview(`${marker("l")}\n\n- first\n- second`))
+            .toBe(`<ul><li><p data-trilium-block-id="l">first</p></li><li>second</li></ul>`);
+        expect(preview(`> quote\n>\n> ${marker("in")}\n> after`))
+            .toBe(`<blockquote><p>quote</p><p data-trilium-block-id="in">after</p></blockquote>`);
+        expect(preview(`${marker("tabs")}\n\n=== "One${marker("t1")}"\n\n    Body`)).toBe(
+            `<div class="trilium-tabs" data-trilium-block-id="tabs"><section class="trilium-tab" `
+            + `data-trilium-block-id="t1"><p class="trilium-tab-title">One</p>`
+            + `<div class="trilium-tab-panel"><p>Body</p></div></section></div>`);
+    });
+
+    it("cuts a paragraph before a marker line, which marks the block after it", () => {
+        expect(preview(`Text\n${marker("next")}\n## Heading`))
+            .toBe(`<p>Text</p><h2 data-trilium-block-id="next">Heading</h2>`);
+        // A marker that only follows other text on its line is inline.
+        expect(preview(`&nbsp;${marker("x")}\n\nafter`))
+            .toBe(`<p data-trilium-block-id="x">&nbsp;</p><p>after</p>`);
+    });
+
+    it("takes the first valid marker line of several, and none before an empty item", () => {
+        expect(preview(`${marker("a:b")}\n${marker("one")}\n${marker("two")}\n## Heading`))
+            .toBe(`<h2 data-trilium-block-id="one">Heading</h2>`);
+        expect(preview(`${marker("empty")}\n-\n- second`)).not.toContain("data-trilium-block-id");
+    });
+
+    it("uses up the id of a marker line before raw HTML and before an empty fence", () => {
+        expect(preview(`${marker("raw")}\n<div>raw</div>\n\nafter`))
+            .toBe("<div>raw</div><p>after</p>");
+        expect(preview(`${marker("fence")}\n\n\`\`\`\n\`\`\`\n\nafter`)).toBe("<p>after</p>");
+    });
+
+    it("keeps the first marker of a block and drops the rest", () => {
+        expect(preview(`${marker("line")}\n## Heading ${marker("inline")}`))
+            .toBe(`<h2 data-trilium-block-id="line">Heading</h2>`);
+        expect(preview(`Two ${marker("a")} markers ${marker("b")}`))
+            .toBe(`<p data-trilium-block-id="a">Two  markers</p>`);
+        expect(preview(`| A${marker("first")} | B${marker("second")} |\n| --- | --- |`))
+            .toContain(`data-trilium-block-id="first"`);
+    });
+
+    it("reads the self-closed form, an opening tag alone and single quotes", () => {
+        expect(preview(`<a data-trilium-block-id='s' />\n## Heading`))
+            .toBe(`<h2 data-trilium-block-id="s">Heading</h2>`);
+        expect(preview(`Open <a data-trilium-block-id="o"> tag https://example.com`)).toBe(
+            `<p data-trilium-block-id="o">Open  tag `
+            + `<a href="https://example.com">https://example.com</a></p>`);
+        expect(preview(`<A DATA-TRILIUM-BLOCK-ID="u"></A> upper`))
+            .toBe(`<p data-trilium-block-id="u"> upper</p>`);
+    });
+
+    it("decodes an id, validates it once decoded and escapes it for the attribute", () => {
+        expect(preview(`Quote ${marker("a&#34;b")}`))
+            .toBe(`<p data-trilium-block-id="a&quot;b">Quote</p>`);
+        expect(preview(`Amp ${marker("a&#38;b")}`))
+            .toBe(`<p data-trilium-block-id="a&amp;b">Amp</p>`);
+        expect(preview(`Astral ${marker("&#128512;")}`))
+            .toBe(`<p data-trilium-block-id="\u{1F600}">Astral</p>`);
+        expect(preview(`Colon ${marker("a&#58;b")} rest`)).toBe("<p>Colon  rest</p>");
+        expect(preview(`Range ${marker("a:b")} rest`)).toBe("<p>Range  rest</p>");
+        expect(preview(`Huge ${marker("&#x110000;")} rest`)).toBe("<p>Huge  rest</p>");
+        expect(preview(`Empty ${marker("")} rest`)).toBe("<p>Empty  rest</p>");
+        // An invalid marker does not stop a later one.
+        expect(preview(`${marker("a:b")} ${marker("ok")} text`))
+            .toBe(`<p data-trilium-block-id="ok">  text</p>`);
+    });
+
+    it("leaves code alone and removes the markers that no block took", () => {
+        expect(preview(`\`${marker("x")}\``))
+            .toBe(`<p><code>&lt;a data-trilium-block-id=&quot;x&quot;&gt;&lt;/a&gt;</code></p>`);
+        const split = `<a\n  data-trilium-block-id="split"\n></a>`;
+        expect(preview(`<div>\n${marker("in")} raw\n${split}</div>`)).toBe("<div>\n raw\n</div>");
+        const details = `<details data-trilium-block-id="d">\n<summary>More</summary>`;
+        expect(preview(`${details}\n\nInside ${marker("i")}\n\n</details>`))
+            .toBe(`${details}<p data-trilium-block-id="i">Inside</p></details>`);
+    });
+
+    it("keeps the callout of an admonition whose first paragraph has an id", () => {
+        expect(preview(`> [!NOTE]\n> Body${marker("b")}`))
+            .toBe(`<aside class="admonition note"><p data-trilium-block-id="b">Body</p></aside>`);
+        expect(preview(`${marker("a")}\n\n> [!TIP]\n> Body`))
+            .toBe(`<aside class="admonition tip" data-trilium-block-id="a"><p>Body</p></aside>`);
+        expect(render(`> [!NOTE] Title ${marker("t")}\n>\n> Body`, "", { obsidian: true })).toBe(
+            `<aside class="admonition note"><p data-trilium-block-id="t"><strong>Title</strong></p>`
+            + `<p>Body</p></aside>`);
+        expect(preview(`> [!NOTE] ${marker("gone")}\n>\n> Body`))
+            .toBe(`<aside class="admonition note"><p>Body</p></aside>`);
+    });
+
+    it("takes the marker out of the raw text of an <h1>, which stays when it has an id", () => {
+        expect(render(`# My note ${marker("t")}\n\nbody`, "My note"))
+            .toBe(`<h2 data-trilium-block-id="t">My note</h2><p>body</p>`);
+        expect(preview(`# Title ${marker("t")}`)).toBe(`<h1 data-trilium-block-id="t">Title</h1>`);
+    });
+
+    it("renders a note whose first heading holds a reference to no character", () => {
+        expect(render("# &#x110000; &#xD800; &#0;\n\nbody", "Title"))
+            .toBe("<h2>&#x110000; &#xD800; &#0;</h2><p>body</p>");
+    });
+
+    it("drops a marker after the last cell of a row, as marked drops the cell", () => {
+        const table = preview(`| A | B |\n| --- | --- |\n| 1 | 2 | ${marker("x")}`);
+        expect(table).toContain(`<figure class="table">`);
+        expect(table).not.toContain("data-trilium-block-id");
+    });
+
+    it("renders footnotes in a note that starts with a marker line, as after a tabs block", () => {
+        const footnotes = "\n\nText[^1]\n\n[^1]: Note";
+        const marked = preview(`${marker("line")}\n## Heading ${marker("inline")}${footnotes}`);
+        expect(marked).toContain(`<h2 data-trilium-block-id="line">Heading</h2>`);
+        expect(marked).toContain("data-footnotes");
+        expect(preview(`=== "Tab"\n\n    Body${footnotes}`)).toContain("data-footnotes");
+    });
+});
+
+/** Makes each `Date.now()` of the test answer a later time than the one before. */
+function useTickingClock() {
+    let now = 0;
+    const spy = vi.spyOn(Date, "now").mockImplementation(() => now++);
+    onTestFinished(() => spy.mockRestore());
+}

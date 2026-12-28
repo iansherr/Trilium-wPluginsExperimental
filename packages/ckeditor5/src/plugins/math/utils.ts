@@ -124,7 +124,7 @@ export async function renderEquation(
 			previewUid,
 			previewClassName,
 			el => {
-				/* v8 ignore next -- defensive: this arm is already gated on window.katex being defined */
+				/* v8 ignore else -- defensive: this arm runs only when window.katex is defined */
 				if ( katex ) {
 					katex.render( equation, el, {
 						throwOnError: false,
@@ -144,7 +144,11 @@ export async function renderEquation(
 		if ( lazyLoad != null ) {
 			try {
 				window.CKEDITOR_MATH_LAZY_LOAD ??= lazyLoad();
-				element.innerHTML = equation;
+				// `textContent`, here and in the two arms below: the source arrives as text —
+				// `MathEditing` upcasts it from a text node's `data` — so any markup in it is
+				// markup the note had escaped, and writing it back as HTML is what un-escapes it.
+				// The sanitizer that cleared the note saw inert text and had nothing to strip.
+				element.textContent = equation;
 				await window.CKEDITOR_MATH_LAZY_LOAD;
 				await renderEquation(
 					equation,
@@ -158,13 +162,13 @@ export async function renderEquation(
 					katexRenderOptions
 				);
 			} catch ( err ) {
-				element.innerHTML = equation;
+				element.textContent = equation;
 				console.error(
 					`math-tex-typesetting-lazy-load-failed: Lazy load failed: ${ String( err ) }`
 				);
 			}
 		} else {
-			element.innerHTML = equation;
+			element.textContent = equation;
 			console.warn(
 				`math-tex-typesetting-missing: Missing the mathematical typesetting engine (${ String( engine ) }) for tex.`
 			);
@@ -178,16 +182,21 @@ export function getBalloonPositionData( editor: Editor ): {
 } {
 	const view = editor.editing.view;
 	const defaultPositions = BalloonPanelView.defaultPositions;
+	// CKEditor takes the first position that fits, so the form opens below the equation when it can.
+	const positions = [
+		defaultPositions.southArrowNorth,
+		defaultPositions.southArrowNorthWest,
+		defaultPositions.southArrowNorthEast,
+		defaultPositions.northArrowSouth,
+		defaultPositions.northArrowSouthWest,
+		defaultPositions.northArrowSouthEast
+	];
 
 	const selectedElement = view.document.selection.getSelectedElement();
 	if ( selectedElement ) {
 		return {
 			target: view.domConverter.viewToDom( selectedElement ),
-			positions: [
-				defaultPositions.southArrowNorth,
-				defaultPositions.southArrowNorthWest,
-				defaultPositions.southArrowNorthEast
-			]
+			positions
 		};
 	} else {
 		const viewDocument = view.document;
@@ -203,11 +212,7 @@ export function getBalloonPositionData( editor: Editor ): {
 			target: view.domConverter.viewRangeToDom(
 				firstRange
 			),
-			positions: [
-				defaultPositions.southArrowNorth,
-				defaultPositions.southArrowNorthWest,
-				defaultPositions.southArrowNorthEast
-			]
+			positions
 		};
 	}
 }
@@ -271,10 +276,12 @@ function renderMathJax3( equation: string, element: HTMLElement, display: boolea
 
 function renderMathJax2( equation: string, element: HTMLElement, display?: boolean ) {
 	if ( isMathJaxVersion2( MathJax ) ) {
+		// Text rather than HTML, as in the fallback arms above — and what MathJax 2 wants either
+		// way, since `Typeset` scans text nodes for the delimiters.
 		if ( display ) {
-			element.innerHTML = '\\[' + equation + '\\]';
+			element.textContent = '\\[' + equation + '\\]';
 		} else {
-			element.innerHTML = '\\(' + equation + '\\)';
+			element.textContent = '\\(' + equation + '\\)';
 		}
 		// eslint-disable-next-line
 		MathJax.Hub.Queue(['Typeset', MathJax.Hub, element]);

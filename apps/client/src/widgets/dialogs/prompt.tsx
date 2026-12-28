@@ -5,7 +5,7 @@ import Modal from "../react/Modal";
 import FormTextBox from "../react/FormTextBox";
 import FormGroup from "../react/FormGroup";
 import { refToJQuerySelector } from "../react/react_utils";
-import { useTriliumEvent } from "../react/hooks";
+import { useTriliumEvent } from "../react/hooks/events";
 
 // JQuery here is maintained for compatibility with existing code.
 interface ShownCallbackData {
@@ -24,6 +24,8 @@ export interface PromptDialogOptions {
     shown?: PromptShownDialogCallback;
     callback?: (value: string | null) => void;
     readOnly?: boolean;
+    /** The text of the button that confirms, `OK` by default. */
+    okLabel?: string;
 }
 
 export default function PromptDialog() {
@@ -31,7 +33,7 @@ export default function PromptDialog() {
     const formRef = useRef<HTMLFormElement>(null);
     const labelRef = useRef<HTMLLabelElement>(null);
     const answerRef = useRef<HTMLInputElement>(null);
-    const opts = useRef<PromptDialogOptions>();
+    const opts = useRef<PromptDialogOptions | undefined>(undefined);
     const [ value, setValue ] = useState("");
     const [ shown, setShown ] = useState(false);
     const submitValue = useRef<string>(null);
@@ -71,7 +73,8 @@ export default function PromptDialog() {
             }}
             footer={<>
                 <Button text={t("modal.cancel")} onClick={() => setShown(false)} />
-                <Button text={t("prompt.ok")} keyboardShortcut="Enter" kind="primary" />
+                <Button text={opts.current?.okLabel ?? t("prompt.ok")}
+                    keyboardShortcut="Enter" kind="primary" />
             </>}
             show={shown}
             stackable

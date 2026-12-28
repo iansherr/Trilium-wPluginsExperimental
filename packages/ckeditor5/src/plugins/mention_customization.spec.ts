@@ -9,26 +9,15 @@ import {
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createTestEditor } from "../../test/editor-kit.js";
-import { installGlobMock } from "../../test/globals-test-kit.js";
 import TriliumMentionUI from "./mention/trilium_mention_ui.js";
+import type { MentionHostedList, MentionHostedListState } from "./mention/types.js";
 import MentionCustomization from "./mention_customization.js";
 import ReferenceLink from "./referencelink.js";
 
 describe("MentionCustomization", () => {
     let editor: ClassicEditor;
-    let createNoteForReferenceLink: ReturnType<typeof vi.fn>;
 
     beforeEach(async () => {
-        createNoteForReferenceLink = vi.fn(async () => "createdNotePath");
-        installGlobMock({
-            getComponentByEl: () => ({
-                createNoteForReferenceLink,
-                loadReferenceLinkTitle: vi.fn(async () => {})
-            }),
-            getReferenceLinkTitle: vi.fn(async () => "Some title"),
-            getReferenceLinkTitleSync: () => "Some title"
-        });
-
         editor = await createTestEditor([
             Essentials,
             Paragraph,
@@ -36,7 +25,12 @@ describe("MentionCustomization", () => {
             TriliumMentionUI,
             ReferenceLink,
             MentionCustomization
-        ]);
+        ], {
+            referenceLink: {
+                getTitle: vi.fn(async () => "Some title"),
+                getTitleSync: () => "Some title"
+            }
+        });
     });
 
     it("loads the plugin, requires the mention editing/UI pair and overrides the mention command", () => {
@@ -72,31 +66,12 @@ describe("MentionCustomization", () => {
         });
 
         // The referenceLink command inserts the reference element only after
-        // glob.getReferenceLinkTitle resolves.
+        // referenceLink.getTitle resolves.
         await Promise.resolve();
         await Promise.resolve();
 
         expect(getModelData(editor.model)).toContain("<reference");
         expect(getModelData(editor.model)).toContain("noteAbc");
-    });
-
-    it("creates a note then inserts the reference link for a create-note mention", async () => {
-        setModelData(editor.model, "<paragraph>foo[]bar</paragraph>");
-
-        editor.execute("mention", {
-            mention: { id: "@Brand new note", action: "create-note", noteTitle: "Brand new note" },
-            marker: "@"
-        });
-
-        expect(createNoteForReferenceLink).toHaveBeenCalledWith("Brand new note");
-
-        // Wait for the createNoteForReferenceLink promise (and the chained
-        // getReferenceLinkTitle promise from the referenceLink command) to resolve.
-        await Promise.resolve();
-        await Promise.resolve();
-
-        expect(getModelData(editor.model)).toContain("<reference");
-        expect(getModelData(editor.model)).toContain("createdNotePath");
     });
 
     it("uses the provided range instead of the current selection when inserting a reference", async () => {
@@ -123,7 +98,7 @@ describe("MentionCustomization", () => {
         });
 
         // The referenceLink command inserts the reference element only after
-        // glob.getReferenceLinkTitle resolves.
+        // referenceLink.getTitle resolves.
         await Promise.resolve();
         await Promise.resolve();
 
@@ -132,5 +107,60 @@ describe("MentionCustomization", () => {
         expect(data).toContain("noteWithRange");
         // The first three characters ("foo") were replaced by the range insertion.
         expect(data).toContain("bar");
+    });
+
+    it("lets a list follow up on the link to a note, which its next mention replaces", async () => {
+        const shown: { state: MentionHostedListState | null } = { state: null };
+        const list: MentionHostedList = {
+            show: (state) => { shown.state = state; },
+            hide: () => { shown.state = null; },
+            handleKeyDown: () => false,
+            element: document.createElement("div")
+        };
+        const hosted = await createTestEditor([
+            Essentials, Paragraph, MentionEditing, TriliumMentionUI, ReferenceLink,
+            MentionCustomization
+        ], {
+            referenceLink: { getTitle: async () => "Some title", getTitleSync: () => "Some title" },
+            mention: {
+                feeds: [],
+                hostedFeeds: [ { marker: "@", allowSpaces: true, list: () => list } ]
+            }
+        });
+        const { model } = hosted;
+        const type = (text: string) => model.change((writer) => {
+            const caret = model.document.selection.getFirstPosition();
+            model.insertContent(writer.createText(text), caret);
+        });
+        const linkTo = (href: string) =>
+            `see <reference href="${href}" storedTitle="Some title"></reference>`;
+        /** The paragraph's content, and whether the editing view marks each link in it. */
+        const content = () => {
+            const links = hosted.editing.view.getDomRoot()?.querySelectorAll("a.reference-link");
+            return {
+                model: getModelData(model, { withoutSelection: true })
+                    .replace(/^<paragraph>|<\/paragraph>$/g, ""),
+                marked: [ ...links ?? [] ]
+                    .map((link) => link.classList.contains("ck-mention-follow-up"))
+            };
+        };
+        // The `referenceLink` command inserts the link once the title of its note is loaded.
+        const titleLoaded = () => new Promise((resolve) => setTimeout(resolve));
+        setModelData(model, "<paragraph>see []</paragraph>");
+
+        type("@al");
+        shown.state?.commitAndFollowUp({ id: "@noteAbc", notePath: "noteAbc" });
+        expect(content()).toEqual({ model: "see ", marked: [] });
+        expect(shown.state?.followUpOf).toBe(null);
+        await titleLoaded();
+        expect(content()).toEqual({ model: linkTo("#noteAbc"), marked: [ true ] });
+        expect(shown.state).toMatchObject({ query: "", followUpOf: { notePath: "noteAbc" } });
+
+        type("in");
+        expect(shown.state?.query).toBe("in");
+        shown.state?.commit({ id: "@noteAbc?block=b1", notePath: "noteAbc?block=b1" });
+        expect(shown.state).toBe(null);
+        await titleLoaded();
+        expect(content()).toEqual({ model: linkTo("#noteAbc?block=b1"), marked: [ false ] });
     });
 });

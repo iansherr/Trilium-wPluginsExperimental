@@ -6,7 +6,7 @@ import path from "path";
 
 import { TRILIUM_APP_BASE_URL } from "./trilium_app_origin.js";
 
-// Preload bundle path — built next to main.cjs in production by
+// Preload bundle path — built next to main.mjs in production by
 // apps/desktop/scripts/build.ts, or compiled in-place by the dev runner
 // (scripts/electron-start.mts) into apps/desktop/src/preload.compiled.cjs.
 // Print windows share the same preload as the main window so the renderer
@@ -19,7 +19,7 @@ let preloadScriptCache: string | undefined;
 function getPreloadScript(): string {
     if (preloadScriptCache === undefined) {
         // Dev: this file lives one directory below the preload bundle.
-        // Prod: this file is bundled into dist/main.cjs alongside preload.cjs
+        // Prod: this file is bundled into dist/main.mjs alongside preload.cjs
         //   (no `..` — keep this synced with apps/desktop/src/services/window.ts).
         /* v8 ignore next 5 -- prod preload arm is cache-once (only the first ternary evaluation counts); covered by the production build, not unit tests */
         preloadScriptCache = path.resolve(
@@ -31,6 +31,9 @@ function getPreloadScript(): string {
     return preloadScriptCache;
 }
 
+/** How long the print page can go without reporting progress before the render is abandoned. */
+export const RENDER_STALL_TIMEOUT_MS = 30_000;
+
 interface PrintOpts {
     notePath: string;
     printToPdf: boolean;
@@ -38,12 +41,38 @@ interface PrintOpts {
 
 interface ExportAsPdfOpts {
     notePath: string;
+    /**
+     * Prints the sender's own window, which the renderer prepared for printing as this live print,
+     * instead of `notePath`. `print-done` echoes it so the renderer restores only that live print.
+     */
+    liveJobId?: number;
     title: string;
     landscape: boolean;
     pageSize: "A0" | "A1" | "A2" | "A3" | "A4" | "A5" | "A6" | "Legal" | "Letter" | "Tabloid" | "Ledger";
     scale: number;
     margins: string;
     pageRanges: string;
+    /**
+     * The size of every page in CSS pixels, for a document laid out page by page such as a
+     * presentation. It replaces `pageSize`, `landscape`, `margins` and `scale`, and the pages get
+     * no footer. Without it, the page size that the print page reports applies, if any.
+     */
+    documentPageSize?: DocumentPageSize;
+    /**
+     * Whether each page names its size in an `@page` rule of the print page, which a PDF then
+     * follows, so that pages can differ in size. Set from the print report.
+     */
+    hasPageRules?: boolean;
+}
+
+export interface DocumentPageSize {
+    width: number;
+    height: number;
+}
+
+interface PreviewOpts extends ExportAsPdfOpts {
+    /** Echoed back with the result so the dialog can drop results of superseded requests. */
+    requestId: number;
 }
 
 interface PrintFromPreviewOpts extends ExportAsPdfOpts {
@@ -81,6 +110,118 @@ export function parseMargins(margins: string): Electron.Margins {
     }
 
     return uniform(10);
+}
+
+/** The page layout of `printToPDF()`: the paper of the print options, or the document's own pages. */
+export function getPdfPageOptions(
+    { landscape, pageSize, scale, margins, documentPageSize, hasPageRules }: ExportAsPdfOpts
+): Electron.PrintToPDFOptions {
+    if (documentPageSize) {
+        // Chromium rounds a page up to whole points, and Reveal.js centers the content in the
+        // wider page, which leaves an unpainted column. A page rounded down keeps it at the edge.
+        const toInches = (pixels: number) => Math.floor(pixels * POINTS_PER_CSS_PIXEL) / POINTS_PER_INCH;
+        return {
+            pageSize: {
+                width: toInches(documentPageSize.width),
+                height: toInches(documentPageSize.height)
+            },
+            margins: parseMargins("none"),
+            displayHeaderFooter: false,
+            preferCSSPageSize: !!hasPageRules
+        };
+    }
+
+    return {
+        landscape,
+        pageSize,
+        scale,
+        margins: parseMargins(margins),
+        displayHeaderFooter: true,
+        preferCSSPageSize: false,
+        headerTemplate: `<div></div>`,
+        footerTemplate: `
+            <div class="pageNumber" style="width: 100%; text-align: center; font-size: 10pt;">
+            </div>
+        `
+    };
+}
+
+/**
+ * The page layout of `print()`, as {@link getPdfPageOptions} gives it for `printToPDF()`. A printer
+ * cannot be relied on to take a page of the document's own size, so a document with one prints on
+ * the chosen paper turned as its pages are, scaled so that a page fits the paper, as presentation
+ * software prints slides.
+ */
+export function getPrintPageOptions(
+    { landscape, pageSize, scale, margins, documentPageSize }: ExportAsPdfOpts
+): Electron.WebContentsPrintOptions {
+    // "Ledger" and "Tabloid" are the same physical size (11×17 in); Electron's
+    // print() API only recognises "Tabloid", so we map "Ledger" to "Tabloid".
+    const printPageSize = pageSize === "Ledger" ? "Tabloid" : pageSize;
+
+    if (documentPageSize) {
+        const [ shortEdge, longEdge ] = PAPER_SIZES_IN_INCHES[pageSize] ?? PAPER_SIZES_IN_INCHES.Letter;
+        const isLandscape = documentPageSize.width >= documentPageSize.height;
+        const [ paperWidth, paperHeight ] = isLandscape ? [ longEdge, shortEdge ] : [ shortEdge, longEdge ];
+        const fit = Math.min(
+            paperWidth * CSS_PIXELS_PER_INCH / documentPageSize.width,
+            paperHeight * CSS_PIXELS_PER_INCH / documentPageSize.height
+        );
+        return {
+            landscape: isLandscape,
+            pageSize: printPageSize,
+            scaleFactor: Math.floor(fit * 100),
+            margins: parseMargins("none")
+        };
+    }
+
+    return {
+        landscape,
+        pageSize: printPageSize,
+        scaleFactor: Math.round(scale * 100),
+        margins: parseMargins(margins)
+    };
+}
+
+const CSS_PIXELS_PER_INCH = 96;
+const POINTS_PER_INCH = 72;
+const POINTS_PER_CSS_PIXEL = POINTS_PER_INCH / CSS_PIXELS_PER_INCH;
+const MM_PER_INCH = 25.4;
+
+/** The short and the long edge of each paper size of `#printPageSize`, in inches. */
+const PAPER_SIZES_IN_INCHES: Record<ExportAsPdfOpts["pageSize"], [ number, number ]> = {
+    A0: [ 841 / MM_PER_INCH, 1189 / MM_PER_INCH ],
+    A1: [ 594 / MM_PER_INCH, 841 / MM_PER_INCH ],
+    A2: [ 420 / MM_PER_INCH, 594 / MM_PER_INCH ],
+    A3: [ 297 / MM_PER_INCH, 420 / MM_PER_INCH ],
+    A4: [ 210 / MM_PER_INCH, 297 / MM_PER_INCH ],
+    A5: [ 148 / MM_PER_INCH, 210 / MM_PER_INCH ],
+    A6: [ 105 / MM_PER_INCH, 148 / MM_PER_INCH ],
+    Legal: [ 8.5, 14 ],
+    Letter: [ 8.5, 11 ],
+    Tabloid: [ 11, 17 ],
+    Ledger: [ 11, 17 ]
+};
+
+/**
+ * Returns `opts` with the page size that `printReport` gives, the size of the first page of a note
+ * printed on pages of its own size, which name their sizes in `@page` rules, unless `opts` names one.
+ */
+function withReportedPageSize<T extends ExportAsPdfOpts>(opts: T, printReport: unknown): T {
+    if (opts.documentPageSize) return opts;
+    const pageSize = printReport && typeof printReport === "object" && "pageSize" in printReport
+        ? printReport.pageSize
+        : undefined;
+    if (!isPageSize(pageSize)) return opts;
+    const documentPageSize = { width: pageSize.width, height: pageSize.height };
+    return { ...opts, documentPageSize, hasPageRules: true };
+}
+
+function isPageSize(value: unknown): value is DocumentPageSize {
+    if (!value || typeof value !== "object" || !("width" in value) || !("height" in value)) return false;
+    const { width, height } = value;
+    return typeof width === "number" && typeof height === "number" && width > 0 && height > 0
+        && Number.isFinite(width) && Number.isFinite(height);
 }
 
 /** Convert "1-5, 8, 11-13" into PageRanges array form expected by webContents.print. */
@@ -123,37 +264,82 @@ async function getBrowserWindowForPrinting(e: IpcMainEvent, notePath: string, ac
         },
     });
 
-    const progressCallback = (_e: IpcMainEvent, progress: number) => e.sender.send("print-progress", { progress, action });
-    ipcMain.on("print-progress", progressCallback);
-
     // Capture ALL console output (including errors) for debugging
-    browserWindow.webContents.on("console-message", (event, message, line, sourceId) => {
-        if (event.level === "debug") return;
-        if (event.level === "error") {
-            getLog().error(`[Print Window ${sourceId}:${line}] ${message}`);
+    browserWindow.webContents.on("console-message", ({ level, message, lineNumber, sourceId }) => {
+        if (level === "debug") return;
+        if (level === "error") {
+            getLog().error(`[Print Window ${sourceId}:${lineNumber}] ${message}`);
             return;
         }
-        getLog().info(`[Print Window ${sourceId}:${line}] ${message}`);
+        getLog().info(`[Print Window ${sourceId}:${lineNumber}] ${message}`);
     });
 
+    // Collections report progress while they render, so only a render that stops advancing times out.
+    let stallTimer: ReturnType<typeof setTimeout> | undefined;
+    /* v8 ignore next -- placeholder; the Promise executor below replaces it synchronously */
+    let rejectStalled: (err: Error) => void = () => {};
+    const stalled = new Promise<never>((_resolve, reject) => {
+        rejectStalled = reject;
+    });
+    const restartStallTimer = () => {
+        clearTimeout(stallTimer);
+        stallTimer = setTimeout(() => {
+            rejectStalled(new Error(t("pdf.render-timeout", { seconds: RENDER_STALL_TIMEOUT_MS / 1000 })));
+        }, RENDER_STALL_TIMEOUT_MS);
+    };
+
+    // Every print window reports on the same channel, so a job only listens to its own.
+    const progressCallback = (progressEvent: IpcMainEvent, progress: number) => {
+        if (progressEvent.sender !== browserWindow.webContents) return;
+        restartStallTimer();
+        e.sender.send("print-progress", { progress, action });
+    };
+    ipcMain.on("print-progress", progressCallback);
+    restartStallTimer();
+
     try {
-        // Load through the custom protocol so the print window is same-origin
-        // with the main renderer (`trilium-app://app/`). Loading over HTTP
-        // would split origins — the main window's session cookie wouldn't
-        // reach the print window, auth would redirect to /login, and the
-        // print page would never render.
-        await browserWindow.loadURL(`${TRILIUM_APP_BASE_URL}?print#${notePath}`);
+        const printReport = await Promise.race([ loadPrintPage(browserWindow, notePath), stalled ]);
+        return { browserWindow, printReport };
     } catch (err) {
-        getLog().error(`Failed to load print window: ${err}`);
-        ipcMain.off("print-progress", progressCallback);
+        getLog().error(`Unable to render ${notePath} for printing: ${err}`);
+        browserWindow.destroy();
         throw err;
+    } finally {
+        clearTimeout(stallTimer);
+        ipcMain.off("print-progress", progressCallback);
     }
+}
+
+/**
+ * Returns the page a print job prints: the sender's own window for a live print, otherwise a new
+ * window rendering `notePath`. `dispose` releases it once the job is done.
+ */
+async function getPrintTarget(e: IpcMainEvent, notePath: string, action: "printing" | "exporting_pdf", live?: boolean) {
+    if (live) {
+        return { webContents: e.sender, printReport: undefined, dispose: () => {} };
+    }
+
+    const { browserWindow, printReport } = await getBrowserWindowForPrinting(e, notePath, action);
+    return { webContents: browserWindow.webContents, printReport, dispose: () => browserWindow.destroy() };
+}
+
+/** Loads the print page into `browserWindow` and resolves with its report once the note is ready. */
+async function loadPrintPage(browserWindow: Electron.BrowserWindow, notePath: string): Promise<unknown> {
+    // Load through the custom protocol so the print window is same-origin
+    // with the main renderer (`trilium-app://app/`). Loading over HTTP
+    // would split origins — the main window's session cookie wouldn't
+    // reach the print window, auth would redirect to /login, and the
+    // print page would never render.
+    await browserWindow.loadURL(`${TRILIUM_APP_BASE_URL}?print#${notePath}`);
 
     // Set up error tracking and logging in the renderer process
     await browserWindow.webContents.executeJavaScript(`
         (function() {
             window._printWindowErrors = [];
             window.addEventListener("error", (e) => {
+                // A resize that causes another in the same frame is delivered on the next frame, as
+                // when a presentation zooms a slide to fit; the browser still reports it as an error.
+                if (String(e.message).startsWith("ResizeObserver loop")) return;
                 const errorMsg = "Uncaught error: " + e.message + " at " + e.filename + ":" + e.lineno + ":" + e.colno;
                 console.error(errorMsg);
                 if (e.error?.stack) console.error(e.error.stack);
@@ -176,35 +362,25 @@ async function getBrowserWindowForPrinting(e: IpcMainEvent, notePath: string, ac
         })();
     `).catch(err => getLog().error(`Failed to set up error handlers in print window: ${err}`));
 
-    let printReport;
-    try {
-        printReport = await browserWindow.webContents.executeJavaScript(`
-            new Promise((resolve, reject) => {
-                if (window._noteReady) return resolve(window._noteReady);
+    return await browserWindow.webContents.executeJavaScript(`
+        new Promise((resolve, reject) => {
+            if (window._noteReady) return resolve(window._noteReady);
 
-                // Check for errors periodically
-                const errorChecker = setInterval(() => {
-                    if (window._printWindowErrors && window._printWindowErrors.length > 0) {
-                        clearInterval(errorChecker);
-                        const errors = window._printWindowErrors.map(e => e.message).join('; ');
-                        reject(new Error("Print window errors: " + errors));
-                    }
-                }, 100);
-
-                window.addEventListener("note-ready", (data) => {
+            // Check for errors periodically
+            const errorChecker = setInterval(() => {
+                if (window._printWindowErrors && window._printWindowErrors.length > 0) {
                     clearInterval(errorChecker);
-                    resolve(data.detail);
-                });
-            });
-        `);
-    } catch (err) {
-        getLog().error(`Print window promise failed for ${notePath}: ${err}`);
-        ipcMain.off("print-progress", progressCallback);
-        throw err;
-    }
+                    const errors = window._printWindowErrors.map(e => e.message).join('; ');
+                    reject(new Error("Print window errors: " + errors));
+                }
+            }, 100);
 
-    ipcMain.off("print-progress", progressCallback);
-    return { browserWindow, printReport };
+            window.addEventListener("note-ready", (data) => {
+                clearInterval(errorChecker);
+                resolve(data.detail);
+            });
+        });
+    `);
 }
 
 /** Registers all printing-related IPC handlers. Call once on Electron startup. */
@@ -228,7 +404,8 @@ export function setupPrintingHandlers() {
         }
     });
 
-    electron.ipcMain.on("export-as-pdf", async (e, { title, notePath, landscape, pageSize, scale, margins, pageRanges }: ExportAsPdfOpts) => {
+    electron.ipcMain.on("export-as-pdf", async (e, opts: ExportAsPdfOpts) => {
+        const { title, notePath, pageRanges } = opts;
         try {
             const { browserWindow, printReport } = await getBrowserWindowForPrinting(e, notePath, "exporting_pdf");
 
@@ -247,21 +424,11 @@ export function setupPrintingHandlers() {
                 let buffer: Buffer;
                 try {
                     buffer = await browserWindow.webContents.printToPDF({
-                        landscape,
-                        pageSize,
-                        scale,
-                        margins: parseMargins(margins),
+                        ...getPdfPageOptions(withReportedPageSize(opts, printReport)),
                         pageRanges: pageRanges || undefined,
-                        preferCSSPageSize: false,
                         generateDocumentOutline: true,
                         generateTaggedPDF: true,
-                        printBackground: true,
-                        displayHeaderFooter: true,
-                        headerTemplate: `<div></div>`,
-                        footerTemplate: `
-                            <div class="pageNumber" style="width: 100%; text-align: center; font-size: 10pt;">
-                            </div>
-                        `
+                        printBackground: true
                     });
                 } catch (_e) {
                     electron.dialog.showErrorBox(t("pdf.unable-to-export-title"), t("pdf.unable-to-export-message"));
@@ -293,43 +460,33 @@ export function setupPrintingHandlers() {
         }
     });
 
-    electron.ipcMain.on("export-as-pdf-preview", async (e, { notePath, landscape, pageSize, scale, margins, pageRanges }: ExportAsPdfOpts) => {
+    electron.ipcMain.on("export-as-pdf-preview", async (e, opts: PreviewOpts) => {
+        const { notePath, liveJobId, requestId, pageRanges } = opts;
+        const live = typeof liveJobId === "number";
         try {
-            const { browserWindow, printReport } = await getBrowserWindowForPrinting(e, notePath, "exporting_pdf");
+            const { webContents, printReport, dispose } = await getPrintTarget(e, notePath, "exporting_pdf", live);
 
             try {
-                const buffer = await browserWindow.webContents.printToPDF({
-                    landscape,
-                    pageSize,
-                    scale,
-                    margins: parseMargins(margins),
+                const buffer = await webContents.printToPDF({
+                    ...getPdfPageOptions(withReportedPageSize(opts, printReport)),
                     pageRanges: pageRanges || undefined,
-                    preferCSSPageSize: false,
                     generateDocumentOutline: true,
                     generateTaggedPDF: true,
-                    printBackground: true,
-                    displayHeaderFooter: true,
-                    headerTemplate: `<div></div>`,
-                    footerTemplate: `
-                        <div class="pageNumber" style="width: 100%; text-align: center; font-size: 10pt;">
-                        </div>
-                    `
+                    printBackground: true
                 });
 
-                e.sender.send("export-as-pdf-preview-result", { buffer, notePath });
+                e.sender.send("export-as-pdf-preview-result", { buffer, notePath, requestId });
             } catch (err) {
                 const message = err instanceof Error ? err.message : String(err);
-                e.sender.send("export-as-pdf-preview-result", { notePath, error: message });
+                e.sender.send("export-as-pdf-preview-result", { notePath, requestId, error: message });
             } finally {
-                e.sender.send("print-done", printReport);
-                browserWindow.destroy();
+                // A live print stays prepared until the print itself is done.
+                if (!live) e.sender.send("print-done", printReport);
+                dispose();
             }
         } catch (err) {
-            e.sender.send("print-done", {
-                type: "error",
-                message: err instanceof Error ? err.message : String(err),
-                stack: err instanceof Error ? err.stack : undefined
-            });
+            // The preview dialog reports the error itself, so no `print-done` goes out.
+            e.sender.send("export-as-pdf-preview-result", { notePath, requestId, error: err instanceof Error ? err.message : String(err) });
         }
     });
 
@@ -377,40 +534,45 @@ export function setupPrintingHandlers() {
         }
     });
 
-    electron.ipcMain.on("print-from-preview", async (e, { notePath, landscape, pageSize, scale, margins, pageRanges, silent, deviceName }: PrintFromPreviewOpts) => {
+    electron.ipcMain.on("print-from-preview", async (e, opts: PrintFromPreviewOpts) => {
+        const { notePath, liveJobId, pageRanges, silent, deviceName } = opts;
+        const live = typeof liveJobId === "number";
         try {
-            const { browserWindow, printReport } = await getBrowserWindowForPrinting(e, notePath, "printing");
+            const { webContents, printReport, dispose } = await getPrintTarget(e, notePath, "printing", live);
 
-            // print() accepts most of the same options as printToPDF, but typing differs
-            // slightly (e.g. no "Ledger" pageSize). Cast to keep this concise.
-            // "Ledger" and "Tabloid" are the same physical size (11×17 in); Electron's
-            // print() API only recognises "Tabloid", so we map "Ledger" to "Tabloid".
             const printOpts: Electron.WebContentsPrintOptions = {
+                ...getPrintPageOptions(withReportedPageSize(opts, printReport)),
                 silent,
                 deviceName,
-                landscape,
-                pageSize: pageSize === "Ledger" ? "Tabloid" : pageSize,
-                scaleFactor: Math.round(scale * 100),
-                margins: parseMargins(margins),
                 pageRanges: parsePageRangesForPrint(pageRanges),
                 printBackground: true
             };
 
-            browserWindow.webContents.print(printOpts, (success, failureReason) => {
+            webContents.print(printOpts, (success, failureReason) => {
                 if (!success && failureReason !== "Print job canceled") {
                     electron.dialog.showErrorBox(t("pdf.unable-to-print"), failureReason);
                 }
                 e.sender.send("print-from-preview-done");
-                e.sender.send("print-done", printReport);
-                browserWindow.destroy();
+                // Also sent for a live print: it is what restores the sender's window.
+                sendPrintDone(e, printReport ?? { type: "single-note" }, live ? liveJobId : undefined);
+                dispose();
             });
         } catch (err) {
             e.sender.send("print-from-preview-done");
-            e.sender.send("print-done", {
+            sendPrintDone(e, {
                 type: "error",
                 message: err instanceof Error ? err.message : String(err),
                 stack: err instanceof Error ? err.stack : undefined
-            });
+            }, live ? liveJobId : undefined);
         }
     });
+}
+
+/** Sends `print-done`, naming the live print it ends, if any, so the renderer restores only that one. */
+function sendPrintDone(e: IpcMainEvent, printReport: unknown, liveJobId: number | undefined) {
+    if (liveJobId === undefined) {
+        e.sender.send("print-done", printReport);
+    } else {
+        e.sender.send("print-done", printReport, liveJobId);
+    }
 }

@@ -1,59 +1,84 @@
 import "./Markdown.css";
 import "./MarkdownCommons.css";
 
+import { revealTab } from "@triliumnext/ckeditor5/src/plugins/tabs/tabs_read_only.js";
 import VanillaCodeMirror from "@triliumnext/codemirror";
-import { CustomMarkdownRenderer, renderToHtml } from "@triliumnext/commons/src/lib/markdown_renderer";
-import DOMPurify from "dompurify";
-import { Marked, type Tokens } from "marked";
-import { createContext } from "preact";
-import { useCallback, useContext, useEffect, useMemo, useState } from "preact/hooks";
+import { isInCode } from "@triliumnext/codemirror/src/extensions/block_markers";
+import {
+    findWikilinkNoteIds, triliumNoteChips
+} from "@triliumnext/codemirror/src/extensions/trilium_note_chips";
+import { stripBlockMarkers } from "@triliumnext/commons/src/lib/block_reference";
+import { renderToHtml } from "@triliumnext/commons/src/lib/markdown_renderer";
+import { countLineBreaks, walkBlockTokens } from "@triliumnext/commons/src/lib/markdown_source";
+import {
+    createBlockMarkerExtensions, createLiteralTildeExtension, createTabsExtensions
+} from "@triliumnext/commons/src/lib/marked_extensions";
+import { Marked, type Token } from "marked";
+import { createContext, type RefObject } from "preact";
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "preact/hooks";
 
 import appContext from "../../../components/app_context";
 import NoteContext from "../../../components/note_context";
 import FNote from "../../../entities/fnote";
-import froca from "../../../services/froca";
+import { consumeBlockReference } from "../../../services/block_reference";
+import { consumeBookmark } from "../../../services/bookmark_jump";
 import keyboard_actions from "../../../services/keyboard_actions";
 import note_create from "../../../services/note_create";
-import options from "../../../services/options";
+import { sanitizeNoteContentHtml } from "../../../services/sanitize_content";
 import { removeIndividualBinding } from "../../../services/shortcuts";
-import tree from "../../../services/tree";
-import utils, { isDesktop } from "../../../services/utils";
-import { useLegacyImperativeHandlers, useTriliumEvent } from "../../react/hooks";
+import { isDesktop } from "../../../services/utils";
+import { useTriliumEvent } from "../../react/hooks/events";
+import { useLegacyImperativeHandlers } from "../../react/hooks/legacy";
+import { useLinkTargetLanding } from "../../react/hooks/note_context";
+import {
+    extractHighlightsFromStaticHtml, type RawHighlight
+} from "../../sidebar/highlights_extract";
+import type { HeadingLinks } from "../../sidebar/TableOfContents";
 import SplitEditor from "../helpers/SplitEditor";
 import { ReadOnlyTextContent } from "../text/ReadOnlyText";
 import { TypeWidgetProps } from "../type_widget";
-import { useSlashCommands } from "./completions";
-import { insertText, replaceSelection, uploadImageAndInsert } from "./editor_utils";
+import {
+    getMarkdownHeadingTarget, getSavedMarkdownHeadingTarget, revealInSource, useBlockMarkers
+} from "./editor_block_references";
+import {
+    getPastedWikilinks, insertDateTime, insertText, replaceSelection, resolveWikilinkChip,
+    showEditLinkDialog, showIncludeNoteDialog, uploadImageAndInsert
+} from "./editor_utils";
 
 const marked = new Marked({ breaks: true, gfm: true });
+// Headings in the outline are rendered by this instance rather than by `renderToHtml`, so it needs
+// the same single-tilde handling to stay consistent with the preview body. `renderWithSourceLines`
+// pairs its top-level tokens with the rendered blocks, so it also needs every block extension.
+marked.use({
+    extensions: [
+        ...createBlockMarkerExtensions(), createLiteralTildeExtension(), ...createTabsExtensions()
+    ]
+});
 
-/**
- * The default {@link CustomMarkdownRenderer} falls back to
- * `language-text-x-trilium-auto` on unlabeled fences, which drives
- * `syntax_highlight.ts` into `highlightAuto` — that dynamic-imports every hljs
- * language bundle on first render and runs detection on each block, which is
- * both slow and often wrong on short snippets. For the live preview we instead
- * emit unlabeled fences without a `language-` class so the highlighter skips
- * them entirely.
- */
-class MarkdownPreviewRenderer extends CustomMarkdownRenderer {
-    override code(token: Tokens.Code): string {
-        const html = super.code(token);
-        if (token.lang) return html;
-        return html.replace('<code class="language-text-x-trilium-auto">', `<code class="language-text-plain">`);
-    }
-}
-
-export interface MarkdownHeading {
+export interface MarkdownTocHeading {
     id: string;
     level: number;
     text: string;
     line: number;
 }
 
+/** A formatted run of the rendered note, carrying the source line it came from. */
+export interface MarkdownHighlight extends RawHighlight {
+    line: number;
+}
+
+/** The content last loaded into the widget. */
+interface LoadedContent {
+    /** The note of `content`, absent before any content loads. */
+    noteId?: string;
+    content: string;
+    /** The blob of `content`, when it was read from the note rather than edited. */
+    blobId?: string;
+}
+
 interface MarkdownContextValue {
     html: string;
-    headings: MarkdownHeading[];
+    headings: MarkdownTocHeading[];
     setEditorView: (view: VanillaCodeMirror | null) => void;
     setPreviewEl: (el: HTMLDivElement | null) => void;
 }
@@ -70,9 +95,23 @@ export default function Markdown(props: TypeWidgetProps) {
     const [ content, setContent ] = useState("");
     const [ editorView, setEditorView ] = useState<VanillaCodeMirror | null>(null);
     const [ previewEl, setPreviewEl ] = useState<HTMLDivElement | null>(null);
-    const { html, headings } = useMemo(() => renderWithSourceLines(content), [ content ]);
+    const { html, headings, highlights } = useMemo(() => renderWithSourceLines(content), [ content ]);
+    // The note whose content `content` is: an editor reused for another note keeps the content
+    // of the previous one until the new one loads.
+    const loadedRef = useRef<LoadedContent>({ content: "" });
+    const onContentChanged = useCallback((text: string, blobId?: string) => {
+        loadedRef.current = { noteId: props.note.noteId, content: text, blobId };
+        setContent(text);
+    }, [ props.note.noteId ]);
+    const recordHooks = useBlockMarkers(editorView, {
+        getNote: () => props.note,
+        getNotePath: () => props.noteContext?.notePath,
+        getPreview: () => previewEl
+    });
+    useRevealLinkTarget(props, editorView, previewEl, html, loadedRef);
+    const headingLinks = useHeadingLinks(props, editorView, content, loadedRef);
 
-    // Bind text-detail shortcuts (e.g. Ctrl+L for add link) to CodeMirror's contentDOM,
+    // Bind text-detail shortcuts (e.g. Ctrl+L for the edit link dialog) to CodeMirror's contentDOM,
     // since the outer `dom` only receives events after CodeMirror has already handled them.
     useEffect(() => {
         if (!editorView || !props.parentComponent) return;
@@ -89,10 +128,15 @@ export default function Markdown(props: TypeWidgetProps) {
 
     useSyncedScrolling(editorView, previewEl);
     useSyncedHighlight(editorView, previewEl, html);
-    usePublishToc(props.noteContext, editorView, headings, props.note);
+    usePublishToc(props.noteContext, editorView, previewEl, headings, props.note, headingLinks);
+    usePublishHighlights(props.noteContext, editorView, previewEl, highlights, props.note);
     useImageDrop(props.note, editorView);
-    useTextCommands(props.parentComponent, editorView);
-    useSlashCommands(props.parentComponent, editorView, props.note);
+    useTextCommands(editorView, () => ({
+        noteId: props.note.noteId,
+        notePath: props.noteContext?.notePath ?? props.note.getBestNotePathString()
+    }));
+    useNoteLinkChips(editorView, props.note.noteId);
+    useNoteLinkPaste(editorView);
     useMarkdownKeymap(editorView);
 
     const ctx = useMemo<MarkdownContextValue>(
@@ -106,9 +150,13 @@ export default function Markdown(props: TypeWidgetProps) {
                 noteType="code"
                 {...props}
                 editorRef={setEditorView}
-                onContentChanged={setContent}
+                onContentChanged={onContentChanged}
+                onDataTaken={recordHooks.onDataTaken}
+                dataSaved={recordHooks.dataSaved}
+                resolveConflict={recordHooks.resolveConflict}
                 previewContent={<MarkdownPreview ntxId={props.ntxId} />}
                 forceOrientation={isDesktop() ? "horizontal" : "vertical"}
+                allowKeyboardSuggestions
             />
         </MarkdownContext.Provider>
     );
@@ -122,9 +170,81 @@ function MarkdownPreview({ ntxId }: { ntxId: TypeWidgetProps["ntxId"] }) {
             ntxId={ntxId}
             className="markdown-preview"
             contentRef={setPreviewEl}
+            isChanging
         />
     );
 }
+
+//#region Link targets
+/**
+ * Scrolls to the blocks or the anchor that a link to the note points at, once the editor or the
+ * preview holds the content of the note: in the source, highlighting its lines; in the preview,
+ * flashing the blocks; in a split, the source scrolls first, and the preview reveals the target a
+ * frame later, once it has followed.
+ */
+function useRevealLinkTarget(
+    { note, noteContext, ntxId, isVisible }: TypeWidgetProps,
+    editorView: VanillaCodeMirror | null,
+    previewEl: HTMLDivElement | null,
+    html: string,
+    loadedRef: RefObject<LoadedContent>
+) {
+    const reveal = useCallback(() => {
+        const viewScope = noteContext?.viewScope;
+        if (!viewScope || (!viewScope.block && !viewScope.bookmark)
+            || loadedRef.current?.noteId !== note.noteId) {
+            return;
+        }
+
+        const isPreviewShown = !!previewEl?.clientHeight;
+        if (editorView?.scrollDOM.clientHeight) {
+            revealInSource(editorView, viewScope, {
+                isFlashed: !isPreviewShown, isConsumed: !isPreviewShown
+            });
+        }
+        if (previewEl && isPreviewShown) {
+            requestAnimationFrame(() => {
+                consumeBookmark(previewEl, viewScope);
+                consumeBlockReference(previewEl, viewScope);
+            });
+        }
+    }, [ editorView, previewEl, noteContext, note.noteId, loadedRef ]);
+
+    useLinkTargetLanding({ note, ntxId, isVisible }, reveal, [ html, reveal ]);
+}
+
+/**
+ * Links to the headings of `content`, for the outline. The note path is the one of the render that
+ * lists the headings. A target is `null` once the note, its content or the document of the editor
+ * changed since: the outline then lists the headings again.
+ */
+function useHeadingLinks(
+    { note, noteContext }: TypeWidgetProps,
+    editorView: VanillaCodeMirror | null,
+    content: string,
+    loadedRef: RefObject<LoadedContent>
+) {
+    const notePath = noteContext?.notePath ?? note.getBestNotePathString();
+    return useMemo<HeadingLinks>(() => ({
+        async getTarget(heading) {
+            const { line } = heading as MarkdownTocHeading;
+            const loaded = loadedRef.current;
+            if (loaded?.noteId !== note.noteId || loaded.content !== content) return null;
+
+            // `ReadOnlyCode` passes its view too, which is read-only and takes no marker.
+            if (editorView && !editorView.state.readOnly) {
+                return editorView.state.doc.toString() === content
+                    ? getMarkdownHeadingTarget(editorView, line, notePath, note.noteId)
+                    : null;
+            }
+            return loaded.blobId
+                ? getSavedMarkdownHeadingTarget(note.noteId, notePath, content, line, loaded.blobId)
+                : null;
+        },
+        hasPublicLinks: true
+    }), [ note, notePath, editorView, content, loadedRef ]);
+}
+//#endregion
 
 //#region Table of contents
 /**
@@ -135,25 +255,22 @@ function MarkdownPreview({ ntxId }: { ntxId: TypeWidgetProps["ntxId"] }) {
 function usePublishToc(
     noteContext: NoteContext | undefined,
     editorView: VanillaCodeMirror | null,
-    headings: MarkdownHeading[],
-    note: FNote
+    previewEl: HTMLDivElement | null,
+    headings: MarkdownTocHeading[],
+    note: FNote,
+    headingLinks: HeadingLinks
 ) {
     const publish = useCallback(() => {
         if (!noteContext || noteContext.noteId !== note.noteId) return;
         noteContext.setContextData("toc", {
             headings,
             scrollToHeading(heading) {
-                if (!editorView) return;
                 const mdHeading = headings.find(h => h.id === heading.id);
-                if (!mdHeading) return;
-                const line = editorView.state.doc.line(Math.min(mdHeading.line, editorView.state.doc.lines));
-                const lineBlock = editorView.lineBlockAt(line.from);
-                const scrollerHeight = editorView.scrollDOM.clientHeight;
-                const targetTop = lineBlock.top - scrollerHeight / 2 + lineBlock.height / 2;
-                editorView.scrollDOM.scrollTo({ top: targetTop, behavior: "smooth" });
-            }
+                if (mdHeading) scrollToSourceLine(editorView, previewEl, mdHeading.line);
+            },
+            headingLinks
         });
-    }, [ noteContext, headings, editorView, note.noteId ]);
+    }, [ noteContext, headings, editorView, previewEl, note.noteId, headingLinks ]);
 
     // Publish when headings or editor change.
     useEffect(() => { publish(); }, [ publish ]);
@@ -161,6 +278,69 @@ function usePublishToc(
     // Re-publish after note switches: context data is cleared when the noteId
     // changes, so when our note becomes active again we need to restore it.
     // The noteId guard in publish() prevents overwriting another widget's ToC.
+    useTriliumEvent("noteSwitched", ({ noteContext: ctx }) => {
+        if (ctx === noteContext) {
+            publish();
+        }
+    });
+}
+
+/**
+ * Scrolls to the given 1-indexed source line: in the editor when it is on screen, since
+ * `useSyncedScrolling` makes the preview follow, otherwise in the preview. In preview mode the
+ * editor is either unmounted or hidden.
+ */
+export function scrollToSourceLine(editorView: VanillaCodeMirror | null, previewEl: HTMLElement | null, lineNumber: number) {
+    if (editorView && editorView.scrollDOM.clientHeight > 0) {
+        scrollEditorToLine(editorView, lineNumber);
+        return;
+    }
+
+    if (!previewEl) return;
+    const block = findActiveBlock(previewEl.querySelectorAll<HTMLElement>("[data-source-line]"), lineNumber);
+    block?.scrollIntoView({ block: "start", behavior: "smooth" });
+}
+
+/** Scrolls the source editor so the given 1-indexed line sits in the middle of the viewport. */
+function scrollEditorToLine(editorView: VanillaCodeMirror, lineNumber: number) {
+
+    const line = editorView.state.doc.line(Math.min(lineNumber, editorView.state.doc.lines));
+    const lineBlock = editorView.lineBlockAt(line.from);
+    const scrollerHeight = editorView.scrollDOM.clientHeight;
+    const targetTop = lineBlock.top - scrollerHeight / 2 + lineBlock.height / 2;
+
+    editorView.scrollDOM.scrollTo({ top: targetTop, behavior: "smooth" });
+}
+//#endregion
+
+//#region Highlights
+/**
+ * Publishes the note's formatted runs via `setContextData("highlights", ...)`, the same way the
+ * table of contents is published, so the sidebar's Highlights list works for Markdown notes
+ * without needing to know how they are rendered.
+ */
+function usePublishHighlights(
+    noteContext: NoteContext | undefined,
+    editorView: VanillaCodeMirror | null,
+    previewEl: HTMLDivElement | null,
+    highlights: MarkdownHighlight[],
+    note: FNote
+) {
+    const publish = useCallback(() => {
+        if (!noteContext || noteContext.noteId !== note.noteId) return;
+        noteContext.setContextData("highlights", {
+            highlights,
+            scrollToHighlight(highlight) {
+                const mdHighlight = highlights.find(h => h.id === highlight.id);
+                if (mdHighlight) scrollToSourceLine(editorView, previewEl, mdHighlight.line);
+            }
+        });
+    }, [ noteContext, highlights, editorView, previewEl, note.noteId ]);
+
+    useEffect(() => { publish(); }, [ publish ]);
+
+    // Context data is cleared when the note changes, so restore it when ours becomes active
+    // again — the noteId guard in publish() keeps it from overwriting another note's list.
     useTriliumEvent("noteSwitched", ({ noteContext: ctx }) => {
         if (ctx === noteContext) {
             publish();
@@ -176,7 +356,7 @@ function usePublishToc(
  * preview so the block tagged with that line is at the top — interpolating to
  * the next block for smoothness.
  */
-function useSyncedScrolling(view: VanillaCodeMirror | null, preview: HTMLDivElement | null) {
+export function useSyncedScrolling(view: VanillaCodeMirror | null, preview: HTMLDivElement | null) {
     useEffect(() => {
         if (!view || !preview) return;
 
@@ -217,104 +397,110 @@ function useSyncedScrolling(view: VanillaCodeMirror | null, preview: HTMLDivElem
 }
 
 /**
- * Highlights the preview block that corresponds to the editor's active line,
- * matching the built-in `cm-activeLine` behavior. Re-runs when the rendered
- * HTML changes so newly inserted blocks pick up the current cursor position.
+ * Marks the preview block that corresponds to the editor's active line, matching the built-in
+ * `cm-activeLine` behavior. Re-runs when the rendered HTML changes so newly inserted blocks pick
+ * up the current cursor position.
+ *
+ * The marker is painted as the preview's background (see `Markdown.css`), so its geometry has to
+ * be measured here. Every block is observed for resize, since a block that grows after render —
+ * a mermaid diagram, an image, an embedded note — shifts everything below it.
  */
-function useSyncedHighlight(view: VanillaCodeMirror | null, preview: HTMLDivElement | null, html: string) {
+export function useSyncedHighlight(view: VanillaCodeMirror | null, preview: HTMLDivElement | null, html: string) {
     useEffect(() => {
         if (!view || !preview) return;
 
         let current: HTMLElement | null = null;
 
-        function update() {
+        function update(revealCursorTab: boolean) {
             if (!view || !preview) return;
             const activeLine = view.state.doc.lineAt(view.state.selection.main.head).number;
-
+            if (revealCursorTab) revealTabAtLine(preview, activeLine);
             const blocks = preview.querySelectorAll<HTMLElement>("[data-source-line]");
-            let match: HTMLElement | null = null;
-            for (const el of blocks) {
-                if (parseInt(el.dataset.sourceLine!, 10) <= activeLine) match = el;
-                else break;
-            }
+            const match = findActiveBlock(blocks, activeLine);
 
-            if (match === current) return;
-            current?.classList.remove("markdown-preview-active");
-            match?.classList.add("markdown-preview-active");
+            // Animate from one block to the next, but not into or out of nothing: with no
+            // marker to move from, a transition reads as the bar growing out of the top edge.
+            const moving = !!current && !!match && current !== match;
+            preview.classList.toggle("markdown-preview-marker-moving", moving);
             current = match;
+            placePreviewMarker(preview, match);
         }
 
-        update();
+        // A resize leaves the tabs alone, so a tab picked in the preview stays shown.
+        update(true);
+        const observer = new ResizeObserver(() => update(false));
+        observer.observe(preview);
+        for (const block of preview.children) observer.observe(block);
+
         const unsubscribe = view.addUpdateListener((v) => {
-            if (v.selectionSet || v.docChanged) update();
+            if (v.selectionSet || v.docChanged) update(true);
         });
-        return unsubscribe;
+        return () => {
+            observer.disconnect();
+            unsubscribe();
+        };
     }, [ view, preview, html ]);
+}
+
+/** Writes the geometry of the marker of `block`, the active block, for `Markdown.css` to draw. */
+export function placePreviewMarker(preview: HTMLElement, block: HTMLElement | null) {
+    // `offsetTop` and the marker's containing block are both the preview's padding box.
+    preview.style.setProperty("--markdown-preview-marker-top", `${block?.offsetTop ?? 0}px`);
+    preview.style.setProperty("--markdown-preview-marker-height", `${block?.offsetHeight ?? 0}px`);
+
+    // An aside can be far from the gutter, so its marker is beside the aside.
+    if (block?.matches("aside:not(.admonition)")) {
+        preview.style.setProperty("--markdown-preview-marker-left", `${block.offsetLeft}px`);
+    } else {
+        preview.style.removeProperty("--markdown-preview-marker-left");
+    }
+}
+
+/**
+ * Shows the tab that `line` falls in, nested tabs included: the last tab whose header starts at or
+ * before `line` within the top-level block that holds it. A line outside every tabs block leaves the
+ * tabs as they are.
+ */
+export function revealTabAtLine(preview: HTMLElement, line: number) {
+    const block = findActiveBlock(preview.querySelectorAll<HTMLElement>(":scope > [data-source-line]"), line);
+    let match: HTMLElement | null = null;
+    for (const tab of block?.querySelectorAll<HTMLElement>("section.trilium-tab") ?? []) {
+        if (Number(tab.dataset.tabSourceLine) <= line) match = tab;
+    }
+    if (match) revealTab(match);
+}
+
+/** The last block that starts at or before `activeLine`, i.e. the one the cursor sits in. */
+export function findActiveBlock(blocks: ArrayLike<HTMLElement>, activeLine: number) {
+    let match: HTMLElement | null = null;
+    for (const block of Array.from(blocks)) {
+        if (Number(block.dataset.sourceLine) <= activeLine) match = block;
+        else break;
+    }
+    return match;
 }
 
 //#region Text commands
 /**
  * Handles text-detail commands for the Markdown editor:
- * - Add Link (Ctrl+L): opens the add-link dialog, inserts markdown link syntax
+ * - Add Link (Ctrl+L): opens the edit link dialog, inserts markdown link syntax
  * - Insert Date/Time (Alt+T): inserts a formatted date/time string
  */
-function useTextCommands(parentComponent: TypeWidgetProps["parentComponent"], editorView: VanillaCodeMirror | null) {
+function useTextCommands(
+    editorView: VanillaCodeMirror | null,
+    getOwnNote: () => { noteId: string; notePath: string }
+) {
     useLegacyImperativeHandlers({
         addLinkToTextCommand() {
-            if (!editorView) return;
-
-            const { from, to } = editorView.state.selection.main;
-            const selectedText = editorView.state.sliceDoc(from, to);
-
-            parentComponent?.triggerCommand("showAddLinkDialog", {
-                text: selectedText,
-                hasSelection: from !== to,
-                async addLink(notePath: string, linkTitle: string | null, externalLink?: boolean) {
-                    if (!editorView) return;
-
-                    let md: string;
-                    if (externalLink) {
-                        const label = (from !== to) ? selectedText : (linkTitle || notePath);
-                        md = `[${label}](${notePath})`;
-                    } else if (linkTitle) {
-                        const label = (from !== to) ? selectedText : linkTitle;
-                        md = `[${label}](#${notePath})`;
-                    } else {
-                        const noteId = tree.getNoteIdFromUrl(notePath);
-                        md = `[[${noteId}]]`;
-                    }
-
-                    replaceSelection(editorView, md, from, to);
-                    editorView.focus();
-                }
-            });
+            if (editorView) showEditLinkDialog(editorView, getOwnNote());
         },
 
         insertDateTimeToTextCommand() {
-            if (!editorView) return;
-
-            const dateString = utils.formatDateTime(new Date(), options.get("customDateTimeFormat"));
-            insertText(editorView, dateString);
+            if (editorView) insertDateTime(editorView);
         },
 
         addIncludeNoteToTextCommand() {
-            if (!editorView) return;
-
-            parentComponent?.triggerCommand("showIncludeNoteDialog", {
-                editorApi: {
-                    addIncludeNote(noteId: string, boxSize?: string) {
-                        insertText(editorView, `<section class="include-note" data-note-id="${noteId}" data-box-size="${boxSize ?? "full"}"></section>\n`);
-                        editorView.focus();
-                    },
-                    async addImage(noteId: string) {
-                        const note = await froca.getNote(noteId);
-                        if (!note) return;
-                        const encodedTitle = encodeURIComponent(note.title);
-                        insertText(editorView, `![${note.title}](api/images/${noteId}/${encodedTitle})\n`);
-                        editorView.focus();
-                    }
-                }
-            });
+            if (editorView) showIncludeNoteDialog(editorView);
         },
 
         async cutIntoNoteCommand() {
@@ -327,7 +513,7 @@ function useTextCommands(parentComponent: TypeWidgetProps["parentComponent"], ed
 
             // Extract first heading as title, if present.
             const headingMatch = selectedText.match(/^(#{1,6})\s+(.+)$/m);
-            const title = headingMatch ? headingMatch[2].trim() : null;
+            const title = headingMatch ? stripBlockMarkers(headingMatch[2]).trim() : null;
             const content = headingMatch
                 ? selectedText.replace(headingMatch[0], "").trim()
                 : selectedText;
@@ -359,7 +545,56 @@ function useTextCommands(parentComponent: TypeWidgetProps["parentComponent"], ed
  * Adds markdown-specific formatting shortcuts (bold, italic, strikethrough, math).
  * Toggles the wrapper around the selection, or inserts it at the cursor.
  */
-function useMarkdownKeymap(editorView: VanillaCodeMirror | null) {
+/**
+ * Draws the `[[noteId]]` links as chips with the note's icon and title, as the search field draws
+ * its note ids, showing a link's text while the selection touches it so it stays editable.
+ */
+export function useNoteLinkChips(editorView: VanillaCodeMirror | null, hostNoteId: string | undefined) {
+    useEffect(() => {
+        if (!editorView) return;
+
+        const resolve = (noteId: string, params?: string) =>
+            resolveWikilinkChip(noteId, params, hostNoteId);
+        editorView.setNamedExtension("noteLinkChips", triliumNoteChips(resolve, {
+            find: findWikilinkNoteIds,
+            revealAtSelection: true
+        }));
+        return () => editorView.setNamedExtension("noteLinkChips", []);
+    }, [ editorView, hostNoteId ]);
+}
+
+/**
+ * Pastes links to notes as Wikilinks, rather than as their address or their title: notes copied in
+ * the note tree, a copied reference, or an app link. The listener captures the paste on the
+ * editor's outer element, so it runs before CodeMirror, which skips a paste already handled.
+ */
+export function useNoteLinkPaste(editorView: VanillaCodeMirror | null) {
+    useEffect(() => {
+        if (!editorView) return;
+
+        function handlePaste(e: ClipboardEvent) {
+            const data = e.clipboardData;
+            const { state } = editorView ?? {};
+            if (!editorView || !data || !state || state.readOnly) return;
+
+            const { from, to } = state.selection.main;
+            if (isInCode(state, from)) return;
+
+            const wikilinks = getPastedWikilinks({
+                html: data.getData("text/html"), text: data.getData("text/plain")
+            });
+            if (!wikilinks) return;
+
+            e.preventDefault();
+            replaceSelection(editorView, wikilinks, from, to);
+        }
+
+        editorView.dom.addEventListener("paste", handlePaste, true);
+        return () => editorView.dom.removeEventListener("paste", handlePaste, true);
+    }, [editorView]);
+}
+
+export function useMarkdownKeymap(editorView: VanillaCodeMirror | null) {
     useEffect(() => {
         if (!editorView) return;
 
@@ -518,7 +753,7 @@ function useImageDrop(note: FNote, editorView: VanillaCodeMirror | null) {
 //#endregion
 
 /** Token types the parser emits but which don't produce top-level block HTML. */
-const NON_RENDERED_TOKENS = new Set([ "space", "def" ]);
+const NON_RENDERED_TOKENS = new Set([ "space", "def", "blockMarkerLine" ]);
 
 /**
  * Render markdown and tag each top-level block with its 1-indexed source line,
@@ -528,20 +763,22 @@ const NON_RENDERED_TOKENS = new Set([ "space", "def" ]);
  * with the matching lexer token's start line. Marked does not emit source
  * positions (markedjs/marked#1267) so we count newlines in `raw` ourselves.
  */
-export function renderWithSourceLines(src: string): { html: string; headings: MarkdownHeading[] } {
-    // Compute the start line of each renderable top-level token in source order.
+export function renderWithSourceLines(src: string): {
+    html: string;
+    headings: MarkdownTocHeading[];
+    highlights: MarkdownHighlight[];
+} {
     const tokens = marked.lexer(src);
-    const lines: number[] = [];
-    const headings: MarkdownHeading[] = [];
+    const lines = getBlockLines(tokens);
+    const headings: MarkdownTocHeading[] = [];
     let line = 1;
     let headingIdx = 0;
     for (const token of tokens) {
         const startLine = line;
-        line += (token.raw.match(/\n/g) ?? []).length;
-        if (!NON_RENDERED_TOKENS.has(token.type)) lines.push(startLine);
+        line += countLineBreaks(token.raw);
         if (token.type === "heading") {
             const rawText = token.text ?? "";
-            const inlineHtml = DOMPurify.sanitize(marked.parseInline(rawText) as string);
+            const inlineHtml = sanitizeNoteContentHtml(marked.parseInline(rawText) as string).trim();
             headings.push({
                 id: `md-heading-${headingIdx++}`,
                 level: (token as { depth: number }).depth,
@@ -552,12 +789,11 @@ export function renderWithSourceLines(src: string): { html: string; headings: Ma
     }
 
     const html = renderToHtml(src, "", {
-        sanitize: (h) => DOMPurify.sanitize(h),
+        sanitize: sanitizeNoteContentHtml,
         wikiLink: { formatHref: (id) => `#root/${id}` },
-        demoteH1: false,
-        renderer: new MarkdownPreviewRenderer({ async: false })
+        demoteH1: false
     });
-    if (!html) return { html: "", headings };
+    if (!html) return { html: "", headings, highlights: [] };
 
     const container = document.createElement("div");
     container.innerHTML = html;
@@ -569,6 +805,83 @@ export function renderWithSourceLines(src: string): { html: string; headings: Ma
         const sourceLine = lines[i] ?? lines[lines.length - 1] ?? 1;
         children[i].setAttribute("data-source-line", String(sourceLine));
     }
-    return { html: container.innerHTML, headings };
+
+    // A separate attribute: the scroll sync and the active-line marker measure every
+    // `[data-source-line]` element, and a hidden tab has no geometry.
+    const tabLines = collectTabLines(tokens);
+    const tabs = container.querySelectorAll<HTMLElement>("section.trilium-tab");
+    if (tabs.length === tabLines.length) {
+        for (const [ index, tab ] of tabs.entries()) {
+            tab.dataset.tabSourceLine = String(tabLines[index]);
+        }
+    }
+
+    return { html: container.innerHTML, headings, highlights: extractHighlights(container) };
+}
+
+/**
+ * Returns the 1-indexed line of every top-level element of the preview, in order. Raw HTML can
+ * open an element that the next tokens render inside, such as `<aside>` or `<details>` around
+ * Markdown, and one HTML token can render several elements or none. So the tokens are parsed as
+ * HTML: a marker with the line, then the token's HTML, or a `<p>` for a token of another type.
+ */
+function getBlockLines(tokens: Token[]): number[] {
+    let outline = "";
+    let line = 1;
+    for (const token of tokens) {
+        if (!NON_RENDERED_TOKENS.has(token.type)) {
+            const block = token.type === "html" ? token.raw : "<p></p>";
+            outline += `<div ${LINE_MARKER}="${line}"></div>${block}`;
+        }
+        line += countLineBreaks(token.raw);
+    }
+
+    // A template parses its content without loading the images of the raw HTML.
+    const template = document.createElement("template");
+    template.innerHTML = sanitizeNoteContentHtml(outline);
+
+    const lines: number[] = [];
+    let blockLine = 1;
+    for (const element of template.content.children) {
+        const markerLine = element.getAttribute(LINE_MARKER);
+        if (markerLine) {
+            blockLine = Number(markerLine);
+        } else {
+            lines.push(blockLine);
+        }
+    }
+    return lines;
+}
+
+const LINE_MARKER = "data-line-marker";
+
+/**
+ * Returns the 1-indexed line of every tab header, in the order of the rendered
+ * `section.trilium-tab` elements; inside a list or a block quote the lines are approximate.
+ */
+function collectTabLines(tokens: Token[]): number[] {
+    const lines: number[] = [];
+    walkBlockTokens(tokens, (token, line) => {
+        if (token.type === "tab") lines.push(line);
+    });
+    return lines;
+}
+
+/**
+ * The note's formatted runs, read off the rendered preview rather than the Markdown source: by
+ * this point `**bold**` is a `<strong>` like any other, so the sidebar's own extractor applies
+ * unchanged — and `==highlight==`, which renders as a coloured span, is picked up too.
+ *
+ * Each run is traced back to the source line of the block it sits in (the attribute tagged on
+ * just above), so clicking it scrolls whichever pane is on screen (`scrollToSourceLine`).
+ */
+function extractHighlights(container: HTMLElement): MarkdownHighlight[] {
+    return extractHighlightsFromStaticHtml(container).map(({ element, ...highlight }, index) => ({
+        ...highlight,
+        // Stable across re-renders, unlike the random id the extractor assigns: the list is
+        // rebuilt on every keystroke and would otherwise remount each item every time.
+        id: `md-highlight-${index}`,
+        line: Number(element.closest("[data-source-line]")?.getAttribute("data-source-line")) || 1
+    }));
 }
 //#endregion

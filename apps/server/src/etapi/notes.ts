@@ -18,7 +18,7 @@ function register(router: Router) {
         }
 
         const searchParams = parseSearchParams(req);
-        const searchContext = new SearchContext(searchParams);
+        const searchContext = new SearchContext({ ...searchParams, excludeProtected: true });
 
         const searchResults = searchService.findResultsWithQuery(search, searchContext);
         const foundNotes = searchResults.map((sr) => becca.notes[sr.noteId]);
@@ -51,7 +51,8 @@ function register(router: Router) {
         isExpanded: [v.notNull, v.isBoolean],
         noteId: [v.notNull, v.isValidEntityId],
         dateCreated: [v.notNull, v.isString, v.isLocalDateTime],
-        utcDateCreated: [v.notNull, v.isString, v.isUtcDateTime]
+        utcDateCreated: [v.notNull, v.isString, v.isUtcDateTime],
+        utcDateModified: [v.notNull, v.isString, v.isUtcDateTime]
     };
 
     eu.route(router, "post", "/etapi/create-note", (req, res, next) => {
@@ -64,8 +65,17 @@ function register(router: Router) {
             throw new eu.EtapiError(400, "INVALID_MIME_FOR_IMAGE", `MIME type '${params.mime}' is not allowed for image notes. MIME must start with 'image/'.`);
         }
 
+        if (params.noteId && becca.getNote(params.noteId)) {
+            throw new eu.EtapiError(409, "NOTE_ALREADY_EXISTS", `Note '${params.noteId}' already exists.`);
+        }
+
         try {
             const resp = noteService.createNewNote(params);
+            // `save()` stamps the current time, so `setDateCreatedAndModified()` applies the
+            // requested date afterwards.
+            if (req.body.utcDateModified) {
+                resp.note.setDateCreatedAndModified(undefined, req.body.utcDateModified);
+            }
 
             res.status(201).json({
                 note: mappers.mapNoteToPojo(resp.note),
@@ -78,10 +88,11 @@ function register(router: Router) {
 
     const ALLOWED_PROPERTIES_FOR_PATCH = {
         title: [v.notNull, v.isString],
-        type: [v.notNull, v.isString],
+        type: [v.notNull, v.isNoteType],
         mime: [v.notNull, v.isString],
         dateCreated: [v.notNull, v.isString, v.isLocalDateTime],
-        utcDateCreated: [v.notNull, v.isString, v.isUtcDateTime]
+        utcDateCreated: [v.notNull, v.isString, v.isUtcDateTime],
+        utcDateModified: [v.notNull, v.isString, v.isUtcDateTime]
     };
 
     eu.route<{ noteId: string }>(router, "patch", "/etapi/notes/:noteId", (req, res, next) => {
@@ -94,14 +105,16 @@ function register(router: Router) {
         // Validate MIME type for image notes (check both current and new type/mime)
         const effectiveType = req.body.type ?? note.type;
         const effectiveMime = req.body.mime ?? note.mime;
-        const normalizedEffectiveMime = typeof effectiveMime === "string" ? effectiveMime.toLowerCase() : effectiveMime;
-        if (effectiveType === "image" && normalizedEffectiveMime && !normalizedEffectiveMime.startsWith("image/")) {
+        if (effectiveType === "image" && typeof effectiveMime === "string" && effectiveMime && !effectiveMime.toLowerCase().startsWith("image/")) {
             throw new eu.EtapiError(400, "INVALID_MIME_FOR_IMAGE", `MIME type '${effectiveMime}' is not allowed for image notes. MIME must start with 'image/'.`);
         }
 
         noteService.saveRevisionIfNeeded(note);
         eu.validateAndPatch(note, req.body, ALLOWED_PROPERTIES_FOR_PATCH);
         note.save();
+        if (req.body.utcDateModified) {
+            note.setDateCreatedAndModified(undefined, req.body.utcDateModified);
+        }
 
         res.json(mappers.mapNoteToPojo(note));
     });
@@ -144,10 +157,11 @@ function register(router: Router) {
             throw new eu.EtapiError(400, "NOTE_IS_PROTECTED", `Note '${req.params.noteId}' is protected and cannot be modified through ETAPI.`);
         }
 
+        const content = eu.getContentBody(req);
         noteService.saveRevisionIfNeeded(note);
-        note.setContent(req.body);
+        note.setContent(content);
 
-        void noteService.asyncPostProcessContent(note, req.body);
+        void noteService.asyncPostProcessContent(note, content);
 
         return res.sendStatus(204);
     });
@@ -160,19 +174,32 @@ function register(router: Router) {
             throw new eu.EtapiError(400, "UNRECOGNIZED_EXPORT_FORMAT", `Unrecognized export format '${format}', supported values are 'html' (default), 'markdown' or 'share'.`);
         }
 
+        // Protected content never leaves through ETAPI, even while the protected session is open.
+        // The share format cannot leave it out, so it refuses a subtree that holds any.
+        const protectedNote = format === "share" ? note.getSubtree({ includeHidden: true }).notes.find((n) => n.isProtected) : undefined;
+        if (protectedNote) {
+            throw new eu.EtapiError(400, "NOTE_IS_PROTECTED", `Note '${protectedNote.noteId}' is protected and cannot be exported through ETAPI in the 'share' format.`);
+        }
+
         const taskContext = new TaskContext("no-progress-reporting", "export", null);
 
         // technically a branch is being exported (includes prefix), but it's such a minor difference yet usability pain
         // (e.g. branchIds are not seen in UI), that we export "note export" instead.
         const branch = note.getParentBranches()[0];
 
-        void zipExportService.exportToZip(taskContext, branch, format as ExportFormat, res);
+        void zipExportService.exportToZip(taskContext, branch, format as ExportFormat, res, true, { excludeProtected: true });
     });
 
     eu.route<{ noteId: string }>(router, "post", "/etapi/notes/:noteId/import", (req, res, next) => {
         const note = eu.getAndCheckNote(req.params.noteId);
-        const taskContext = new TaskContext("no-progress-reporting", "importNotes", null);
 
+        if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+            throw new eu.EtapiError(400, "ZIP_FILE_REQUIRED", "The request body must be a ZIP file sent as 'application/zip' or 'application/octet-stream'.");
+        }
+
+        const taskContext = new TaskContext("no-progress-reporting", "importNotes", {
+            canSetReminders: eu.getAccess(res).permissions.has("notifications:write")
+        });
         zipImportService.importZip(taskContext, req.body, note).then((importedNote) => {
             res.status(201).json({
                 note: mappers.mapNoteToPojo(importedNote),
@@ -198,8 +225,7 @@ function parseSearchParams(req: Request) {
         ancestorNoteId: parseString(req.query["ancestorNoteId"]),
         ancestorDepth: parseString(req.query["ancestorDepth"]), // e.g. "eq5"
         orderBy: parseString(req.query["orderBy"]),
-        // TODO: Check why the order direction was provided as a number, but it's a string everywhere else.
-        orderDirection: parseOrderDirection(req.query, "orderDirection") as unknown as string,
+        orderDirection: parseOrderDirection(req.query, "orderDirection"),
         limit: parseInteger(req.query, "limit"),
         debug: parseBoolean(req.query, "debug")
     };
@@ -215,9 +241,11 @@ function parseSearchParams(req: Request) {
     return searchParams;
 }
 
-const SEARCH_PARAM_ERROR = "SEARCH_PARAM_VALIDATION_ERROR";
+export const SEARCH_PARAM_ERROR = "SEARCH_PARAM_VALIDATION_ERROR";
 
-function parseString(value: string | ParsedQs | (string | ParsedQs)[] | undefined): string | undefined {
+export function parseString(
+    value: string | ParsedQs | (string | ParsedQs)[] | undefined
+): string | undefined {
     if (typeof value === "string") {
         return value;
     }
@@ -225,7 +253,7 @@ function parseString(value: string | ParsedQs | (string | ParsedQs)[] | undefine
     return undefined;
 }
 
-function parseBoolean(obj: any, name: string) {
+export function parseBoolean(obj: any, name: string) {
     if (!(name in obj)) {
         return undefined;
     }
@@ -237,21 +265,19 @@ function parseBoolean(obj: any, name: string) {
     return obj[name] === "true";
 }
 
-function parseOrderDirection(obj: any, name: string) {
+export function parseOrderDirection(obj: any, name: string) {
     if (!(name in obj)) {
         return undefined;
     }
-
-    const integer = parseInt(obj[name]);
 
     if (!["asc", "desc"].includes(obj[name])) {
         throw new eu.EtapiError(400, SEARCH_PARAM_ERROR, `Cannot parse order direction value '${obj[name]}, allowed values are 'asc' and 'desc'.`);
     }
 
-    return integer;
+    return obj[name];
 }
 
-function parseInteger(obj: any, name: string) {
+export function parseInteger(obj: any, name: string) {
     if (!(name in obj)) {
         return undefined;
     }

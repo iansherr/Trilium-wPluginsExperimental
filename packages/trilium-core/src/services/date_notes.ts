@@ -278,13 +278,13 @@ function getMonthNote(dateStr: string, _rootNote: BNote | null = null): BNote {
     let monthParentNote: BNote | null;
 
     if (rootNote.hasLabel("enableQuarterNote")) {
-        monthParentNote = getQuarterNote(getQuarterNumberStr(dayjs(dateStr)), rootNote);
+        monthParentNote = getQuarterNote(getQuarterNumberStr(dayjs.utc(dateStr)), rootNote);
     } else {
         monthParentNote = getYearNote(dateStr, rootNote);
     }
 
     const noteTitle = getJournalNoteTitle(
-        rootNote, "month", dayjs(dateStr), parseInt(monthNumber)
+        rootNote, "month", dayjs.utc(dateStr), parseInt(monthNumber)
     );
 
     getSql().transactional(() => {
@@ -324,7 +324,7 @@ function getWeekNumberStr(date: Dayjs): string {
 }
 
 function getWeekFirstDayNote(dateStr: string, rootNote: BNote | null = null) {
-    const weekStartDate = getWeekStartDate(dayjs(dateStr));
+    const weekStartDate = getWeekStartDate(dayjs.utc(dateStr));
     return getDayNote(weekStartDate.format("YYYY-MM-DD"), rootNote);
 }
 
@@ -357,7 +357,8 @@ function getWeekNote(weekStr: string, _rootNote: BNote | null = null): BNote | n
 
     // Calculate week start date based on user's first week of year settings.
     // This correctly handles cross-year weeks based on user preferences.
-    const firstDayOfWeek1 = getFirstDayOfWeek1(weekYear, getWeekSettings());
+    // UTC mode, as `getDayNote()` reads its dates.
+    const firstDayOfWeek1 = getFirstDayOfWeek1(weekYear, getWeekSettings(), true);
     const startDate = firstDayOfWeek1.add(weekNumber - 1, "week");
     const endDate = startDate.add(6, "day");
 
@@ -402,18 +403,18 @@ function getDayNote(dateStr: string, _rootNote: BNote | null = null): BNote {
         return dateNote;
     }
 
+    // In UTC mode, a day that the local time zone skipped keeps its own weekday and week.
+    const day = dayjs.utc(dateStr);
     let dateParentNote: BNote | null;
 
     if (rootNote.hasLabel("enableWeekNote")) {
-        dateParentNote = getWeekNote(getWeekNumberStr(dayjs(dateStr)), rootNote);
+        dateParentNote = getWeekNote(getWeekNumberStr(day), rootNote);
     } else {
         dateParentNote = getMonthNote(dateStr, rootNote);
     }
 
     const dayNumber = dateStr.substring(8, 10);
-    const noteTitle = getJournalNoteTitle(
-        rootNote, "day", dayjs(dateStr), parseInt(dayNumber)
-    );
+    const noteTitle = getJournalNoteTitle(rootNote, "day", day, parseInt(dayNumber));
 
     getSql().transactional(() => {
         dateNote = createNote(dateParentNote as BNote, noteTitle);
@@ -434,8 +435,18 @@ function getTodayNote(rootNote: BNote | null = null) {
     return getDayNote(dayjs().format("YYYY-MM-DD"), rootNote);
 }
 
+/**
+ * Whether a journal exists. `getRootCalendarNote()` builds one when it finds none, which is
+ * what asking for a day note means; callers that are only capturing a note check this first so
+ * that a deleted journal stays deleted.
+ */
+function hasCalendarRoot() {
+    return !!attributeService.getNoteWithLabel(CALENDAR_ROOT_LABEL);
+}
+
 export default {
     getRootCalendarNote,
+    hasCalendarRoot,
     getYearNote,
     getQuarterNote,
     getMonthNote,

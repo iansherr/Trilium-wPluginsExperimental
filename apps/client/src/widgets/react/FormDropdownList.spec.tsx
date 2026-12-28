@@ -1,7 +1,7 @@
 import $ from "jquery";
 import { render } from "preact";
 import { act } from "preact/test-utils";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 // Bootstrap places the menu and its tooltips against a real layout, which happy-dom has none of; what
 // the list decides is which items exist, how the current one is marked, and what a press reports.
@@ -9,13 +9,16 @@ vi.mock("bootstrap", () => ({
     Dropdown: { getOrCreateInstance: () => ({ show() {}, hide() {}, update() {}, dispose() {} }) },
     Tooltip: class { static getInstance() { return null; } }
 }));
-vi.mock("./hooks", async (importOriginal) => ({
-    ...(await importOriginal<typeof import("./hooks")>()),
+vi.mock("./hooks/tooltip", async (importOriginal) => ({
+    ...(await importOriginal<typeof import("./hooks/tooltip")>()),
     useStaticTooltip: vi.fn(),
     useTooltip: () => ({ showTooltip: vi.fn(), hideTooltip: vi.fn() })
 }));
 
+import { preloadDropdownPopups } from "./Dropdown";
 import FormDropdownList from "./FormDropdownList";
+
+beforeAll(() => preloadDropdownPopups());
 
 // happy-dom has no ResizeObserver; the dropdown only needs observe/disconnect to exist.
 class ResizeObserverStub {
@@ -30,8 +33,10 @@ interface Entry {
     title: string;
     shortcut?: string;
     icon?: string;
+    iconClass?: string;
     hint?: string;
     startsGroup?: boolean;
+    unavailable?: string;
 }
 
 const ENTRIES: Entry[] = [
@@ -74,16 +79,20 @@ describe("FormDropdownList", () => {
         expect(button?.querySelector("small")?.textContent).toBe("abc");
         expect(button?.querySelector(".bx-text")).not.toBeNull();
 
-        const items = [ ...container.querySelectorAll(".dropdown-item") ];
+        const items = [ ...document.querySelectorAll(".dropdown-item") ];
         expect(items.map((item) => item.textContent?.replace(/\s+/g, " ").trim()))
-            .toEqual([ "Text abcAny text", "Number", "Relation" ]);
+            .toEqual([ "TextAny textabc", "Number", "Relation" ]);
+        // In a row, the suffix is the trailing text at its end, apart from the title.
+        expect(items.map((item) => item.querySelector(".menu-trailing-text")?.textContent ?? null))
+            .toEqual([ "abc", null, null ]);
+        expect(items[0].querySelector("small")).toBeNull();
         // A check mark would take the icon's slot, so the current item is highlighted instead.
         expect(items[0].className).toContain("active");
         expect(items[0].querySelector(".bx-check")).toBeNull();
         expect(items[0].querySelector(".bx-text")).not.toBeNull();
 
         // Only the item that starts a group is preceded by a rule.
-        expect(container.querySelectorAll(".dropdown-divider")).toHaveLength(1);
+        expect(document.querySelectorAll(".dropdown-divider")).toHaveLength(1);
         expect(items[2].previousElementSibling?.className).toContain("dropdown-divider");
 
         act(() => (items[1] as HTMLElement).click());
@@ -102,7 +111,7 @@ describe("FormDropdownList", () => {
             />);
 
         expect(container.querySelector("button")?.textContent).toBe("");
-        expect([ ...container.querySelectorAll(".dropdown-item") ].some((item) => item.className.includes("active")))
+        expect([ ...document.querySelectorAll(".dropdown-item") ].some((item) => item.className.includes("active")))
             .toBe(false);
 
         renderOpened(
@@ -114,11 +123,47 @@ describe("FormDropdownList", () => {
                 onChange={vi.fn()}
             />);
 
-        const items = [ ...container.querySelectorAll(".dropdown-item") ];
+        const items = [ ...document.querySelectorAll(".dropdown-item") ];
         expect(items[1].querySelector(".bx-check")).not.toBeNull();
         expect(items[1].className).not.toContain("active");
         // Without a property to read it from, no item starts a group of its own.
-        expect(container.querySelectorAll(".dropdown-divider")).toHaveLength(0);
+        expect(document.querySelectorAll(".dropdown-divider")).toHaveLength(0);
+    });
+
+    it("shows an item with a reason against it as disabled, and reports no press on it", () => {
+        const onChange = vi.fn();
+        renderOpened(
+            <FormDropdownList
+                values={[ ENTRIES[0], { ...ENTRIES[1], unavailable: "Not here" } ]}
+                keyProperty="value"
+                titleProperty="title"
+                disabledProperty="unavailable"
+                currentValue="text"
+                onChange={onChange}
+            />);
+
+        const items = [ ...document.querySelectorAll<HTMLElement>(".dropdown-item") ];
+        expect(items.map((item) => item.classList.contains("disabled"))).toEqual([ false, true ]);
+        act(() => items[1].click());
+        expect(onChange).not.toHaveBeenCalled();
+    });
+
+    it("gives the icon of each item, and the button's, the class that the item names", () => {
+        renderOpened(
+            <FormDropdownList
+                values={[ { ...ENTRIES[0], iconClass: "tinted" }, ENTRIES[1] ]}
+                keyProperty="value"
+                titleProperty="title"
+                iconProperty="icon"
+                iconClassNameProperty="iconClass"
+                currentValue="text"
+                onChange={() => {}}
+            />);
+
+        expect(container.querySelector("button .bx-text")?.classList.contains("tinted")).toBe(true);
+        const items = [ ...document.querySelectorAll(".dropdown-item") ];
+        expect(items[0].querySelector(".bx-text")?.classList.contains("tinted")).toBe(true);
+        expect(items[1].querySelector(".bx-hash")?.classList.contains("tinted")).toBe(false);
     });
 
     /** The menu only renders its items once Bootstrap reports it open, which nothing does here. */
@@ -126,7 +171,7 @@ describe("FormDropdownList", () => {
         act(() => render(vnode, container));
         const dropdown = container.querySelector(".dropdown");
         act(() => {
-            if (dropdown) $(dropdown).trigger("show.bs.dropdown");
+            if (dropdown) $(dropdown).children("button:not([aria-expanded=true])").trigger("click");
         });
     }
 });

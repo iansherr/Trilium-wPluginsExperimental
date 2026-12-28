@@ -11,8 +11,8 @@
  * Known fidelity gaps (Excel features Univer's cell model — and our exporter — don't carry):
  * conditional formatting, filters, charts, comments, frozen panes and defined names are dropped.
  * Data validation is carried for the common constraint types (dropdown lists, numeric/date/text
- * bounds) via the SHEET_DATA_VALIDATION_PLUGIN resource. Rich text is flattened to plain text and
- * hyperlinks keep their display text but lose the link. Theme/indexed colors are resolved
+ * bounds) via the SHEET_DATA_VALIDATION_PLUGIN resource. A hyperlink becomes the rich-text
+ * document Univer stores a link in. Rich text is flattened to plain text. Theme/indexed colors are resolved
  * against the standard Office palette (see `THEME_COLORS`), which is approximate when the
  * file ships a custom theme.
  */
@@ -20,9 +20,11 @@
 import ExcelJS from "exceljs";
 
 import "./exceljs_augmentation.js";
+import { parseA1Range } from "./range_address.js";
 
 import {
     BorderStyle,
+    buildLinkedCellDocument,
     CellValueType,
     type DataValidationRule,
     HorizontalAlign,
@@ -337,33 +339,37 @@ interface CellRef {
 }
 
 /**
- * Reads a worksheet's data-validation rules into Univer rules. exceljs expands a rule's `sqref`
- * (e.g. `D2:I6`) into one entry per cell, so cells sharing an identical config are grouped and
- * their addresses coalesced back into rectangular ranges. Only constraint types Univer understands
- * are emitted; a validation with no usable constraint is skipped. Returns an empty array when the
- * sheet has none.
+ * Reads a worksheet's data-validation rules into Univer rules. The patched exceljs (see
+ * `patches/exceljs@4.4.0.patch`) keys `dataValidations.model` by each token of a rule's `sqref`, a
+ * cell (`E4`) or a range (`E4:L9`), rather than by every cell a range covers. Entries sharing an
+ * identical config are grouped: their ranges are kept as they are, and their single cells are
+ * coalesced into rectangular ranges. Only constraint types Univer understands are emitted; a
+ * validation with no usable constraint is skipped. Returns an empty array when the sheet has none.
  */
 function readDataValidations(ws: ExcelJS.Worksheet, sheetId: string): DataValidationRule[] {
     const model = ws.dataValidations.model;
 
-    // Group cells by an identical validation config; the key is order-stable across the sheet.
-    const groups = new Map<string, { config: ExcelJS.DataValidation; cells: CellRef[] }>();
+    // Group entries by an identical validation config; the key is order-stable across the sheet.
+    const groups = new Map<string, { config: ExcelJS.DataValidation; ranges: IRange[]; cells: CellRef[] }>();
     for (const [address, config] of Object.entries(model)) {
         /* v8 ignore next -- defensive: exceljs model entries always carry a type */
         if (!config?.type) continue;
-        const cell = parseAddress(address);
-        /* v8 ignore next -- defensive: exceljs validation keys are always well-formed addresses */
-        if (!cell) continue;
+        const range = parseRange(address);
+        if (!range) continue;
         const key = JSON.stringify([config.type, config.operator ?? null, config.formulae ?? null]);
-        const group = groups.get(key) ?? { config, cells: [] };
-        group.cells.push({ row: cell.row, column: cell.col });
+        const group = groups.get(key) ?? { config, ranges: [], cells: [] };
+        if (range.startRow === range.endRow && range.startColumn === range.endColumn) {
+            group.cells.push({ row: range.startRow, column: range.startColumn });
+        } else {
+            group.ranges.push(range);
+        }
         groups.set(key, group);
     }
 
     const rules: DataValidationRule[] = [];
     let index = 0;
-    for (const { config, cells } of groups.values()) {
-        const rule = buildValidationRule(config, coalesceRanges(cells), `dv-${sheetId}-${index}`);
+    for (const { config, ranges, cells } of groups.values()) {
+        const rule = buildValidationRule(config, [ ...ranges, ...coalesceRanges(cells) ], `dv-${sheetId}-${index}`);
         if (rule) {
             rules.push(rule);
             index++;
@@ -506,10 +512,7 @@ function applyCellValue(data: ICellData, cell: ExcelJS.Cell): void {
             data.t = CellValueType.NUMBER;
             break;
         case ExcelJS.ValueType.Hyperlink:
-            // Keep the display text; the link itself has no inline Univer equivalent.
-            /* v8 ignore next -- defensive: a hyperlink cell always carries display text */
-            data.v = String((cell.value as ExcelJS.CellHyperlinkValue)?.text ?? "");
-            data.t = CellValueType.STRING;
+            applyHyperlink(data, cell);
             break;
         case ExcelJS.ValueType.RichText:
             data.v = flattenRichText(cell.value as ExcelJS.CellRichTextValue);
@@ -528,6 +531,23 @@ function applyCellValue(data: ICellData, cell: ExcelJS.Cell): void {
             // Null/Merge/empty — nothing to carry.
             break;
     }
+}
+
+/**
+ * Carries a hyperlink cell across as text plus the document Univer keeps its link in. The cell's
+ * address makes the range id unique within the workbook. An unsafe or missing target leaves the
+ * display text behind on its own.
+ */
+function applyHyperlink(data: ICellData, cell: ExcelJS.Cell): void {
+    const value = cell.value as ExcelJS.CellHyperlinkValue | null;
+    /* v8 ignore next -- defensive: a hyperlink cell always carries display text */
+    const text = String(value?.text ?? "");
+
+    data.v = text;
+    data.t = CellValueType.STRING;
+
+    const linkDocument = buildLinkedCellDocument(text, value?.hyperlink, `link-${cell.address}`);
+    if (linkDocument) data.p = linkDocument;
 }
 
 /** Maps a formula's cached result (number/bool/string/date) onto the cell value + type. */
@@ -844,24 +864,10 @@ function clampChannel(v: number): string {
 
 /** Parses an A1-style range ("B2:D5" or a single "A1") into a 0-based inclusive `IRange`. */
 export function parseRange(ref: string): IRange | null {
-    const [from, to] = ref.split(":");
-    const start = parseAddress(from);
-    const end = parseAddress(to ?? from);
-    if (!start || !end) return null;
-    return {
-        startRow: Math.min(start.row, end.row),
-        endRow: Math.max(start.row, end.row),
-        startColumn: Math.min(start.col, end.col),
-        endColumn: Math.max(start.col, end.col)
-    };
-}
-
-function parseAddress(addr: string): { row: number; col: number } | null {
-    const m = /^([A-Z]+)(\d+)$/.exec(addr.trim().toUpperCase());
-    if (!m) return null;
-    let col = 0;
-    for (const ch of m[1]) col = col * 26 + (ch.charCodeAt(0) - 64);
-    return { row: Number(m[2]) - 1, col: col - 1 };
+    // The workbook importer can carry whole-grid validations and merges; the MCP cap
+    // applies only to tool requests, not the XLSX format.
+    const parsed = parseA1Range(ref, Infinity);
+    return parsed.ok ? parsed.range : null;
 }
 
 /** Excel column width (character units) → pixels; inverse of the exporter's `pxToExcelWidth`. */

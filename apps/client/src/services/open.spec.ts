@@ -1,10 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { buildNote } from "../test/easy-froca";
+import { watchOpenedFile } from "./file_watcher.js";
 import open, { checkType, downloadFileNote, getUrlForDownload, openNoteExternally } from "./open.js";
 import options from "./options.js";
 import server from "./server.js";
+import toast from "./toast.js";
 import utils from "./utils.js";
+
+vi.mock("./file_watcher.js", () => ({ watchOpenedFile: vi.fn() }));
 
 const realWindow = window as any;
 
@@ -12,7 +16,8 @@ const realWindow = window as any;
 function installElectronApi() {
     const shell = {
         downloadURL: vi.fn(),
-        openCustom: vi.fn(),
+        openExternal: vi.fn(),
+        openCustom: vi.fn(async () => true) as ReturnType<typeof vi.fn>,
         openPath: vi.fn(async () => "") as ReturnType<typeof vi.fn>
     };
     realWindow.electronApi = { shell };
@@ -23,19 +28,24 @@ function removeElectronApi() {
     delete realWindow.electronApi;
 }
 
+function removeStandaloneApi() {
+    delete realWindow.standaloneApi;
+}
+
 describe("open service", () => {
     beforeEach(() => {
         vi.restoreAllMocks();
         removeElectronApi();
+        removeStandaloneApi();
         // Default: behave like a plain web browser.
         vi.spyOn(utils, "isElectron").mockReturnValue(false);
-        vi.spyOn(utils, "isMac").mockReturnValue(false);
         // window.open / location.href are used as side effects; stub open, track href.
         vi.spyOn(window, "open").mockReturnValue(null);
     });
 
     afterEach(() => {
         removeElectronApi();
+        removeStandaloneApi();
     });
 
     describe("getUrlForDownload", () => {
@@ -51,6 +61,19 @@ describe("open service", () => {
         });
     });
 
+    describe("openUrlExternally", () => {
+        it("opens no address that would run script in the app", () => {
+            open.openUrlExternally("https://example.com/");
+            open.openUrlExternally("javascript:alert(1)");
+            expect(window.open).toHaveBeenCalledExactlyOnceWith(
+                "https://example.com/", "_blank", "noopener,noreferrer");
+
+            const shell = installElectronApi();
+            open.openUrlExternally("javascript:alert(1)");
+            expect(shell.openExternal).not.toHaveBeenCalled();
+        });
+    });
+
     describe("download", () => {
         it("uses electronApi.shell.downloadURL when running under Electron", () => {
             const shell = installElectronApi();
@@ -61,6 +84,41 @@ describe("open service", () => {
         it("navigates via window.location.href in the browser", () => {
             open.download("http://example/y");
             expect(window.location.href).toContain("http://example/y");
+        });
+
+        it("saves through the share sheet when the standalone build offers one", async () => {
+            // The Capacitor WebView has no download manager, so navigating would silently do
+            // nothing; standalone exposes `save` only there.
+            const saveUrl = vi.fn(async () => ({ status: "saved" as const, fileName: "Export.zip" }));
+            realWindow.standaloneApi = { save: { saveUrl } };
+            const toastSpy = vi.spyOn(toast, "showError").mockImplementation(() => {});
+
+            open.download("api/branches/b1/export/subtree/html/t1");
+
+            await vi.waitFor(() => expect(saveUrl).toHaveBeenCalledWith("api/branches/b1/export/subtree/html/t1"));
+            expect(window.location.href).not.toContain("api/branches/b1");
+            expect(toastSpy).not.toHaveBeenCalled();
+        });
+
+        it("reports a failed save, but stays quiet when the user dismisses the share sheet", async () => {
+            const saveUrl = vi.fn(async () => ({ status: "failed" as const, message: "No space left" }));
+            realWindow.standaloneApi = { save: { saveUrl } };
+            const toastSpy = vi.spyOn(toast, "showError").mockImplementation(() => {});
+            vi.spyOn(console, "error").mockImplementation(() => {});
+
+            open.download("api/notes/n1/download");
+            await vi.waitFor(() => expect(toastSpy).toHaveBeenCalled());
+
+            toastSpy.mockClear();
+            saveUrl.mockResolvedValue({ status: "cancelled" } as never);
+            open.download("api/notes/n1/download");
+            await vi.waitFor(() => expect(saveUrl).toHaveBeenCalledTimes(2));
+            expect(toastSpy).not.toHaveBeenCalled();
+
+            // A failure without a message is still reported.
+            saveUrl.mockResolvedValue({ status: "failed" } as never);
+            open.download("api/notes/n1/download");
+            await vi.waitFor(() => expect(toastSpy).toHaveBeenCalled());
         });
     });
 
@@ -122,25 +180,29 @@ describe("open service", () => {
     describe("openCustom", () => {
         it("does nothing in the browser (no electronApi)", async () => {
             server.post = vi.fn(async () => ({ tmpFilePath: "/tmp/x" })) as typeof server.post;
-            await open.openNoteCustom("n1", "image/png");
+            await open.openNoteCustom("n1");
             expect(server.post).not.toHaveBeenCalled();
         });
 
-        it("does nothing under Electron on macOS", async () => {
+        it("saves to tmp dir and opens the file under Electron", async () => {
             const shell = installElectronApi();
-            vi.spyOn(utils, "isMac").mockReturnValue(true);
-            server.post = vi.fn(async () => ({ tmpFilePath: "/tmp/x" })) as typeof server.post;
-            await open.openAttachmentCustom("a1", "image/png");
-            expect(server.post).not.toHaveBeenCalled();
-            expect(shell.openCustom).not.toHaveBeenCalled();
-        });
-
-        it("saves to tmp dir and opens the file under Electron on non-Mac", async () => {
-            const shell = installElectronApi();
+            const toastSpy = vi.spyOn(toast, "showError").mockImplementation(() => {});
             server.post = vi.fn(async () => ({ tmpFilePath: "/tmp/file.png" })) as typeof server.post;
-            await open.openNoteCustom("n2", "image/png");
+            await open.openNoteCustom("n2");
             expect(server.post).toHaveBeenCalledWith("notes/n2/save-to-tmp-dir");
             expect(shell.openCustom).toHaveBeenCalledWith("/tmp/file.png");
+            expect(watchOpenedFile).toHaveBeenCalledWith("/tmp/file.png");
+            expect(toastSpy).not.toHaveBeenCalled();
+        });
+
+        it("shows an error when the application chooser cannot be shown", async () => {
+            const shell = installElectronApi();
+            shell.openCustom.mockResolvedValue(false);
+            const toastSpy = vi.spyOn(toast, "showError").mockImplementation(() => {});
+            server.post = vi.fn(async () => ({ tmpFilePath: "/tmp/file.png" })) as typeof server.post;
+            await open.openAttachmentCustom("a2");
+            expect(shell.openCustom).toHaveBeenCalledWith("/tmp/file.png");
+            expect(toastSpy).toHaveBeenCalledOnce();
         });
     });
 
@@ -153,6 +215,18 @@ describe("open service", () => {
         it("navigates via location.href for non-browser-openable mime types", async () => {
             await open.openAttachmentExternally("a3", "application/zip");
             expect(window.location.href).toContain("api/attachments/a3/download");
+        });
+
+        it("routes a non-previewable open through the mobile share sheet", async () => {
+            // Navigating to the attachment response would be dropped there, like any download.
+            const saveUrl = vi.fn(async () => ({ status: "saved" as const, fileName: "a.zip" }));
+            realWindow.standaloneApi = { save: { saveUrl } };
+
+            await open.openAttachmentExternally("a5", "application/zip");
+
+            await vi.waitFor(() => expect(saveUrl).toHaveBeenCalledWith(
+                expect.stringContaining("api/attachments/a5/download")
+            ));
         });
 
         it("covers all canOpenInBrowser branches (image/audio/video)", async () => {
@@ -172,6 +246,7 @@ describe("open service", () => {
             await openNoteExternally("n4", "application/octet-stream");
             expect(server.post).toHaveBeenCalledWith("notes/n4/save-to-tmp-dir");
             expect(shell.openPath).toHaveBeenCalledWith("/tmp/a.bin");
+            expect(watchOpenedFile).toHaveBeenCalledWith("/tmp/a.bin");
             expect(window.open).not.toHaveBeenCalled();
         });
 
@@ -185,6 +260,20 @@ describe("open service", () => {
             expect(window.open).toHaveBeenCalledWith(
                 expect.stringContaining("api/attachments/a4/download")
             );
+        });
+    });
+
+    describe("openUrlExternally", () => {
+        it("opens a URL in a new window in the browser, and through the system in Electron", () => {
+            const url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+            open.openUrlExternally(url);
+            expect(window.open)
+                .toHaveBeenCalledExactlyOnceWith(url, "_blank", "noopener,noreferrer");
+
+            const shell = installElectronApi();
+            open.openUrlExternally(url);
+            expect(shell.openExternal).toHaveBeenCalledExactlyOnceWith(url);
+            expect(window.open).toHaveBeenCalledOnce();
         });
     });
 
@@ -242,22 +331,50 @@ describe("open service", () => {
             expect(errSpy).not.toHaveBeenCalled();
         });
 
-        it("logs an error under Electron when openPath returns an error string", async () => {
+        it("reports to the user, not only the console, when openPath returns an error string", async () => {
             const shell = installElectronApi();
             vi.spyOn(utils, "isElectron").mockReturnValue(true);
             shell.openPath.mockResolvedValue("ENOENT"); // failure
             const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+            const toastSpy = vi.spyOn(toast, "showError").mockImplementation(() => {});
+
             await open.openDirectory("/bad/dir");
-            expect(errSpy).toHaveBeenCalledWith("Failed to open directory:", "ENOENT");
+
+            expect(errSpy).toHaveBeenCalledWith("Failed to open directory:", "/bad/dir", "ENOENT");
+            expect(toastSpy).toHaveBeenCalled();
         });
 
-        it("catches and logs filesystem errors thrown by openPath", async () => {
+        it("reports filesystem errors thrown by openPath the same way", async () => {
             const shell = installElectronApi();
             vi.spyOn(utils, "isElectron").mockReturnValue(true);
             shell.openPath.mockRejectedValue(new Error("boom"));
             const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+            const toastSpy = vi.spyOn(toast, "showError").mockImplementation(() => {});
+
             await open.openDirectory("/throws");
-            expect(errSpy).toHaveBeenCalledWith("Error:", "boom");
+
+            expect(errSpy).toHaveBeenCalledWith("Failed to open directory:", "/throws", "boom");
+            expect(toastSpy).toHaveBeenCalled();
+
+            shell.openPath.mockRejectedValue("denied");
+            await open.openDirectory("/throws");
+            expect(errSpy).toHaveBeenCalledWith("Failed to open directory:", "/throws", "denied");
+        });
+    });
+
+    describe("revealFile", () => {
+        it("shows the file in the file manager under Electron, and only logs elsewhere", () => {
+            const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+            const showItemInFolder = vi.fn();
+            realWindow.electronApi = { shell: { showItemInFolder } };
+
+            open.revealFile("/data/document.db");
+            expect(showItemInFolder).not.toHaveBeenCalled();
+            expect(errSpy).toHaveBeenCalledWith("Not running in an Electron environment.");
+
+            vi.spyOn(utils, "isElectron").mockReturnValue(true);
+            open.revealFile("/data/document.db");
+            expect(showItemInFolder).toHaveBeenCalledWith("/data/document.db");
         });
     });
 });

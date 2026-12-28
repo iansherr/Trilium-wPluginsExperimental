@@ -1,11 +1,14 @@
+import "./Icon.css";
+
 import clsx from "clsx";
 import { HTMLAttributes } from "preact";
 import { useRef } from "preact/hooks";
 
 import { isMobile } from "../../services/utils";
-import { useStaticTooltip } from "./hooks";
+import { useStaticTooltip } from "./hooks/tooltip";
 
-interface IconProps extends Pick<HTMLAttributes<HTMLSpanElement>, "className" | "onClick" | "title" | "style"> {
+interface IconProps extends Pick<HTMLAttributes<HTMLSpanElement>,
+    "className" | "onClick" | "title" | "style" | "role" | "aria-label"> {
     icon?: string;
     className?: string;
 }
@@ -17,6 +20,12 @@ export default function Icon({ icon, className, ...restProps }: IconProps) {
             {...restProps}
         />
     );
+}
+
+/** An icon drawn from its SVG source, such as a CKEditor toolbar item's, sized as an {@link Icon}. */
+export function SvgIcon({ svg, className }: { svg: string; className?: string }) {
+    // eslint-disable-next-line react/no-danger
+    return <span className={clsx("tn-icon tn-svg-icon", className)} dangerouslySetInnerHTML={{ __html: svg }} />;
 }
 
 interface TooltipIconProps extends Omit<IconProps, "title"> {
