@@ -41,6 +41,8 @@ interface FrontendApi {
     isSqlConsoleEnabled(): boolean;
     /** This is a powerful search method - you can search by attributes and their values, e.g.: "#dateModified =* MONTH AND #log". */
     searchForNotes(searchString: string): Promise<FNote[]>;
+    /** Search notes including hidden notes such as Community Packages manifests. */
+    searchForNotesIncludingHidden(searchString: string): Promise<FNote[]>;
     /** This is a powerful search method - you can search by attributes and their values, e.g.: "#dateModified =* MONTH AND #log". */
     searchForNote(searchString: string): Promise<FNote | null>;
     /** Gives a note a reminder, as a `#reminder` label, or a due date, as a `#due` label, and returns it once the change has reached this window. */
