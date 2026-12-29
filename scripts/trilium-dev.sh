@@ -40,20 +40,8 @@ case "$MODE" in
         pnpm desktop:start-prod
         ;;
     build|3)
-        echo "--> Packaging TriliumDEV Standalone Desktop Binary Executable..."
-        echo "[1/4] Installing dependencies..."
-        pnpm install
-        echo "[2/4] Running typecheck and plugin unit tests..."
-        pnpm typecheck
-        pnpm --filter client exec vitest run plugins
-        echo "[3/4] Building client & desktop application..."
-        pnpm --filter desktop build
-        echo "[4/4] Packaging desktop binary executable..."
-        pnpm --filter desktop electron-forge:package
-        echo ""
-        echo "=================================================="
-        echo "  SUCCESS: Dev binary packaged in apps/desktop/dist/out/"
-        echo "=================================================="
+        echo "--> Fetching and integrating every unmerged branch, then building and installing TriliumDev..."
+        ./scripts/integrate-build.sh build
         ;;
     release|4)
         TAG_NAME="$2"
