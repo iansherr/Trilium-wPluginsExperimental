@@ -63,4 +63,5 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: startup captures
+          retention-days: 1
           path: startup-captures

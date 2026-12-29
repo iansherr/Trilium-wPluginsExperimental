@@ -117,6 +117,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: e2e report ${{ matrix.arch }}
+          retention-days: 1
           path: apps/server/test-output
 
       - name: Kill the server
@@ -151,6 +152,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: pdfjs-viewer e2e report
+          retention-days: 1
           path: packages/pdfjs-viewer/test-output
 
   e2e-standalone:
@@ -203,6 +205,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: standalone e2e report ${{ matrix.name }}
+          retention-days: 1
           path: apps/standalone/test-output
 
   e2e-desktop:
@@ -236,4 +239,5 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: desktop e2e report
+          retention-days: 1
           path: apps/desktop/test-output

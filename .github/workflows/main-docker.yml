@@ -123,7 +123,7 @@ jobs:
         with:
           name: Playwright report (${{ matrix.dockerfile }})
           path: playwright-report/
-          retention-days: 30
+          retention-days: 1
 
       # Print the entire log of the container thus far, regardless if the healthcheck failed or succeeded
       - name: Print entire log

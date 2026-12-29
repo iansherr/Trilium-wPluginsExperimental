@@ -95,6 +95,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: pdfjs-viewer e2e report
+          retention-days: 1
           path: packages/pdfjs-viewer/test-output
       - name: Compose the PR body
         # Written to a file rather than inlined below, because upstream's release notes
