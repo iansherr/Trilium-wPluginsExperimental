@@ -2297,7 +2297,6 @@
     "modern_themes": "Modern",
     "legacy_themes": "Legacy",
     "custom_themes": "Custom",
-    "recommended": "Recommended",
     "color_scheme": "Color scheme",
     "color_scheme_system": "System",
     "color_scheme_light": "Light",
@@ -2317,7 +2316,8 @@
     "note_title_style": "Note title",
     "note_title_style_description": "The compact title shows only in the bar above the note, leaving more room for the content. The creation and modification dates are not shown.",
     "note_title_style_large": "Large",
-    "note_title_style_compact": "Compact"
+    "note_title_style_compact": "Compact",
+    "deprecated": "Deprecated"
   },
   "eink_mode": {
     "title": "E-ink display",
@@ -4313,6 +4313,7 @@
     "undo": "Undo",
     "recurrence-custom-hint": "Tasks can't repeat by this rule, so the task is simply completed when marked as done. Clear the rule to pick another one.",
     "task-color": "Task color",
+    "rename": "Rename",
     "status": "Status",
     "edit-task-states": "Edit task states",
     "duplicate": "Duplicate",
@@ -4334,6 +4335,7 @@
       "first_last": "First / last task",
       "open": "Show the task details",
       "toggle": "Mark the task as done or open again",
+      "rename": "Rename the task",
       "move": "Move the task up / down",
       "delete": "Delete the task"
     }
@@ -5968,6 +5970,7 @@
     "zoom": "Zoom",
     "zoom_to_fit": "Zoom to fit",
     "background_transparent": "Transparent",
+    "properties": "Properties",
     "hints": {
       "tools": "Tools",
       "history": "Undo and redo",
