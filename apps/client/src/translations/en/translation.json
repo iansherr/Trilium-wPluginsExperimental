@@ -1350,7 +1350,7 @@
     "load_error": "Could not load plugins: {{error}}",
     "loading": "Loading installed plugins…",
     "no_installed": "No plugins installed.",
-    "installed_summary": "{{id}} · v{{version}} · {{state}}{{pinned}} · {{health}}{{healthMessage}}",
+    "installed_summary": "{{- id}} · v{{version}} · {{state}}{{pinned}} · {{health}}{{healthMessage}}",
     "enabled": "enabled",
     "disabled": "disabled",
     "pinned": "pinned",
