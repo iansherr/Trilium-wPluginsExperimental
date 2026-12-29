@@ -111,6 +111,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: release-desktop-${{ matrix.os.name }}-${{ matrix.arch }}
+          retention-days: 1
           path: apps/desktop/upload/*.*
 
   build_server:
@@ -142,6 +143,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: release-server-linux-${{ matrix.arch }}
+          retention-days: 1
           path: upload/*.*
 
   build_mobile:
@@ -178,12 +180,14 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: release-mobile-android
+          retention-days: 1
           path: upload/*.*
 
       - name: Upload the Google Play bundle
         uses: actions/upload-artifact@v7
         with:
           name: play-bundle-android
+          retention-days: 1
           path: apps/mobile/android/app/build/outputs/bundle/release/app-release.aab
           archive: false
 

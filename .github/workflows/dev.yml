@@ -138,7 +138,7 @@ jobs:
         with:
           name: client-test-report
           path: apps/client/test-output/vitest/html/
-          retention-days: 30
+          retention-days: 1
 
       - name: Upload client coverage to Codecov
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
@@ -376,7 +376,7 @@ jobs:
         with:
           name: server-test-report
           path: apps/server/test-output/vitest/html/
-          retention-days: 30
+          retention-days: 1
 
       - name: Upload server coverage to Codecov
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1

@@ -122,4 +122,4 @@ jobs:
         with:
           name: trilium-mobile-ios-simulator-app
           path: apps/mobile/ios/App/build/Build/Products/Debug-iphonesimulator/App.app.zip
-          retention-days: 14
+          retention-days: 1

@@ -139,6 +139,7 @@ jobs:
         if: ${{ github.event_name == 'pull_request' || github.ref != 'refs/heads/main' }}
         with:
           name: TriliumNotes ${{ matrix.os.name }} ${{ matrix.arch }}
+          retention-days: 1
           path: apps/desktop/upload
 
   nightly-mobile:
@@ -181,6 +182,7 @@ jobs:
         if: ${{ github.ref != 'refs/heads/main' }}
         with:
           name: TriliumNotes mobile nightly
+          retention-days: 1
           path: apps/mobile/android/app/build/outputs/apk/release/*.apk
           archive: false
 
@@ -225,6 +227,7 @@ jobs:
         if: ${{ github.event_name == 'pull_request' || github.ref != 'refs/heads/main' }}
         with:
           name: TriliumNotes server linux ${{ matrix.arch }}
+          retention-days: 1
           path: upload
 
   nightly-notes:
